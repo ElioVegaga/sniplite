@@ -16,6 +16,7 @@
 #define DETECT_CONTROLS              0 /* what is offered under the mouse: windows and their child windows, */
 #define DETECT_WINDOWS               1 /* whole windows only, */
 #define DETECT_ELEMENTS              2 /* or the elements UI Automation knows too (snap.c) */
+#define DETECT_COLOURS               3 /* or the visual partitions found from pixel colours (color.c) */
 #define TEXT_MAX                     20000
 #define PH_SELECT                    1
 #define PH_EDIT                      2

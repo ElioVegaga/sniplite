@@ -116,7 +116,7 @@ void config_path(WCHAR *out, int cap) { ini_path(out, cap); }
 static const WCHAR *kHkKeys[HK_COUNT] = {NULL,           L"hotkey",     L"quick_hotkey",   L"pin_hotkey",
                                          L"toggle_hotkey", L"ocr_hotkey", L"ocr_copy_hotkey"};
 static const WCHAR *kThemes[] = {L"auto", L"light", L"dark"}; /* by THEME_* */
-static const WCHAR *kDetects[] = {L"controls", L"windows", L"elements"}; /* by DETECT_* */
+static const WCHAR *kDetects[] = {L"controls", L"windows", L"elements", L"colours"}; /* by DETECT_* */
 const int kFps[FPS_COUNT] = {10, 15, 20, 30};                            /* the frame rates of a recording */
 const int kColours[COLOURS_COUNT] = {256, 128, 64};                      /* the sizes of a palette */
 /* the file names: two or more of y M d H m s in a row stand for that part of the time */

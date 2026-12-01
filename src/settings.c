@@ -1455,7 +1455,7 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(g, IDC_INI_PATH, ini);
         CheckRadioButton(c, IDC_DXGI, IDC_GDI, S.cfg.gdi ? IDC_GDI : IDC_DXGI);
         mode_tips(c);
-        for (int i = 0; i <= DETECT_ELEMENTS; i++) /* in the order of DETECT_* */
+        for (int i = 0; i <= DETECT_COLOURS; i++) /* in the order of DETECT_* */
             SendDlgItemMessageW(c, IDC_DETECT, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_DETECT_CONTROLS + i]);
         SendDlgItemMessageW(c, IDC_DETECT, CB_SETCURSEL, (WPARAM)S.cfg.detect, 0);
         WCHAR num[16];

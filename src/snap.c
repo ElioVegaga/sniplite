@@ -10,6 +10,7 @@
  * Automation and ends; the session's memory goes with whichever of the two is last. */
 #include "snap.h"
 #include "shot.h"
+#include "color.h"
 #include "ov_layout.inc"
 #include <uiautomationclient.h>
 #include <dwmapi.h>
@@ -504,6 +505,14 @@ static int session_level(Session *s, const RECT *chain, int count, int received)
     return level;
 }
 
+/* colour_cells works in screen coordinates (like clip and point), but tile
+ * pixels are addressed from the virtual-screen origin: subtract vx/vy. */
+static uint32_t colour_pixel(void *ctx, int x, int y)
+{
+    const Shot *sh = (const Shot *)ctx;
+    return shot_pixel(sh, x - sh->vx, y - sh->vy);
+}
+
 /* O.chain, O.nchain, O.level and O.hl for where the mouse is, as update_chain (ov_base.S)
  * leaves them. Without a session: from the window and its child windows alone. */
 void snap_update(void)
@@ -519,9 +528,16 @@ void snap_update(void)
     HWND target = window_at(point, &bounds);
     RECT window = rect_isect(bounds, desktop), clip = target ? window : desktop;
 
-    RECT rects[SNAP_INPUTS]; /* what is under the mouse: of the session's elements, then the child windows */
+    RECT rects[SNAP_INPUTS]; /* what is under the mouse: colour cells, session elements, then child windows */
     int n = 0, received = -1;
-    if (s) {
+    if (STATE(int, OV_DETECT) == DETECT_COLOURS) {
+        /* Colour-only partitions. Scanning the tiles is synchronous but cheap:
+         * every 4th row still found the same borders in the reference capture. */
+        ColorBox cells[COLOR_MAX];
+        int ncell = color_cells((void *)shot, colour_pixel, clip, cells, COLOR_MAX, 4);
+        for (int i = 0; i < ncell; i++)
+            add_rect(rects, &n, &cells[i], &clip, point);
+    } else if (s) {
         received = session_follow(s, target, &bounds, point);
         for (int i = 0; i < s->ncached; i++)
             add_rect(rects, &n, &s->cached[i], &clip, point);

@@ -611,6 +611,9 @@ X(C_DETECT_WINDOWS, "仅窗口", "僅視窗", "Windows only", "ウィンドウ�
 X(C_DETECT_ELEMENTS,
   "窗口和界面元素", "視窗和介面元素", "Windows and UI elements", "ウィンドウと UI 要素", "창과 UI 요소",
   "Fenêtres et éléments d'interface", "Fenster und Oberflächenelemente", "Ventanas y elementos de interfaz")
+X(C_DETECT_COLOURS,
+  "窗口和颜色分区", "視窗和顏色分區", "Windows and colour regions", "ウィンドウと色の領域", "창과 색 영역",
+  "Fenêtres et régions de couleur", "Fenster und Farbbereiche", "Ventanas y regiones de color")
 X(C_EXIT_ASK,
   "退出截屏时提示", "結束截圖時提示", "Ask before leaving a capture", "キャプチャ終了時に確認する", "캡처를 종료할 때 확인",
   "Demander avant de quitter une capture", "Vor dem Verlassen einer Aufnahme fragen",

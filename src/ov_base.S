@@ -958,6 +958,8 @@ ENDF
 FUNC update_chain
         cmp byte ptr o(OV_DETECT), DETECT_ELEMENTS
         je snap_update                  /* snap.c: the elements UI Automation knows as well */
+        cmp byte ptr o(OV_DETECT), DETECT_COLOURS
+        je snap_update                  /* color.c: the partitions seen in the pixels */
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi
