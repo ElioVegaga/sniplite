@@ -22,6 +22,10 @@
 #define SNAP_NODES 512   /* elements a search looks at */
 #define SNAP_CACHE 512   /* elements kept of the window under the mouse */
 #define SNAP_INPUTS 48   /* of those, and of the child windows: the ones under the mouse */
+/* Tiny UIA leaves (pin buttons, glyphs, short text runs) make the chain noisy:
+ * they cut a useful pane into chips. Keep rows and panes, not those leaves. */
+#define SNAP_MIN_W 48
+#define SNAP_MIN_H 28
 
 extern uint8_t O[]; /* the capture's state, laid out as ov_layout.inc says */
 #define STATE(type, offset) (*(type *)(O + (offset)))
@@ -203,7 +207,8 @@ static void search_cache(Search *q, RECT bounds, const WCHAR *name, const WCHAR 
 {
     Element *found = q->session->found, e;
     e.rc = rect_isect(bounds, q->request->bounds);
-    if (rect_empty(&e.rc))
+    if (rect_empty(&e.rc) || e.rc.right - e.rc.left < SNAP_MIN_W ||
+        e.rc.bottom - e.rc.top < SNAP_MIN_H)
         return;
     for (int i = 0; i < q->n; i++)
         if (rect_eq(&found[i].rc, &e.rc))
@@ -650,6 +655,9 @@ void snap_update(void)
     STATE(int, OV_LEVEL) = level;
     RECT *hl = &STATE(RECT, OV_HL);
     *hl = chain[level];
-    if (!snap_hl_name(STATE(WCHAR *, OV_SNAP_NAME), 64, hl))
-        STATE(WCHAR, OV_SNAP_NAME) = 0;
+    /* OV_SNAP_NAME holds the characters themselves; pass their address, not the
+     * first eight bytes read as a pointer (which was NULL and crashed wcopy). */
+    WCHAR *name = (WCHAR *)(O + OV_SNAP_NAME);
+    if (!snap_hl_name(name, 64, hl))
+        name[0] = 0;
 }
