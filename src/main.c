@@ -88,6 +88,9 @@ static bool hotkeys_ok(void)
     return true;
 }
 
+static void hotkeys_retry(void);
+static void tray_refresh_tip(void);
+
 static bool app_listed(DWORD pid)
 {
     WCHAR path[MAX_PATH];
@@ -114,10 +117,11 @@ static bool app_listed(DWORD pid)
     return false;
 }
 
-/* Does the inside of w cover its whole screen, as a game's does? Not a maximized window with a title
- * bar: its inside is the work area, which is the whole screen where there is no taskbar. Not a tool
- * window (the overlay of a program like this one), nor what is part of Windows: the desktop, Alt+Tab,
- * the panels that are core windows. */
+/* Does the inside of w cover its whole screen, as a game's does? Not a maximized window, with a title
+ * bar or one it draws itself (Obsidian, Windows Terminal): its inside is the work area, which is the
+ * whole screen where there is no taskbar or it hides itself. A game or a video in full screen is not a
+ * maximized window. Not a tool window (the overlay of a program like this one), nor what is part of
+ * Windows: the desktop, Alt+Tab, the panels that are core windows. */
 static bool fills_screen(HWND w, DWORD pid)
 {
     RECT r;
@@ -125,7 +129,7 @@ static bool fills_screen(HWND w, DWORD pid)
     WCHAR cls[32];
     DWORD shell = 0;
     GetWindowThreadProcessId(GetShellWindow(), &shell);
-    if (pid == shell || (GetWindowLongW(w, GWL_STYLE) & (WS_MAXIMIZE | WS_CAPTION)) == (WS_MAXIMIZE | WS_CAPTION) ||
+    if (pid == shell || (GetWindowLongW(w, GWL_STYLE) & WS_MAXIMIZE) ||
         (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) || !GetClassNameW(w, cls, COUNTOF(cls)) ||
         !lstrcmpW(cls, L"Windows.UI.Core.CoreWindow") || !GetClientRect(w, &r) ||
         !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi))
@@ -153,6 +157,8 @@ static void front_look(HWND w)
     D.aside = aside;
     for (int id = 1; flip && id < HK_COUNT; id++)
         hotkey_apply(id, D.hk[id].mod, D.hk[id].vk);
+    if (flip)
+        tray_refresh_tip();
 }
 
 /* With the switch for full-screen programs, one more look a second later, then each second for as
@@ -168,26 +174,29 @@ static void front_check(HWND w)
 static void CALLBACK front_event(HWINEVENTHOOK hook, DWORD event, HWND w, LONG object, LONG child, DWORD thread, DWORD time)
 {
     front_check(w);
+    hotkeys_retry();
 }
 
-/* The window in front is watched only while the settings name something to step aside for. The
- * second event: a window back from the taskbar is in front before it has its size. */
+/* The window in front is watched while the settings name something to step aside for, and while a
+ * hotkey failed to register (the first event only: hotkeys_retry). The second event: a window back
+ * from the taskbar is in front before it has its size. The look first: it may take keys back. */
 static void watch_apply(void)
 {
     static const DWORD events[2] = {EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND};
     bool want = D.cfg.block_fullscreen || D.cfg.block_apps[0];
     if (D.watch[0] && !D.cfg.block_fullscreen) /* without the switch, no look a second later nor each second */
         KillTimer(D.hwnd, TIMER_FRONT);
+    if (want || D.aside)
+        front_check(NULL);
     for (int i = 0; i < 2; i++) {
-        if (want && !D.watch[i]) {
+        bool on = want || (!i && !hotkeys_ok());
+        if (on && !D.watch[i]) {
             D.watch[i] = SetWinEventHook(events[i], events[i], NULL, front_event, 0, 0, WINEVENT_OUTOFCONTEXT);
-        } else if (!want && D.watch[i]) {
+        } else if (!on && D.watch[i]) {
             UnhookWinEvent(D.watch[i]);
             D.watch[i] = NULL;
         }
     }
-    if (want || D.aside)
-        front_check(NULL);
 }
 
 /* ---- command helpers ---------------------------------------------------------------- */
@@ -381,14 +390,18 @@ static void status_json(Str *out)
 
 /* ---- tray icon --------------------------------------------------------------------- */
 
+/* The two main hotkeys, each with the words of the status when it is not registered */
 static void tray_tip(WCHAR *tip, int cap)
 {
-    WCHAR t[200];
+    WCHAR t[256];
     lstrcpyW(t, L"sniplite");
-    if (D.hk[HK_CAPTURE].vk)
-        wsprintfW(t + lstrlenW(t), T(TRAY_CAPTURE), D.hk[HK_CAPTURE].text);
-    if (D.hk[HK_PIN].vk)
-        wsprintfW(t + lstrlenW(t), T(TRAY_PIN), D.hk[HK_PIN].text);
+    for (int i = 0; i < 2; i++) {
+        const Hotkey *k = &D.hk[i ? HK_PIN : HK_CAPTURE];
+        if (k->vk)
+            wsprintfW(t + lstrlenW(t), i ? T(TRAY_PIN) : T(TRAY_CAPTURE), k->text);
+        if (!k->ok)
+            lstrcatW(t, T(ST_HK_FAILED));
+    }
     lstrcpynW(tip, t, cap);
 }
 
@@ -437,6 +450,25 @@ static void tray_refresh_tip(void)
     tray_tip(D.nid.szTip, COUNTOF(D.nid.szTip));
     D.nid.uFlags = NIF_TIP | NIF_SHOWTIP;
     D.notify(NIM_MODIFY, &D.nid);
+}
+
+/* A hotkey that did not register (another program held it, as Snipaste and PixPin do F1) is tried
+ * again at each change of the window in front, a hook watch_apply keeps only while one is missing,
+ * and when the mouse comes over the tray icon, before its tooltip shows. Not while the preferences
+ * window is open: it lets the keys through while a field records one, and takes them all back as it
+ * closes (settings_done). */
+static void hotkeys_retry(void)
+{
+    int got = 0;
+    for (int id = 1; id < HK_COUNT && !D.settings; id++)
+        if (!D.hk[id].ok) {
+            hotkey_apply(id, D.hk[id].mod, D.hk[id].vk);
+            got += D.hk[id].ok;
+        }
+    if (got) {
+        tray_refresh_tip();
+        watch_apply();
+    }
 }
 
 /* The capture's bars, light or dark: as the settings say, or as Windows is set for apps
@@ -1280,6 +1312,9 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case WM_APP_TRAY:
         switch (LOWORD(lp)) {
+        case WM_MOUSEMOVE: /* the mouse over the icon */
+            hotkeys_retry();
+            break;
         case NIN_SELECT:
         case NIN_KEYSELECT:
             if (!ov_active())
