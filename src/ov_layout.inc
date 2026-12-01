@@ -243,7 +243,8 @@
 #define OV_C_NS                      2728
 #define OV_C_NWSE                    2736
 #define OV_C_NESW                    2744
-#define OV_BYTES                     2752
+#define OV_SNAP_NAME                 2752 /* WCHAR[64], the UIA name of the highlighted chain entry */
+#define OV_BYTES                     (OV_SNAP_NAME + 128)
 
 /* element sizes */
 #define OV_FONTS_BYTES               16
