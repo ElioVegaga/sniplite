@@ -726,8 +726,11 @@ FUNC on_wheel
         movups xmm0, xmmword ptr [rcx + rax]
         movups xmmword ptr [rip + O + OV_HL], xmm0
         cmp byte ptr [rip + O + OV_DETECT], DETECT_ELEMENTS
+        je 1f
+        cmp byte ptr [rip + O + OV_DETECT], DETECT_COLOURS
         jne .Lwh_refresh
-        call snap_remember              /* the choice stays when the elements arrive */
+1:      call snap_remember              /* the choice stays when the chain arrives again */
+        call snap_update                /* refresh the name of the newly chosen entry */
         jmp .Lwh_refresh
 .Lwh_edit:
         cmp byte ptr [rip + O + OV_TE_ON], 0
@@ -1309,8 +1312,10 @@ FUNC ov_proc
         jmp qword ptr [rip + __imp_DefWindowProcW]
 .Lp_snap:                               /* snap.c's thread found elements: the chain again */
         cmp byte ptr [rip + O + OV_DETECT], DETECT_ELEMENTS
+        je 1f
+        cmp byte ptr [rip + O + OV_DETECT], DETECT_COLOURS
         jne .Lp_zero
-        call snap_update
+1:      call snap_update
         call refresh
         jmp .Lp_zero
 .Lp_paint:

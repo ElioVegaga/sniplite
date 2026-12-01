@@ -1183,6 +1183,41 @@ FUNC place_label
         mov eax, edi
         call put_int
         mov word ptr [r8], 0
+        /* The UIA name (or AutomationId) of the highlighted candidate belongs
+         * where the size already is: just above the frame. The width cache is
+         * keyed by w/h alone, so remeasure whenever these modes can show a name. */
+        cmp dword ptr Ov(OV_PHASE), PH_SELECT
+        jne .Lpl_no_name
+        cmp byte ptr Ov(OV_DETECT), DETECT_ELEMENTS
+        je .Lpl_name
+        cmp byte ptr Ov(OV_DETECT), DETECT_COLOURS
+        jne .Lpl_no_name
+.Lpl_name:
+        mov dword ptr [rip + .Llab_ok], 0
+        cmp word ptr Ov(OV_SNAP_NAME), 0
+        je .Lpl_no_name
+        lea r11, [rbx + VIS_MAG - 2]            /* leave room for the final NUL */
+        lea r10, [r8 + 6]                       /* " · " */
+        cmp r10, r11
+        jae .Lpl_no_name
+        mov word ptr [r8], 0x0020
+        mov word ptr [r8 + 2], 0x00B7
+        mov word ptr [r8 + 4], 0x0020
+        add r8, 6
+        lea rsi, Ov(OV_SNAP_NAME)
+.Lpl_name_loop:
+        cmp r8, r11
+        jae .Lpl_name_done
+        movzx eax, word ptr [rsi]
+        test eax, eax
+        je .Lpl_name_done
+        mov word ptr [r8], ax
+        add r8, 2
+        add rsi, 2
+        jmp .Lpl_name_loop
+.Lpl_name_done:
+        mov word ptr [r8], 0
+.Lpl_no_name:
         lea rax, [rbx + VIS_LABEL_TEXT]
         sub r8, rax
         shr r8d, 1                              /* its length */

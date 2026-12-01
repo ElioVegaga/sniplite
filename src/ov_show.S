@@ -872,8 +872,10 @@ FUNC ov_begin
         subsd xmm0, qword ptr [rsp + BG_T0]
         movsd qword ptr OV(OV_T + OVT_TOTAL), xmm0
         cmp byte ptr OV(OV_DETECT), DETECT_ELEMENTS
+        je 4f
+        cmp byte ptr OV(OV_DETECT), DETECT_COLOURS
         jne 4f
-        call snap_begin                 /* its thread starts now, not on the way to visible */
+        call snap_begin                 /* the UIA thread starts now, not on the way to visible */
 4:
         cmp byte ptr OV(OV_PIXELS), 0
         jne .Lbg_true
@@ -1269,6 +1271,8 @@ FUNC back_to_select
         API KillTimer
         call update_scale
         cmp byte ptr OV(OV_DETECT), DETECT_ELEMENTS
+        je 1f
+        cmp byte ptr OV(OV_DETECT), DETECT_COLOURS
         jne 1f
         call snap_begin
 1:      call update_chain

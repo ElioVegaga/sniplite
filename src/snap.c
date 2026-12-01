@@ -576,9 +576,11 @@ bool snap_hl_name(WCHAR *out, int cap, const RECT *hl_client)
     uint64_t best_area = 0;
     for (int i = 0; i < s->ncached; i++) {
         RECT cut = rect_isect(s->cached[i], hl);
-        if (rect_empty(&cut) || !s->cached_name[i][0])
+        const WCHAR *label = s->cached_name[i][0] ? s->cached_name[i] : s->cached_aid[i];
+        if (rect_empty(&cut) || !label[0])
             continue;
-        /* the entry whose name covers most of the highlight wins */
+        /* the entry whose name covers most of the highlight wins; when UIA gave
+         * no name, its AutomationId still tells the user what was selected */
         uint64_t a = area(&cut);
         if (a > best_area) {
             best = i;
@@ -587,7 +589,8 @@ bool snap_hl_name(WCHAR *out, int cap, const RECT *hl_client)
     }
     if (best < 0)
         return false;
-    wcopy(out, cap, s->cached_name[best]);
+    const WCHAR *label = s->cached_name[best][0] ? s->cached_name[best] : s->cached_aid[best];
+    wcopy(out, cap, label);
     return true;
 }
 
