@@ -230,6 +230,52 @@ static bool component_type(CONTROLTYPEID type)
     return type != UIA_TextControlTypeId && type != UIA_ToolTipControlTypeId && type != UIA_SeparatorControlTypeId;
 }
 
+/* The published build's UiRegionDetector asks UIA for the element AT THE POINT
+ * before it walks anywhere: that answer is exact and immediate, while a descent
+ * from the root can be cut short by the time budget on a deep Chromium tree. The
+ * control-view walker then gives the ancestors, which is what the wheel steps
+ * through. Additive: if any call fails, the root walk below still fills the
+ * cache, and search_cache clips every rect to the window we were asked about. */
+static void search_point(Search *q)
+{
+    Provider *p = q->provider;
+    IUIAutomationElement *e = NULL;
+    if (FAILED(IUIAutomation2_ElementFromPointBuildCache(p->automation, q->request->point,
+                                                        p->cache, &e)) || !e)
+        return;
+    IUIAutomationTreeWalker *walker = NULL;
+    IUIAutomation2_get_ControlViewWalker(p->automation, &walker);
+    IUIAutomationElement *cur = e;
+    for (int depth = 0; cur && depth < 8 && search_more(q); depth++) {
+        q->visited++;
+        RECT bounds = {0};
+        BOOL off = FALSE, control = FALSE;
+        CONTROLTYPEID type = 0;
+        BSTR name = NULL, aid = NULL;
+        if (SUCCEEDED(IUIAutomationElement_get_CachedBoundingRectangle(cur, &bounds)) &&
+            SUCCEEDED(IUIAutomationElement_get_CachedIsOffscreen(cur, &off)) && !off &&
+            SUCCEEDED(IUIAutomationElement_get_CachedIsControlElement(cur, &control)) && control &&
+            SUCCEEDED(IUIAutomationElement_get_CachedControlType(cur, &type)) && component_type(type)) {
+            IUIAutomationElement_get_CachedName(cur, &name);
+            IUIAutomationElement_get_CachedAutomationId(cur, &aid);
+            search_cache(q, bounds, name, aid);
+        }
+        if (name)
+            p->free_str(name);
+        if (aid)
+            p->free_str(aid);
+        IUIAutomationElement *parent = NULL;
+        bool up = walker && SUCCEEDED(IUIAutomationTreeWalker_GetParentElementBuildCache(
+                                walker, cur, p->cache, &parent));
+        IUIAutomationElement_Release(cur);
+        cur = up ? parent : NULL;
+    }
+    if (cur)
+        IUIAutomationElement_Release(cur);
+    if (walker)
+        IUIAutomationTreeWalker_Release(walker);
+}
+
 /* The raw tree below parent, one call per level, which brings everything read here.
  * Kept: the controls that show, the neighbours of the ones under the point too. Only
  * what is under the point is entered, and what has no rectangle: that is structure,
@@ -383,10 +429,13 @@ static DWORD WINAPI snap_worker(void *arg)
         while (next_request(s, start, &r)) {
             start = GetTickCount();
             Search q = {s, &r, &p, start, 0, 0};
-            IUIAutomationElement *root = NULL;
-            if (valid_target(&r) && SUCCEEDED(IUIAutomation2_ElementFromHandle(p.automation, r.target, &root)) && root) {
-                search_children(&q, root, 0);
-                IUIAutomationElement_Release(root);
+            if (valid_target(&r)) {
+                search_point(&q); /* the exact element under the point, and its ancestors */
+                IUIAutomationElement *root = NULL;
+                if (SUCCEEDED(IUIAutomation2_ElementFromHandle(p.automation, r.target, &root)) && root) {
+                    search_children(&q, root, 0); /* the neighbours, for the wheel */
+                    IUIAutomationElement_Release(root);
+                }
             }
             publish(s, &r, q.n);
         }
