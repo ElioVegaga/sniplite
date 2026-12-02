@@ -4,8 +4,8 @@
  * The shape of scroll.c: the capture closes and its selection becomes the
  * region; a thin ring around the region shows where the recording is, and a
  * small panel beside it shows the time, the number of frames and the size of
- * the file; the panel can be dragged out of the way by its body. Enter stops
- * the recording and keeps the file, Esc stops it and throws it away.
+ * the file; the panel can be dragged out of the way by its body. Ctrl+Enter
+ * stops the recording and keeps the file, Esc stops it and throws it away.
  *
  * The file is written as the recording goes, so that the memory is one frame
  * and the file on disk is a valid GIF up to the last frame that was written.
@@ -87,12 +87,14 @@ static HWND make(DWORD ex, int x, int y, int w, int h)
     return wnd;
 }
 
-/* The keyboard belongs to the program in front, so Esc and Enter come as hotkeys. */
+/* The keyboard belongs to the program in front, so Esc and Ctrl+Enter come as
+ * hotkeys. Ctrl keeps Enter free: a recording may well go with typing, and a
+ * bare Enter in a dialog of the program behind must not end the file. */
 static void hotkeys(bool on)
 {
     if (on) {
         RegisterHotKey(R.panel, HK_CANCEL, 0, VK_ESCAPE);
-        RegisterHotKey(R.panel, HK_STOP, 0, VK_RETURN);
+        RegisterHotKey(R.panel, HK_STOP, MOD_CONTROL, VK_RETURN);
     } else {
         UnregisterHotKey(R.panel, HK_CANCEL);
         UnregisterHotKey(R.panel, HK_STOP);
