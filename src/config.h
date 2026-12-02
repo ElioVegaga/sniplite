@@ -18,6 +18,7 @@ typedef struct {
     bool auto_update;                 /* look for a newer release after start-up, then daily */
     bool exit_ask;                    /* ask before a capture with a selection is left (Esc, the close button) */
     bool also_save;                   /* a capture that is copied or pinned goes into a file as well */
+    bool name_window;                 /* a file is named after the window or the part of it that was captured */
     bool block_fullscreen;            /* no hotkeys while the window in front fills its screen */
     int theme;                        /* THEME_* */
     int detect;                       /* DETECT_* (ov_layout.inc) */

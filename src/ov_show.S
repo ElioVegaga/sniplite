@@ -856,6 +856,22 @@ FUNC ov_begin
         mov byte ptr OV(OV_HAS_ACT), 0
         mov dword ptr OV(OV_PICK), -1
         mov byte ptr OV(OV_NUDGING), 0
+        mov qword ptr OV(OV_SNAP_NAME + 0), 0   /* the name of the capture before does not name this one's files */
+        mov qword ptr OV(OV_SNAP_NAME + 8), 0
+        mov qword ptr OV(OV_SNAP_NAME + 16), 0
+        mov qword ptr OV(OV_SNAP_NAME + 24), 0
+        mov qword ptr OV(OV_SNAP_NAME + 32), 0
+        mov qword ptr OV(OV_SNAP_NAME + 40), 0
+        mov qword ptr OV(OV_SNAP_NAME + 48), 0
+        mov qword ptr OV(OV_SNAP_NAME + 56), 0
+        mov qword ptr OV(OV_SNAP_NAME + 64), 0
+        mov qword ptr OV(OV_SNAP_NAME + 72), 0
+        mov qword ptr OV(OV_SNAP_NAME + 80), 0
+        mov qword ptr OV(OV_SNAP_NAME + 88), 0
+        mov qword ptr OV(OV_SNAP_NAME + 96), 0
+        mov qword ptr OV(OV_SNAP_NAME + 104), 0
+        mov qword ptr OV(OV_SNAP_NAME + 112), 0
+        mov qword ptr OV(OV_SNAP_NAME + 120), 0
         mov qword ptr [rsp + BG_PT], 0
         lea rcx, [rsp + BG_PT]
         API GetCursorPos

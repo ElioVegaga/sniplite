@@ -1225,6 +1225,10 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         S.cfg.also_save = IsDlgButtonChecked(page, IDC_ALSO_SAVE) == BST_CHECKED;
         apply();
         break;
+    case IDC_NAME_WINDOW:
+        S.cfg.name_window = IsDlgButtonChecked(page, IDC_NAME_WINDOW) == BST_CHECKED;
+        apply();
+        break;
     case IDC_HELPBTN:
     case IDC_BUILTIN:
         show_help(S.dlg);
@@ -1263,6 +1267,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             SendDlgItemMessageW(page, IDC_NAME, CB_SETCURSEL, (WPARAM)d.name, 0);
             S.cfg.also_save = d.also_save;
             CheckDlgButton(page, IDC_ALSO_SAVE, d.also_save ? BST_CHECKED : BST_UNCHECKED);
+            S.cfg.name_window = d.name_window;
+            CheckDlgButton(page, IDC_NAME_WINDOW, d.name_window ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.fps = d.fps;
             SendDlgItemMessageW(page, IDC_FPS, CB_SETCURSEL, (WPARAM)d.fps, 0);
             S.cfg.colours = d.colours;
@@ -1358,6 +1364,7 @@ static const struct {
     {PG_CAPTURE, IDC_SAVE_PICK, S_C_CHANGE},
     {PG_CAPTURE, IDC_NAME_LABEL, S_C_NAME},
     {PG_CAPTURE, IDC_ALSO_SAVE, S_C_ALSO_SAVE},
+    {PG_CAPTURE, IDC_NAME_WINDOW, S_C_NAME_WINDOW},
     {PG_CAPTURE, IDC_FPS_LABEL, S_C_FPS},
     {PG_CAPTURE, IDC_COLOURS_LABEL, S_C_COLOURS},
     {PG_HOTKEYS, IDC_HK_LABEL1, S_H_CAPTURE}, /* the rows in the order of HK_* */
@@ -1473,6 +1480,7 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         show_save_dir();
         show_names();
         CheckDlgButton(c, IDC_ALSO_SAVE, S.cfg.also_save ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(c, IDC_NAME_WINDOW, S.cfg.name_window ? BST_CHECKED : BST_UNCHECKED);
         SetDlgItemTextW(S.page[PG_ABOUT], IDC_VERSION,
                         S.portable ? L"sniplite " SNIPLITE_VERSION L" portable" : L"sniplite " SNIPLITE_VERSION);
         SetDlgItemTextW(S.page[PG_ABOUT], IDC_PROJECT, UPDATE_HOST UPDATE_REPO); /* the link is its own text */

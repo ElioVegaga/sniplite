@@ -630,6 +630,10 @@ X(C_ALSO_SAVE,
   "截图时同时保存文件", "截圖時同時儲存檔案", "Also save each capture as a file", "キャプチャ時にファイルにも保存する",
   "캡처할 때 파일로도 저장", "Enregistrer aussi chaque capture dans un fichier",
   "Aufnahmen zusätzlich als Datei speichern", "Guardar también cada captura en un archivo")
+X(C_NAME_WINDOW,
+  "用窗口名命名保存的文件", "用視窗名稱命名儲存的檔案", "Name saved files after the window", "ウィンドウ名を保存するファイル名にする",
+  "저장 파일의 이름을 창 이름으로", "Nommer les fichiers enregistrés d'après la fenêtre",
+  "Gespeicherte Dateien nach dem Fenster benennen", "Nombrar los archivos guardados según la ventana")
 /* the question itself (main.c): its text, its box, its button */
 X(LEAVE_ASK,
   "确认退出本次截屏？", "確定要結束這次截圖嗎？", "Leave this capture?", "このキャプチャを終了しますか？", "이 캡처를 종료할까요?",

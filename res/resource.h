@@ -102,6 +102,7 @@
 #define IDC_FPS_LABEL 213
 #define IDC_COLOURS 214     /* the size of its palette */
 #define IDC_COLOURS_LABEL 215
+#define IDC_NAME_WINDOW 240 /* a file is named after the window or the part of it that is captured */
 
 /* the list of programs the hotkeys step aside for (settings.c), and its text */
 #define IDD_APPS 115
