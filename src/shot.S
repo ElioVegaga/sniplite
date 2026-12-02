@@ -266,8 +266,8 @@ SFUNC gpu_state_free
 ENDF
 
 /* DWORD WINAPI gpu_build(void *): the worker thread. One D3D11 device per adapter
- * with a usable output (attached, not rotated, not HDR); posts the state to the
- * notify window (freed if that fails). */
+ * with a usable output (attached, not rotated, no advanced color); posts the state
+ * to the notify window (freed if that fails). */
 #define GB_F 80                         /* IDXGIFactory1 * */
 #define GB_AD 88                        /* IDXGIAdapter1 * */
 #define GB_O 96                         /* IDXGIOutput * */
@@ -320,7 +320,7 @@ SFUNC gpu_build
         COM V_Output_GetDesc
         test eax, eax
         js .Lgb_release_output
-        /* usable: attached, identity rotation, not HDR */
+        /* usable: attached, identity rotation, no advanced color, not HDR */
         cmp dword ptr [rsp + GB_D + OD_ATTACHED], 0
         je .Lgb_release_output
         mov eax, dword ptr [rsp + GB_D + OD_ROTATION]
@@ -329,6 +329,10 @@ SFUNC gpu_build
         cmp eax, K_ROTATION_UNSPECIFIED
         jne .Lgb_release_output
 .Lgb_rot_ok:
+        lea rcx, [rsp + GB_D + OD_NAME] /* advanced color (util.c): duplication gives the composition */
+        call advanced_color_on          /* made for the display, not the programs' pixels */
+        test al, al
+        jnz .Lgb_release_output
         mov rcx, qword ptr [rsp + GB_O]
         lea rdx, [rip + iid_output6]
         lea r8, [rsp + GB_O6]

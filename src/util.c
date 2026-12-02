@@ -295,6 +295,57 @@ float dpi_scale_at(POINT pt)
     return dpi_scale_of(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST));
 }
 
+/* ---- Advanced color ------------------------------------------------------ */
+#if !defined(CONSOLE) && !defined(SETUP)
+
+/* DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 (Windows 11 24H2), which older MinGW headers
+ * lack. Checked against the Windows headers by tests/shot_check.c. */
+#define GET_ADVANCED_COLOR_INFO_2 15 /* DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 */
+typedef struct {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    UINT32 flags, encoding, bits;
+    UINT32 mode; /* activeColorMode: 0 SDR, 1 WCG (color management), 2 HDR */
+} ColorInfo2;
+_Static_assert(sizeof(ColorInfo2) == 36, "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2");
+
+/* With advanced color the desktop is composed in a wide color space, and DXGI's legacy
+ * duplication hands out that composition made for the display, not the programs' sRGB
+ * pixels (#36). */
+bool advanced_color_on(const WCHAR *device)
+{
+    UINT32 np, nm;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS || !np)
+        return false;
+    DISPLAYCONFIG_PATH_INFO *path = mem_alloc(np * sizeof *path + nm * sizeof(DISPLAYCONFIG_MODE_INFO));
+    if (!path)
+        return false;
+    bool on = false;
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, path, &nm, (DISPLAYCONFIG_MODE_INFO *)(path + np), NULL) ==
+        ERROR_SUCCESS) {
+        int n = 0;
+        while (n < 32 && device[n])
+            n++;
+        for (UINT32 i = 0; i < np; i++) { /* a cloned source has several targets */
+            const DISPLAYCONFIG_PATH_INFO *p = &path[i];
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src = {
+                {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof src, p->sourceInfo.adapterId, p->sourceInfo.id}};
+            if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS ||
+                CompareStringOrdinal(src.viewGdiDeviceName, -1, device, n, TRUE) != CSTR_EQUAL)
+                continue;
+            ColorInfo2 c2 = {{GET_ADVANCED_COLOR_INFO_2, sizeof c2, p->targetInfo.adapterId, p->targetInfo.id}};
+            DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO c = {{DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof c,
+                                                        p->targetInfo.adapterId, p->targetInfo.id}};
+            if (DisplayConfigGetDeviceInfo(&c2.header) == ERROR_SUCCESS)
+                on |= c2.mode != 0;
+            else if (DisplayConfigGetDeviceInfo(&c.header) == ERROR_SUCCESS) /* before 24H2 */
+                on |= c.advancedColorEnabled; /* (wideColorEnforced: set for SDR displays too) */
+        }
+    }
+    mem_free(path);
+    return on;
+}
+#endif
+
 /* ---- Img ----------------------------------------------------------------- */
 
 bool img_create(Img *im, int w, int h)
