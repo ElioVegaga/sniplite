@@ -26,20 +26,35 @@ static bool special(PFN_SHGetFolderPathW get, int csidl, const WCHAR *name, WCHA
     return get && SUCCEEDED(get(NULL, csidl, NULL, 0, base)) && join(out, base, name);
 }
 
+static void wait_end(HANDLE p)
+{
+    if (p) {
+        WaitForSingleObject(p, 5000);
+        CloseHandle(p);
+    }
+}
+
 /* Close a sniplite window (and with it its process) and wait for the process to end,
- * so its exe is no longer in use. */
-static void close_wait(HWND w)
+ * so its exe is no longer in use. One that runs as administrator never gets WM_CLOSE
+ * from here: its background process is sent the `quit` command of sniplite.com instead,
+ * which it lets in, and closes its helper windows itself. Such a helper's process is
+ * returned, to be waited for after that. */
+static HANDLE close_wait(HWND w, bool daemon)
 {
     if (!w)
-        return;
+        return NULL;
     DWORD pid = 0;
     GetWindowThreadProcessId(w, &pid);
     HANDLE h = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : NULL;
-    ipc_close(w);
-    if (h) {
-        WaitForSingleObject(h, 5000);
-        CloseHandle(h);
+    if (!ipc_close(w)) {
+        if (!daemon)
+            return h;
+        static const WCHAR quit[] = L"\x1F" L"quit"; /* no folder, then the command */
+        COPYDATASTRUCT cd = {IPC_REQ, sizeof quit, (void *)quit};
+        SendMessageTimeoutW(w, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 5000, NULL);
     }
+    wait_end(h);
+    return NULL;
 }
 
 int uninstall_main(bool silent)
@@ -59,9 +74,11 @@ int uninstall_main(bool silent)
 
     /* the helper windows first (they could write the settings file again), then the
      * background process and its pins */
-    close_wait(ipc_find_dialog(SHORTCUTS_MARK));
-    close_wait(ipc_find_dialog(SETTINGS_MARK));
-    close_wait(FindWindowW(DAEMON_CLASS, NULL));
+    HANDLE list = close_wait(ipc_find_dialog(SHORTCUTS_MARK), false);
+    HANDLE prefs = close_wait(ipc_find_dialog(SETTINGS_MARK), false);
+    close_wait(FindWindowW(DAEMON_CLASS, NULL), true);
+    wait_end(list);
+    wait_end(prefs);
 
     HMODULE sh = LoadLibraryW(L"shell32.dll");
     PFN_SHGetFolderPathW get = sh ? (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW") : NULL;
