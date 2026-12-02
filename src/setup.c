@@ -155,7 +155,9 @@ static bool browse(HWND owner)
 }
 
 /* Close the background process (and its pins). Helper processes started from the
- * installed exe (preferences, save dialog) may keep running: their exe is moved aside. */
+ * installed exe (preferences, save dialog) may keep running: their exe is moved aside.
+ * One that runs as administrator never gets WM_CLOSE from here, but takes the commands
+ * of sniplite.com: left running, it would go on as the old version until a restart. */
 static void stop_running(void)
 {
     HWND d = FindWindowW(DAEMON_CLASS, NULL);
@@ -164,7 +166,11 @@ static void stop_running(void)
     DWORD pid = 0;
     GetWindowThreadProcessId(d, &pid);
     HANDLE p = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : NULL;
-    PostMessageW(d, WM_CLOSE, 0, 0);
+    if (!PostMessageW(d, WM_CLOSE, 0, 0)) {
+        static const WCHAR quit[] = L"\x1F" L"quit"; /* no folder, then the command */
+        COPYDATASTRUCT cd = {IPC_REQ, sizeof quit, (void *)quit};
+        SendMessageTimeoutW(d, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 5000, NULL);
+    }
     if (p) {
         WaitForSingleObject(p, 5000);
         CloseHandle(p);
