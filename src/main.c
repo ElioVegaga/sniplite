@@ -65,6 +65,7 @@ static struct {
     volatile LONG helpers; /* files of also_save whose helper process is not started yet */
 } D;
 
+uint8_t ov_auto_copy;
 extern uint8_t O[];                          /* the capture's state, laid out as ov_layout.inc says */
 extern const uint32_t kPalLight[], kPalDark[]; /* the colors of the capture's bars (ov_base.S), by P_* */
 extern const uint32_t *ui_pal;
@@ -310,9 +311,9 @@ static bool out_path(const WCHAR *cwd, const WCHAR *file, WCHAR *out, int cap, b
 }
 
 /* the options that set a hotkey, by HK_*, and the NULL that ends a list for args_valid */
-static const WCHAR *kHkOpts[HK_COUNT + 1] = {NULL,           L"--hotkey",        L"--quick-hotkey",
-                                             L"--pin-hotkey", L"--toggle-hotkey", L"--ocr-hotkey",
-                                             L"--ocr-copy-hotkey"};
+static const WCHAR *kHkOpts[HK_COUNT + 1] = {NULL,           L"--hotkey",        L"--copy-hotkey",
+                                             L"--quick-hotkey", L"--pin-hotkey",    L"--toggle-hotkey",
+                                             L"--ocr-hotkey",  L"--ocr-copy-hotkey"};
 
 static bool start_opts_parse(int argc, WCHAR **argv, StartOpts *so, Str *err)
 {
@@ -382,7 +383,8 @@ static void status_text(Str *out)
 
 static void status_json(Str *out)
 {
-    static const WCHAR *keys[HK_COUNT] = {NULL, L"capture", L"quick", L"pin", L"toggle_pins", L"ocr", L"ocr_copy"};
+    static const WCHAR *keys[HK_COUNT] = {NULL,      L"capture",     L"copy",     L"quick",
+                                          L"pin",     L"toggle_pins", L"ocr",      L"ocr_copy"};
     str_addf(out, L"{\"running\":true,\"version\":\"%s\",\"pid\":%lu,\"backend\":\"%s\",\"capturing\":%s,\"pins\":%d,",
              SNIPLITE_VERSION, GetCurrentProcessId(), shot_backend(), ov_active() ? L"true" : L"false", pin_count());
     str_add(out, L"\"hotkeys\":{");
@@ -1697,6 +1699,12 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (!ov_active())
                 ov_begin();
         } else if (D.asking) { /* a capture is waiting for its answer: nothing else happens to it */
+        } else if (wp == HK_COPY) {
+            if (!ov_active()) {
+                ov_auto_copy = 1;
+                if (!ov_begin())
+                    ov_auto_copy = 0;
+            }
         } else if (wp == HK_QUICK) {
             quick_capture();
         } else if (wp == HK_PIN) {

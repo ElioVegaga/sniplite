@@ -352,6 +352,9 @@ X(ERR_GDI_DXGI,
 X(ST_HK_CAPTURE,
   "截图热键", "截圖快速鍵", "Capture key", "キャプチャキー", "캡처 단축키", "Touche capture", "Aufnahmetaste",
   "Atajo capturar")
+X(ST_HK_COPY,
+  "截屏复制热键", "截圖複製快速鍵", "Capture & copy", "撮影とコピー", "캡처 및 복사", "Capturer/copier", "Aufn. & kopieren",
+  "Capturar/copiar")
 X(ST_HK_QUICK,
   "快速截屏热键", "快速截圖快速鍵", "Quick capture", "クイック撮影", "빠른 캡처", "Capture rapide", "Schnellaufnahme",
   "Captura rápida")
@@ -655,6 +658,9 @@ X(LEAVE_KEEP, "退出时提示", "結束時提示", "Ask when leaving", "終了�
   "Beim Verlassen fragen", "Preguntar al salir")
 X(LEAVE_YES, "退出", "結束", "Leave", "終了", "종료", "Quitter", "Verlassen", "Salir")
 X(H_CAPTURE, "截屏:", "截圖:", "Capture:", "キャプチャ:", "캡처:", "Capturer :", "Aufnehmen:", "Capturar:")
+X(H_COPY,
+  "截屏并自动复制:", "截圖並自動複製:", "Capture and copy:", "キャプチャしてコピー:", "캡처 후 자동 복사:",
+  "Capturer et copier :", "Aufnehmen & kopieren:", "Capturar y copiar:")
 X(H_QUICK, "快速截屏:", "快速截圖:", "Quick capture:", "クイック撮影:", "빠른 캡처:", "Capture rapide :", "Schnellaufnahme:",
   "Captura rápida:")
 X(H_PIN, "贴图:", "貼圖:", "Pin:", "ピン留め:", "고정:", "Épingler :", "Anheften:", "Fijar:")
@@ -731,6 +737,9 @@ X(SC_G_PIN, "贴图", "貼圖", "Pins", "ピン留め", "고정", "Épingles", "
 X(SC_G_TIPS, "小技巧", "小技巧", "Tips", "ヒント", "팁", "Astuces", "Tipps", "Trucos")
 X(SC_START, "开始截图", "開始截圖", "Start a capture", "キャプチャ開始", "캡처 시작", "Lancer une capture",
   "Aufnahme starten", "Capturar")
+X(SC_COPY_HK,
+  "截屏并自动复制", "截圖並自動複製", "Capture and copy", "キャプチャしてコピー", "캡처 후 자동 복사",
+  "Capturer et copier", "Aufnehmen & kopieren", "Capturar y copiar")
 X(SC_QUICK,
   "全屏截图并保存", "全螢幕截圖並儲存", "Save the whole screen", "全画面を保存", "전체 화면 저장",
   "Enregistrer tout l'écran", "Ganzen Bildschirm speichern", "Guardar toda la pantalla")

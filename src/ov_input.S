@@ -561,7 +561,12 @@ FUNC on_lbutton_up
         movups xmmword ptr [rsp + 32], xmm0
 .Llu_enter:
         lea rcx, [rsp + 32]
+        cmp byte ptr [rip + ov_auto_copy], 0
+        jne .Llu_copy
         call enter_edit
+        jmp .Llu_ret
+.Llu_copy:
+        call enter_copy
 .Llu_ret:
         add rsp, 48
         pop rbx
