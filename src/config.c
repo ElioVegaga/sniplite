@@ -235,6 +235,7 @@ bool config_load(Config *c)
     c->detect = ini_pick(path, L"detect", kDetects, COUNTOF(kDetects));
     c->name = ini_pick(path, L"file_name", kNames, NAME_COUNT);
     c->app_name = GetPrivateProfileIntW(L"sniplite", L"app_name", 0, path) != 0;
+    c->open_capture = GetPrivateProfileIntW(L"sniplite", L"open_capture", 0, path) != 0;
     char *text = ini_text(path);
     ini_utf8(text, "save_dir", c->save_dir, COUNTOF(c->save_dir));
     if (!c->save_dir[0]) /* as 1.4 called it */
@@ -264,9 +265,9 @@ bool config_save(const Config *c)
     str_addf(&s, L"block_fullscreen=%d\r\nblock_apps=%s\r\n", c->block_fullscreen ? 1 : 0, c->block_apps);
     str_addf(&s, L"capture=%s\r\ntray=%d\r\nauto_update=%d\r\npin_top=%d\r\npin_text=%d\r\n", c->gdi ? L"gdi" : L"dxgi",
              c->tray ? 1 : 0, c->auto_update ? 1 : 0, c->pin_top ? 1 : 0, c->pin_text ? 1 : 0);
-    str_addf(&s, L"exit_ask=%d\r\ntheme=%s\r\ndetect=%s\r\nalso_save=%d\r\nfile_name=%s\r\napp_name=%d\r\nsave_dir=",
+    str_addf(&s, L"exit_ask=%d\r\ntheme=%s\r\ndetect=%s\r\nalso_save=%d\r\nfile_name=%s\r\napp_name=%d\r\nopen_capture=%d\r\nsave_dir=",
              c->exit_ask ? 1 : 0, kThemes[c->theme], kDetects[c->detect], c->also_save ? 1 : 0, kNames[c->name],
-             c->app_name ? 1 : 0);
+             c->app_name ? 1 : 0, c->open_capture ? 1 : 0);
     str_add(&s, c->save_dir); /* by itself: str_addf stops at 1024 characters */
     str_add(&s, L"\r\nlast_dir=");
     str_add(&s, c->last_dir);

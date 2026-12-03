@@ -23,6 +23,7 @@ typedef struct {
     int detect;                       /* DETECT_* (ov_layout.inc) */
     int name;                         /* which of the NAME_COUNT file names (name_format) */
     bool app_name;                    /* the program whose window was captured goes in front of the file's name */
+    bool open_capture;                /* sniplite opened by hand starts a capture, and quits when it is done */
     WCHAR save_dir[MAX_PATH];         /* default save location; empty: the desktop */
     WCHAR last_dir[MAX_PATH];         /* the folder of the file last saved through the save dialog */
     WCHAR block_apps[256];            /* no hotkeys while a program of these is in front: file names, | between them */

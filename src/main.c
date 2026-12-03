@@ -22,7 +22,6 @@
 #define WM_APP_TRAY (WM_APP + 2)
 #define WM_APP_SETTINGS_DONE (WM_APP + 3)
 #define WM_APP_ALSO_FAILED (WM_APP + 6)
-#define WM_APP_CAPTURE_END (WM_APP + 8) /* posted as a capture of `capture` closed (capture_closing) */
 #define EXIT_PENDING (IPC_PENDING - IPC_BASE) /* cmd_run: the answer comes when the capture is over */
 #define TIMER_MENU_CAPTURE 1
 #define TIMER_UPDATE 2
@@ -62,6 +61,8 @@ static struct {
     HWINEVENTHOOK watch[2]; /* the window in front changed (watch_apply) */
     HWND front;          /* that window, as last seen */
     int aside;           /* the hotkeys are released for it: 1 its program is listed, 2 it fills its screen */
+    bool once;           /* opened for one capture: no hotkeys, no tray icon, and it quits when all is done (once_check) */
+    volatile LONG helpers; /* files of also_save whose helper process is not started yet */
 } D;
 
 extern uint8_t O[];                          /* the capture's state, laid out as ov_layout.inc says */
@@ -93,6 +94,7 @@ static bool hotkeys_ok(void)
 
 static void hotkeys_retry(void);
 static void tray_refresh_tip(void);
+static void once_check(void);
 
 static bool app_listed(DWORD pid)
 {
@@ -519,8 +521,17 @@ static void theme_apply(void)
 }
 
 /* Apply settings. force_keys re-registers every hotkey (after the preferences window). */
-static void apply_config(const Config *c, bool force_keys)
+static void apply_config(const Config *in, bool force_keys)
 {
+    Config one;
+    const Config *c = in;
+    if (D.once) { /* no hotkeys and no tray icon, so nothing to watch for them nor an update check */
+        one = *in;
+        memset(one.vk, 0, sizeof one.vk);
+        one.tray = one.block_fullscreen = false;
+        one.block_apps[0] = 0;
+        c = &one;
+    }
     O[OV_DETECT] = (uint8_t)c->detect;
     for (int id = 1; id < HK_COUNT; id++)
         if (force_keys || c->mod[id] != D.hk[id].mod || c->vk[id] != D.hk[id].vk || !D.hk[id].ok)
@@ -674,6 +685,7 @@ static void settings_done(void)
         D.settings = NULL;
     }
     reload(); /* also restores the hotkeys if the window died while recording one */
+    once_check();
 }
 
 static int cmd_start(int argc, WCHAR **argv, bool json, Str *out)
@@ -771,7 +783,7 @@ static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, b
 
 static int cmd_capture(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str *out)
 {
-    static const WCHAR *flags[] = {L"--json", L"--full", L"--clip", L"--pin", L"--wait", NULL};
+    static const WCHAR *flags[] = {L"--json", L"--full", L"--clip", L"--pin", L"--wait", L"--once", NULL};
     static const WCHAR *opts[] = {L"--rect", L"--out", NULL};
     if (!args_valid(argc, argv, flags, opts, 0, out))
         return EXIT_USAGE;
@@ -821,6 +833,16 @@ static int cmd_capture(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str 
     if (!file && !pin)
         clip = true; /* the useful default */
     return capture_now(sr, file ? path : NULL, folder, clip, pin, json, out);
+}
+
+/* sniplite opened by hand with the setting on: the capture of `capture`, unless one is on the screen */
+static void open_capture(void)
+{
+    WCHAR *argv[1] = {L"capture"};
+    Str out = {0};
+    if (!ov_active())
+        cmd_capture(1, argv, L"", false, &out);
+    str_free(&out);
 }
 
 static int cmd_pin(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str *out)
@@ -910,6 +932,10 @@ static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, Str *out)
             update_notify(argv[1]);
         return EXIT_OK;
     }
+    if (arg_eq(c, L"_open")) { /* sniplite was opened by hand while it runs, with the setting on */
+        open_capture();
+        return EXIT_OK;
+    }
     if (arg_eq(c, L"_cancel")) { /* from the text panel: its text was copied, the capture is done */
         ov_cancel();
         long_cancel();
@@ -968,6 +994,7 @@ static LRESULT ipc_handle(HWND h, HWND reply, const COPYDATASTRUCT *cd)
     }
     str_free(&out);
     mem_free(buf);
+    once_check(); /* e.g. `capture --rect` done, or a command that failed */
     return IPC_BASE + code;
 }
 
@@ -1204,6 +1231,8 @@ static DWORD WINAPI also_helper(void *give)
         PostMessageW(D.hwnd, WM_APP_ALSO_FAILED, 0, 0);
     quick_close(give);
     mem_free(give);
+    InterlockedDecrement(&D.helpers);
+    once_check();
     return 0;
 }
 
@@ -1223,12 +1252,15 @@ void also_save(const uint32_t *px, int w, int h, int x, int y)
         memcpy((uint8_t *)q + QUICK_PX, px, (size_t)w * h * 4);
         UnmapViewOfFile(q);
         SetEvent(give[1]);
+        InterlockedIncrement(&D.helpers);
         th = CreateThread(NULL, 0, also_helper, give, 0, NULL); /* starting a process takes some milliseconds */
     }
     if (th) {
         CloseHandle(th);
         return;
     }
+    if (q)
+        InterlockedDecrement(&D.helpers);
     quick_close(give);
     mem_free(give);
     also_failed();
@@ -1381,6 +1413,7 @@ void capture_note(int how, const WCHAR *file, bool ok)
     if (how == END_LONG_DONE) {
         if (K.phase == CAP_LONG)
             capture_end(END_LONG, NULL, 0, 0);
+        once_check();
         return;
     }
     if (how == END_LONG)
@@ -1442,6 +1475,40 @@ bool capture_saved(const WCHAR *path, const uint32_t *px, int stride, int w, int
     bool ok = image_save(path, px, stride, w, h);
     capture_note(END_SAVE, path, ok);
     return ok;
+}
+
+/* ---- a once process (opened for a capture, or `capture --once`) ---------------------------- */
+
+/* Something a once process waited for may be over: the capture (with its save dialog or long screenshot), a pin, the
+ * preferences window, the start of a helper that writes a file. Asked from the events that end each of them, and
+ * answered from the message loop (WM_APP_CAPTURE_END), where nothing is half done. Nothing looks while it waits. */
+static void once_check(void)
+{
+    if (D.once)
+        PostMessageW(D.hwnd, WM_APP_CAPTURE_END, 1, 0);
+}
+
+/* Is anything left? */
+static bool once_busy(void)
+{
+    return K.phase != CAP_NONE || ov_active() || pin_count() || D.settings || D.helpers;
+}
+
+/* Opened by hand, as the Startup folder's shortcut opens it too, without arguments: was it that shortcut? Windows
+ * names the shortcut a program was started through as the title of its start. */
+static bool from_startup(void)
+{
+    static const int folders[2] = {CSIDL_STARTUP, CSIDL_COMMON_STARTUP};
+    STARTUPINFOW si = {sizeof si};
+    WCHAR dir[MAX_PATH];
+    GetStartupInfoW(&si);
+    for (int i = 0; i < 2 && (si.dwFlags & STARTF_TITLEISLINKNAME) && si.lpTitle; i++) {
+        int n = shell_folder(folders[i], dir) ? lstrlenW(dir) : 0;
+        if (n && lstrlenW(si.lpTitle) > n && si.lpTitle[n] == L'\\' &&
+            CompareStringOrdinal(si.lpTitle, n, dir, n, TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
 }
 
 /* ---- leaving a capture ---------------------------------------------------------------------- */
@@ -1619,9 +1686,11 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_APP_ALSO_FAILED:
         also_failed();
         return 0;
-    case WM_APP_CAPTURE_END: /* what the capture began in the message that closed it is done */
-        if (K.phase == CAP_CLOSED)
+    case WM_APP_CAPTURE_END: /* what the capture began in the message that closed it is done (0), or something else (1) */
+        if (K.phase == CAP_CLOSED && !wp)
             capture_end(K.how, NULL, 0, 0);
+        if (D.once && !once_busy()) /* a once process: nothing is left */
+            SendMessageW(h, WM_CLOSE, 0, 0);
         return 0;
     case WM_HOTKEY:
         if (wp == HK_CAPTURE) {
@@ -1682,7 +1751,8 @@ static bool elevated(void)
     return get && get(GetCurrentProcessToken(), TokenElevation, &e, sizeof e, &n) && e.TokenIsElevated;
 }
 
-static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli)
+/* open: 1 a capture right away, 2 the preferences (opened by hand, see wWinMain) */
+static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, int open)
 {
     D.inst = inst;
     WCHAR cwd[MAX_PATH * 2];
@@ -1771,6 +1841,10 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli)
         MessageBoxW(NULL, msg.p, L"sniplite", MB_OK | MB_ICONWARNING);
         str_free(&msg);
     }
+    if (open == 1)
+        open_capture();
+    else if (open == 2)
+        settings_open(NULL);
     if (!start) { /* e.g. `sniplite.exe capture` or `sniplite.exe pin a.png` */
         Str out = {0};
         int code = cmd_run(argc, argv, cwd, &out);
@@ -1778,6 +1852,8 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli)
             MessageBoxW(NULL, out.p, L"sniplite", MB_OK | MB_ICONWARNING);
         str_free(&out);
     }
+    if (!from_cli) /* sniplite.com's command is on its way */
+        once_check();
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1812,21 +1888,33 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     if (argc > 1 && arg_eq(argv[1], L"--uninstall"))
         return uninstall_main(argc > 2 && (arg_eq(argv[2], L"/S") || arg_eq(argv[2], L"-S")));
 
-    bool from_cli = false;
+    bool from_cli = false, once = false;
     WCHAR *av[64];
     int ac = 0;
     for (int i = 1; i < argc; i++) {
         if (arg_eq(argv[i], L"--daemon"))
             from_cli = true;
+        else if (arg_eq(argv[i], L"--once")) /* a process that quits when what it was started for is done */
+            once = true;
         else if (ac < COUNTOF(av))
             av[ac++] = argv[i];
+    }
+    /* Opened by hand, without arguments, while the settings say so (not by the Startup folder's shortcut, which
+     * keeps it in the tray), or with --once alone: a capture right away, by the sniplite that runs or by this one,
+     * which then quits when it is done. Shift held: the preferences instead. */
+    int open = 0;
+    if (!ac && !from_cli) {
+        Config c;
+        config_load(&c);
+        if (once || (c.open_capture && !from_startup()))
+            open = GetAsyncKeyState(VK_SHIFT) < 0 ? 2 : 1;
     }
 
     HANDLE mutex = CreateMutexW(NULL, FALSE, DAEMON_MUTEX);
     DWORD err = GetLastError();
     if (err == ERROR_ALREADY_EXISTS || (!mutex && err == ERROR_ACCESS_DENIED)) {
         /* Already running, maybe with more rights (its mutex is then not ours to open): act as a client.
-         * No arguments: what a second start does (cmd_run, "_again"). */
+         * No arguments: what a second start does (cmd_run, "_again"), or the capture of one opened by hand ("_open"). */
         if (from_cli)
             return EXIT_OK;
         HWND d = NULL;
@@ -1834,7 +1922,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
             Sleep(10);
         if (!d)
             return EXIT_FAIL;
-        WCHAR *again[1] = {L"_again"};
+        WCHAR *again[1] = {open == 1 ? L"_open" : L"_again"};
         Str reply = {0};
         int code = ac ? ipc_call(d, ac, av, &reply) : ipc_call(d, 1, again, &reply);
         if (code != 0 && reply.n)
@@ -1842,7 +1930,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         str_free(&reply);
         return code < 0 ? EXIT_FAIL : code;
     }
-    int rc = daemon_main(inst, ac, av, from_cli);
+    D.once = once || open;
+    int rc = daemon_main(inst, ac, av, from_cli, open);
     if (mutex)
         CloseHandle(mutex);
     return rc;

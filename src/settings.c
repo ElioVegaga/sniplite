@@ -1160,6 +1160,12 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         S.cfg.pin_text = IsDlgButtonChecked(page, IDC_PIN_TEXT) == BST_CHECKED;
         apply();
         break;
+    case IDC_OPEN_CAPTURE:
+        S.cfg.open_capture = IsDlgButtonChecked(page, IDC_OPEN_CAPTURE) == BST_CHECKED;
+        apply();
+        if (S.cfg.open_capture) /* the ways to the tray and to this window that are left */
+            MessageBoxW(S.dlg, T(G_OPEN_CAPTURE_NOTE), T(SETTINGS_TITLE), MB_OK | MB_ICONINFORMATION);
+        break;
     case IDC_TRAY:
         S.cfg.tray = IsDlgButtonChecked(page, IDC_TRAY) == BST_CHECKED;
         apply();
@@ -1244,6 +1250,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         if (page == S.page[PG_GENERAL]) {
             S.cfg.tray = d.tray;
             CheckDlgButton(page, IDC_TRAY, d.tray ? BST_CHECKED : BST_UNCHECKED);
+            S.cfg.open_capture = d.open_capture;
+            CheckDlgButton(page, IDC_OPEN_CAPTURE, d.open_capture ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.pin_top = d.pin_top;
             CheckDlgButton(page, IDC_PIN_TOP, d.pin_top ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.pin_text = d.pin_text;
@@ -1344,6 +1352,7 @@ static const struct {
     unsigned short s; /* S_... */
 } kTexts[] = {
     {PG_GENERAL, IDC_AUTOSTART, S_G_AUTOSTART},
+    {PG_GENERAL, IDC_OPEN_CAPTURE, S_G_OPEN_CAPTURE},
     {PG_GENERAL, IDC_TRAY, S_G_TRAY},
     {PG_GENERAL, IDC_PIN_TOP, S_G_PIN_TOP},
     {PG_GENERAL, IDC_PIN_TEXT, S_G_PIN_TEXT},
@@ -1441,6 +1450,7 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             EnableWindow(GetDlgItem(S.page[kInstalledOnly[i].page], kInstalledOnly[i].id), FALSE);
         HWND g = S.page[PG_GENERAL], c = S.page[PG_CAPTURE];
         CheckDlgButton(g, IDC_AUTOSTART, autostart_on() ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(g, IDC_OPEN_CAPTURE, S.cfg.open_capture ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(g, IDC_TRAY, S.cfg.tray ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(g, IDC_PIN_TOP, S.cfg.pin_top ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(g, IDC_PIN_TEXT, S.cfg.pin_text ? BST_CHECKED : BST_UNCHECKED);

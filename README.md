@@ -107,6 +107,10 @@ On the Hotkeys page of Settings, tick "Leave the hotkeys to full-screen apps (li
 
 About 50 MB most of the time, nearly all of it held by the graphics driver, and a little more right after a capture. To use less, choose Low memory on the Capture page of Settings: about 2 MB, with slower captures.
 
+**Can it open straight into a capture, like QQ, and quit afterwards?**
+
+Tick "Capture on opening, quit when done" on the General page of Settings. Then opening sniplite starts a capture at once, and sniplite quits when it is done (after its pins are closed). Started with Windows, it still stays in the tray; hold Shift while opening it for Settings. `sniplite capture --once` does the same from the command line.
+
 **What does it leave on my computer?**
 
 It needs no administrator rights and does not touch the registry. Changing a setting, or saving through the save dialog (it remembers the folder), creates one settings file; delete it to get the defaults back.

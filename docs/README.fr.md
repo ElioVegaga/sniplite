@@ -107,6 +107,10 @@ Dans l'onglet Raccourcis des préférences, cochez « Laisser les raccourcis aux
 
 Environ 50 Mo la plupart du temps, presque entièrement pris par le pilote graphique, et un peu plus juste après une capture. Pour en utiliser moins, choisissez « Économe » dans l'onglet Capture des préférences : environ 2 Mo, avec des captures plus lentes.
 
+**Peut-il s'ouvrir directement sur une capture et se fermer ensuite ?**
+
+Cochez « Capturer à l'ouverture, puis quitter » sur la page Général des préférences. Ouvrir sniplite lance alors une capture, et il se ferme une fois celle-ci finie (et ses épingles fermées). Lancé au démarrage de Windows, il reste dans la zone de notification ; maintenez Maj en l'ouvrant pour les préférences. En ligne de commande, `sniplite capture --once` fait de même.
+
 **Que laisse-t-il sur mon ordinateur ?**
 
 Il ne demande pas de droits d'administrateur et ne touche pas au registre. Modifier un réglage, ou enregistrer avec la fenêtre d'enregistrement (qui retient le dossier), crée un fichier de réglages ; supprimez-le pour revenir aux valeurs par défaut.

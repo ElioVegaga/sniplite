@@ -48,6 +48,8 @@ enum {
 /* Private window messages of the daemon window. */
 #define WM_APP_GPU_READY (WM_APP + 1) /* lParam = GpuState* built on a worker thread */
 #define WM_APP_OCR_THEN (WM_APP + 4)  /* a capture started for its text has its selection: wParam = 1 show it, 2 copy it */
+/* wParam 0: a capture of `capture` closed (capture_closing); 1: something a once process waits for ended (main.c) */
+#define WM_APP_CAPTURE_END (WM_APP + 8)
 
 #define MINI(a, b) ((a) < (b) ? (a) : (b))
 #define MAXI(a, b) ((a) > (b) ? (a) : (b))

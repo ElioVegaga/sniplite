@@ -24,15 +24,16 @@ static void print(const WCHAR *s, bool err)
     mem_free(b);
 }
 
-static bool has_json(int argc, WCHAR **argv)
+static bool has_opt(int argc, WCHAR **argv, const WCHAR *name)
 {
     for (int i = 1; i < argc; i++)
-        if (arg_eq(argv[i], L"--json"))
+        if (arg_eq(argv[i], name))
             return true;
     return false;
 }
 
-static HWND spawn_daemon(int argc, WCHAR **argv, bool is_start)
+/* once: `capture --once`, the background process quits when that capture and what it began are done */
+static HWND spawn_daemon(int argc, WCHAR **argv, bool is_start, bool once)
 {
     WCHAR exe[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
@@ -46,7 +47,7 @@ static HWND spawn_daemon(int argc, WCHAR **argv, bool is_start)
     }
     Str cmd = {0};
     str_add_quoted(&cmd, exe);
-    str_add(&cmd, L" --daemon");
+    str_add(&cmd, once ? L" --daemon --once" : L" --daemon");
     if (is_start) /* so --gdi / hotkeys apply before anything is loaded */
         for (int i = 0; i < argc; i++) {
             str_add(&cmd, L" ");
@@ -165,7 +166,7 @@ int wmain(int argc, WCHAR **argv)
         print(L"sniplite " SNIPLITE_VERSION L"\n", false);
         return EXIT_OK;
     }
-    bool json = has_json(ac, av);
+    bool json = has_opt(ac, av, L"--json");
     if (arg_eq(c, L"update"))
         return cmd_update(ac, av, json);
     bool is_start = arg_eq(c, L"start") || c[0] == L'-';
@@ -175,7 +176,7 @@ int wmain(int argc, WCHAR **argv)
             print(json ? L"{\"running\":false}\n" : T(NOT_RUNNING), false);
             return EXIT_NOT_RUNNING;
         }
-        d = spawn_daemon(ac, av, is_start);
+        d = spawn_daemon(ac, av, is_start, arg_eq(c, L"capture") && has_opt(ac, av, L"--once"));
         if (!d)
             return EXIT_FAIL;
     }

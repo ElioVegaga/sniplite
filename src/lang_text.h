@@ -15,6 +15,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        整个屏幕存成文件\n"
   "  sniplite capture --rect 0,0,800,600        截这块区域到剪贴板\n"
   "  sniplite capture --wait --out 文件夹\\      选一块区域存进文件夹，选完才返回\n"
+  "  sniplite capture --wait --once             未在运行时：截完图就退出\n"
   "  sniplite pin [图片]          贴到屏幕，不给图片就贴剪贴板\n"
   "  sniplite ocr                 框选一块区域识别文字，加 --copy 直接复制\n"
   "  sniplite settings            打开首选项\n"
@@ -37,6 +38,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        整個螢幕存成檔案\n"
   "  sniplite capture --rect 0,0,800,600        截這塊區域到剪貼簿\n"
   "  sniplite capture --wait --out 資料夾\\      選一塊區域存進資料夾，選完才返回\n"
+  "  sniplite capture --wait --once             未在執行時：截完圖就結束\n"
   "  sniplite pin [圖片]          貼到螢幕，不給圖片就貼剪貼簿\n"
   "  sniplite ocr                 框選一塊區域辨識文字，加 --copy 直接複製\n"
   "  sniplite settings            開啟偏好設定\n"
@@ -59,6 +61,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        save the whole screen to a file\n"
   "  sniplite capture --rect 0,0,800,600        copy that area to the clipboard\n"
   "  sniplite capture --wait --out folder\\      select an area into that folder; returns when done\n"
+  "  sniplite capture --wait --once             if not running yet: quits when it is done\n"
   "  sniplite pin [image]         pin an image, or the clipboard without one\n"
   "  sniplite ocr                 select an area and read its text; --copy copies it at once\n"
   "  sniplite settings            open Settings\n"
@@ -81,6 +84,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        画面全体をファイルに保存\n"
   "  sniplite capture --rect 0,0,800,600        この範囲をクリップボードにコピー\n"
   "  sniplite capture --wait --out フォルダー\\  範囲を選んでフォルダーに保存、終わってから戻る\n"
+  "  sniplite capture --wait --once             起動していなければ、終わったら終了\n"
   "  sniplite pin [画像]          画像をピン留め（省略時はクリップボード）\n"
   "  sniplite ocr                 範囲を選んで文字を読み取る。--copy でそのままコピー\n"
   "  sniplite settings            設定を開く\n"
@@ -103,6 +107,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        전체 화면을 파일로 저장\n"
   "  sniplite capture --rect 0,0,800,600        이 영역을 클립보드에 복사\n"
   "  sniplite capture --wait --out 폴더\\        영역을 골라 폴더에 저장, 끝나면 돌아옴\n"
+  "  sniplite capture --wait --once             실행 중이 아니었으면 끝난 뒤 종료\n"
   "  sniplite pin [이미지]        화면에 고정 (이미지가 없으면 클립보드)\n"
   "  sniplite ocr                 영역을 선택해 텍스트 인식, --copy 는 바로 복사\n"
   "  sniplite settings            설정 열기\n"
@@ -125,6 +130,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        enregistrer tout l'écran dans un fichier\n"
   "  sniplite capture --rect 0,0,800,600        copier cette zone dans le presse-papiers\n"
   "  sniplite capture --wait --out dossier\\     choisir une zone pour ce dossier, attendre la fin\n"
+  "  sniplite capture --wait --once             s'il ne tournait pas : quitte une fois fini\n"
   "  sniplite pin [image]         épingler une image, sinon le presse-papiers\n"
   "  sniplite ocr                 sélectionner une zone et lire son texte ; --copy le copie aussitôt\n"
   "  sniplite settings            ouvrir les préférences\n"
@@ -147,6 +153,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        ganzen Bildschirm in eine Datei speichern\n"
   "  sniplite capture --rect 0,0,800,600        diesen Bereich in die Zwischenablage kopieren\n"
   "  sniplite capture --wait --out Ordner\\      Bereich wählen, in diesen Ordner; wartet bis zum Ende\n"
+  "  sniplite capture --wait --once             lief es noch nicht: beendet sich danach\n"
   "  sniplite pin [Bild]          Bild anheften, ohne Bild die Zwischenablage\n"
   "  sniplite ocr                 Bereich wählen und Text erkennen; --copy kopiert ihn sofort\n"
   "  sniplite settings            Einstellungen öffnen\n"
@@ -169,6 +176,7 @@ X(HELP,
   "  sniplite capture --full --out a.png        guardar toda la pantalla en un archivo\n"
   "  sniplite capture --rect 0,0,800,600        copiar esa zona al portapapeles\n"
   "  sniplite capture --wait --out carpeta\\     elegir una zona para esa carpeta y esperar al final\n"
+  "  sniplite capture --wait --once             si no estaba abierto: se cierra al terminar\n"
   "  sniplite pin [imagen]        fijar una imagen o, sin ella, el portapapeles\n"
   "  sniplite ocr                 seleccionar una zona y leer su texto; --copy lo copia al momento\n"
   "  sniplite settings            abrir los ajustes\n"
@@ -1055,5 +1063,26 @@ X(CAP_LONG,
 X(CAP_CANCELLED,
   "截图已取消\n", "截圖已取消\n", "Capture cancelled\n", "キャプチャをキャンセルしました\n", "캡처 취소됨\n",
   "Capture annulée\n", "Aufnahme abgebrochen\n", "Captura cancelada\n")
+
+/* ---- preferences: opening sniplite for one capture (settings.c) ---- */
+X(G_OPEN_CAPTURE,
+  "打开即截图，截完退出", "開啟即截圖，截完結束", "Capture on opening, quit when done", "起動したらキャプチャし、終わったら終了",
+  "실행하면 캡처하고 끝나면 종료", "Capturer à l'ouverture, puis quitter", "Beim Öffnen aufnehmen, danach beenden",
+  "Capturar al abrir y luego salir")
+X(G_OPEN_CAPTURE_NOTE,
+  "打开 sniplite 就直接截图，截完（贴图也都关掉后）自动退出。\n开机启动的 sniplite 仍然驻留托盘。\n按住 Shift 打开 sniplite 进入首选项。",
+  "開啟 sniplite 就直接截圖，截完（貼圖也都關閉後）自動結束。\n開機啟動的 sniplite 仍然常駐系統匣。\n按住 Shift 開啟 sniplite 進入偏好設定。",
+  "Opening sniplite now starts a capture; it quits when the capture is done and its pins are closed.\n"
+  "Started with Windows, it still stays in the tray.\nHold Shift while opening sniplite for Settings.",
+  "sniplite を起動するとすぐキャプチャし、終わると（ピンもすべて閉じたら）終了します。\n"
+  "Windows 起動時に実行された sniplite はトレイに残ります。\nShift を押しながら起動すると設定が開きます。",
+  "sniplite를 실행하면 바로 캡처하고, 끝나면(고정 이미지도 모두 닫으면) 종료합니다.\n"
+  "Windows 시작 시 실행된 sniplite는 트레이에 남습니다.\nShift를 누른 채 실행하면 설정이 열립니다.",
+  "Ouvrir sniplite lance une capture ; il se ferme une fois la capture finie et ses épingles fermées.\n"
+  "Lancé au démarrage, il reste dans la zone de notification.\nMaintenez Maj en ouvrant sniplite pour les préférences.",
+  "Beim Öffnen nimmt sniplite gleich auf und beendet sich, wenn die Aufnahme fertig und ihre Pins geschlossen sind.\n"
+  "Mit Windows gestartet, bleibt es im Tray.\nUmschalt beim Öffnen gedrückt halten: Einstellungen.",
+  "Abrir sniplite inicia una captura; se cierra al terminarla y cerrar sus imágenes fijadas.\n"
+  "Iniciado con Windows, sigue en la bandeja.\nMantén Mayús al abrir sniplite para los ajustes.")
 
 #endif

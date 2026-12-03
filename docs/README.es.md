@@ -107,6 +107,10 @@ En la pestaña Atajos de los ajustes, marca «Ceder los atajos en pantalla compl
 
 Unos 50 MB casi siempre, la mayor parte ocupada por el controlador gráfico, y un poco más justo después de capturar. Para usar menos, elige Ligero en la pestaña Captura de los ajustes: unos 2 MB, con capturas más lentas.
 
+**¿Puede abrirse directamente en una captura y cerrarse después?**
+
+Marca «Capturar al abrir y luego salir» en la página General de los ajustes. Así, abrir sniplite inicia una captura al momento, y se cierra al terminarla (y cerrar sus imágenes fijadas). Iniciado con Windows, sigue en la bandeja; mantén Mayús al abrirlo para los ajustes. En la línea de comandos, `sniplite capture --once` hace lo mismo.
+
 **¿Qué deja en mi equipo?**
 
 No necesita permisos de administrador ni toca el registro. Al cambiar un ajuste, o al guardar con el cuadro de diálogo de guardar (que recuerda la carpeta), se crea un archivo de ajustes; bórralo para volver a los valores predeterminados.

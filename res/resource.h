@@ -99,6 +99,7 @@
 #define IDC_HK_APPS_LABEL 230
 #define IDC_HK_APPS 231
 #define IDC_APP_NAME 239 /* the program's name in front of a file's */
+#define IDC_OPEN_CAPTURE 240 /* opened by hand: a capture, then quit */
 
 /* the list of programs the hotkeys step aside for (settings.c), and its text */
 #define IDD_APPS 115

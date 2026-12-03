@@ -107,6 +107,10 @@ In den Einstellungen auf der Seite Tasten „Vollbild-Apps (z. B. Spielen) die T
 
 Meist etwa 50 MB, fast alles davon belegt der Grafiktreiber, direkt nach einer Aufnahme kurz etwas mehr. Wer weniger möchte, wählt in den Einstellungen auf der Seite Aufnahme den Modus Sparsam: etwa 2 MB, dafür langsamere Aufnahmen.
 
+**Kann es beim Öffnen gleich aufnehmen und sich danach beenden?**
+
+Auf der Seite Allgemein der Einstellungen „Beim Öffnen aufnehmen, danach beenden“ ankreuzen. Dann startet das Öffnen von sniplite sofort eine Aufnahme, und sniplite beendet sich, wenn sie fertig ist (und ihre Pins geschlossen sind). Mit Windows gestartet, bleibt es im Tray; Umschalt beim Öffnen gedrückt halten öffnet die Einstellungen. In der Kommandozeile tut `sniplite capture --once` dasselbe.
+
 **Was bleibt auf meinem Rechner zurück?**
 
 Es braucht keine Administratorrechte und fasst die Registrierung nicht an. Wer eine Einstellung ändert oder über den Speichern-Dialog speichert (er merkt sich den Ordner), bekommt eine Einstellungsdatei; wer sie löscht, hat wieder die Standardwerte.

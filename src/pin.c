@@ -451,6 +451,7 @@ static LRESULT CALLBACK pin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             p->hwnd = NULL;
             if (!p->saving)
                 pin_free(p);
+            PostMessageW(P.daemon, WM_APP_CAPTURE_END, 1, 0); /* a once process may quit with its last pin */
         }
         return 0;
     }
