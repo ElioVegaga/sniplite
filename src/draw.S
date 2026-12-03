@@ -385,6 +385,7 @@ FUNC d_fill
         mov rax, r9
         mov r8d, r10d
         shr r8d, 2
+        .p2align 4                      /* the store loop in one 16-byte block: its speed is not left to the size of the code before it */
 .Lfi_4:
         movdqu xmmword ptr [rax], xmm0
         add rax, 16
