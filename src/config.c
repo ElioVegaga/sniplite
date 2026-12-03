@@ -73,10 +73,10 @@ void hotkey_format(UINT mod, UINT vk, WCHAR *out)
         lstrcpyW(out, L"none");
         return;
     }
+    if (mod & MOD_WIN) lstrcatW(out, L"Win+"); /* first, as Windows writes its own keys (Win+Shift+S) */
     if (mod & MOD_CONTROL) lstrcatW(out, L"Ctrl+");
     if (mod & MOD_ALT) lstrcatW(out, L"Alt+");
     if (mod & MOD_SHIFT) lstrcatW(out, L"Shift+");
-    if (mod & MOD_WIN) lstrcatW(out, L"Win+");
     WCHAR k[16] = {0};
     if (vk >= VK_F1 && vk <= VK_F24)
         wsprintfW(k, L"F%u", vk - VK_F1 + 1);

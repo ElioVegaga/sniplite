@@ -176,6 +176,7 @@ static UINT held_mods(void)
     if (GetKeyState(VK_CONTROL) < 0) m |= MOD_CONTROL;
     if (GetKeyState(VK_MENU) < 0) m |= MOD_ALT;
     if (GetKeyState(VK_SHIFT) < 0) m |= MOD_SHIFT;
+    if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) m |= MOD_WIN; /* no one key code covers both, as VK_SHIFT does */
     return m;
 }
 
@@ -221,7 +222,8 @@ static void hk_paint(HWND h, HkField *f)
     if (f->rec) {
         UINT m = held_mods();
         t[0] = 0;
-        if (m) {
+        if (m) { /* in the order hotkey_format writes them */
+            if (m & MOD_WIN) lstrcatW(t, L"Win+");
             if (m & MOD_CONTROL) lstrcatW(t, L"Ctrl+");
             if (m & MOD_ALT) lstrcatW(t, L"Alt+");
             if (m & MOD_SHIFT) lstrcatW(t, L"Shift+");
