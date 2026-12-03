@@ -635,7 +635,7 @@ static void long_done(int button)
             if (*w)
                 ShowWindow(*w, SW_HIDE);
         hotkeys(false); /* Enter and Esc are the dialog's now */
-        done = save_dialog(path, COUNTOF(path));
+        done = save_dialog(path, COUNTOF(path), (L.rc.left + L.rc.right) / 2, (L.rc.top + L.rc.bottom) / 2);
         if (!L.on || mine != begun)
             return; /* ended while the dialog was open, maybe by a capture that began another */
         if (done && !image_save(path, L.canvas, L.w, L.w, L.rows)) {
@@ -674,10 +674,10 @@ static void long_done(int button)
     }
     /* the end comes before also_save, so the canvas outlives it */
     uint32_t *canvas = L.canvas;
-    int w = L.w, h = L.rows;
+    int w = L.w, h = L.rows, x = (L.rc.left + L.rc.right) / 2, y = (L.rc.top + L.rc.bottom) / 2;
     L.canvas = NULL;
     long_end();
-    also_save(canvas, w, h);
+    also_save(canvas, w, h, x, y);
     VirtualFree(canvas, 0, MEM_RELEASE);
 }
 

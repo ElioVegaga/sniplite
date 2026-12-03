@@ -1093,6 +1093,13 @@ FUNC finish
         mov rcx, qword ptr [rsp + FI_OUT + IMG_PX]
         mov edx, dword ptr [rsp + FI_OUT + IMG_W]
         mov r8d, dword ptr [rsp + FI_OUT + IMG_H]
+        mov r9d, edx                    /* the middle of the selection on the screen: x */
+        shr r9d, 1
+        add r9d, esi
+        mov eax, r8d                    /* y */
+        shr eax, 1
+        add eax, edi
+        mov qword ptr [rsp + 32], rax
         call also_save                  /* into a file too, while the settings say so (main.c) */
         lea rcx, [rsp + FI_OUT]
         call img_destroy
@@ -1108,11 +1115,19 @@ FUNC finish
         call pin_add
         test al, al
         jz .Lfi_ret
+        mov ecx, esi
+        mov edx, edi
         call pin_also_save              /* into a file too, while the settings say so (pin.c) */
         jmp .Lfi_ret
 .Lfi_save:
         lea rcx, [rsp + FI_PATH]
         mov edx, W_PATH_CAP
+        mov r8d, dword ptr [rsp + FI_OUT + IMG_W]
+        shr r8d, 1
+        add r8d, esi                    /* the middle of the selection on the screen */
+        mov r9d, dword ptr [rsp + FI_OUT + IMG_H]
+        shr r9d, 1
+        add r9d, edi
         call save_dialog
         movzx esi, al
         cmp byte ptr OV(OV_ACTIVE), 0

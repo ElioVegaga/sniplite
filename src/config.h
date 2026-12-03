@@ -5,7 +5,9 @@
 /* the last two are for text: taken from the system only while the text recognition module is there */
 enum { HK_CAPTURE = 1, HK_QUICK, HK_PIN, HK_TOGGLE, HK_OCR, HK_OCRCOPY, HK_COUNT };
 enum { THEME_AUTO, THEME_LIGHT, THEME_DARK }; /* the capture's bars: as Windows is set, or always one */
-enum { NAME_COUNT = 7, NAME_CAP = 32 };       /* the file names to choose from; room for the longest, with its 0 */
+/* the file names to choose from; at most so many characters of a program's name in front of one; room for the
+ * longest, the program's name and its "_" included, with its 0 */
+enum { NAME_COUNT = 7, APP_CAP = 40, NAME_CAP = APP_CAP + 1 + 32 };
 
 typedef struct {
     UINT mod[HK_COUNT], vk[HK_COUNT]; /* index HK_*; vk 0 = no hotkey */
@@ -20,6 +22,7 @@ typedef struct {
     int theme;                        /* THEME_* */
     int detect;                       /* DETECT_* (ov_layout.inc) */
     int name;                         /* which of the NAME_COUNT file names (name_format) */
+    bool app_name;                    /* the program whose window was captured goes in front of the file's name */
     WCHAR save_dir[MAX_PATH];         /* default save location; empty: the desktop */
     WCHAR last_dir[MAX_PATH];         /* the folder of the file last saved through the save dialog */
     WCHAR block_apps[256];            /* no hotkeys while a program of these is in front: file names, | between them */
@@ -32,8 +35,10 @@ void config_set_pin_top(bool on);            /* that one setting, changed from a
 void config_set_exit_ask(bool on);           /* and that one, from the question itself */
 void config_set_last_dir(const WCHAR *dir);  /* and the save dialog's folder, after it closed */
 void config_path(WCHAR *out, int cap);
-/* The name of a file made at that time, without its ending. out: NAME_CAP characters; returns its length. */
-int name_format(int name, const SYSTEMTIME *t, WCHAR *out);
+/* The name of a file made at that time, without its ending. app: a program's file name to put in front of it with
+ * a "_", or NULL; its ".exe" and what a file name cannot hold are left out, and at most APP_CAP characters kept.
+ * out: NAME_CAP characters; returns its length. */
+int name_format(int name, const SYSTEMTIME *t, const WCHAR *app, WCHAR *out);
 
 bool hotkey_parse(const WCHAR *s, UINT *mod, UINT *vk); /* "Ctrl+Alt+A", "F1", "none" */
 void hotkey_format(UINT mod, UINT vk, WCHAR *out);      /* out: >= 40 chars; "none" if vk == 0 */

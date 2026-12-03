@@ -416,14 +416,15 @@ static void show_save_dir(void)
     SetDlgItemTextW(S.page[PG_CAPTURE], IDC_SAVE_DIR, dir);
 }
 
-/* the file names to choose from, each shown as the name it gives right now */
+/* the file names to choose from, each shown as the name it gives right now (without a program's name in front: the
+ * longest would not fit the list) */
 static void show_names(void)
 {
     SYSTEMTIME now;
     GetLocalTime(&now);
     for (int i = 0; i < NAME_COUNT; i++) {
         WCHAR t[NAME_CAP];
-        name_format(i, &now, t);
+        name_format(i, &now, NULL, t);
         SendDlgItemMessageW(S.page[PG_CAPTURE], IDC_NAME, CB_ADDSTRING, 0, (LPARAM)t);
     }
     SendDlgItemMessageW(S.page[PG_CAPTURE], IDC_NAME, CB_SETCURSEL, (WPARAM)S.cfg.name, 0);
@@ -1226,6 +1227,10 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         S.cfg.also_save = IsDlgButtonChecked(page, IDC_ALSO_SAVE) == BST_CHECKED;
         apply();
         break;
+    case IDC_APP_NAME:
+        S.cfg.app_name = IsDlgButtonChecked(page, IDC_APP_NAME) == BST_CHECKED;
+        apply();
+        break;
     case IDC_HELPBTN:
     case IDC_BUILTIN:
         show_help(S.dlg);
@@ -1262,6 +1267,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             show_save_dir();
             S.cfg.name = d.name;
             SendDlgItemMessageW(page, IDC_NAME, CB_SETCURSEL, (WPARAM)d.name, 0);
+            S.cfg.app_name = d.app_name;
+            CheckDlgButton(page, IDC_APP_NAME, d.app_name ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.also_save = d.also_save;
             CheckDlgButton(page, IDC_ALSO_SAVE, d.also_save ? BST_CHECKED : BST_UNCHECKED);
         } else if (page == S.page[PG_HOTKEYS]) {
@@ -1354,6 +1361,7 @@ static const struct {
     {PG_CAPTURE, IDC_SAVE_LABEL, S_C_SAVE_DIR},
     {PG_CAPTURE, IDC_SAVE_PICK, S_C_CHANGE},
     {PG_CAPTURE, IDC_NAME_LABEL, S_C_NAME},
+    {PG_CAPTURE, IDC_APP_NAME, S_C_APP_NAME},
     {PG_CAPTURE, IDC_ALSO_SAVE, S_C_ALSO_SAVE},
     {PG_HOTKEYS, IDC_HK_LABEL1, S_H_CAPTURE}, /* the rows in the order of HK_* */
     {PG_HOTKEYS, IDC_HK_LABEL2, S_H_QUICK},
@@ -1456,6 +1464,7 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         CheckDlgButton(c, IDC_EXIT_ASK, S.cfg.exit_ask ? BST_CHECKED : BST_UNCHECKED);
         show_save_dir();
         show_names();
+        CheckDlgButton(c, IDC_APP_NAME, S.cfg.app_name ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(c, IDC_ALSO_SAVE, S.cfg.also_save ? BST_CHECKED : BST_UNCHECKED);
         SetDlgItemTextW(S.page[PG_ABOUT], IDC_VERSION,
                         S.portable ? L"sniplite " SNIPLITE_VERSION L" portable" : L"sniplite " SNIPLITE_VERSION);

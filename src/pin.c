@@ -172,8 +172,10 @@ static void pin_save(Pin *p)
     /* The dialog runs a nested message loop in which this pin may be closed: while a save
      * is under way, WM_NCDESTROY leaves the picture and the Pin to it. */
     WCHAR path[MAX_PATH * 2];
+    RECT r;
+    GetWindowRect(p->hwnd, &r);
     p->saving++;
-    bool named = save_dialog(path, COUNTOF(path));
+    bool named = save_dialog(path, COUNTOF(path), (r.left + r.right) / 2, (r.top + r.bottom) / 2); /* by what lies beneath */
     bool ok = named && image_save(path, p->img.px, p->img.w, p->img.w, p->img.h);
     p->saving--;
     if (!p->hwnd) {
@@ -519,7 +521,11 @@ bool pin_add(Img *img, int x, int y, bool at_cursor)
     return true;
 }
 
-void pin_also_save(void) { also_save(P.list->img.px, P.list->img.w, P.list->img.h); } /* pin_add puts the newest first */
+void pin_also_save(int x, int y) /* pin_add puts the newest first */
+{
+    const Img *im = &P.list->img;
+    also_save(im->px, im->w, im->h, x + im->w / 2, y + im->h / 2);
+}
 
 bool pin_any_visible(void)
 {

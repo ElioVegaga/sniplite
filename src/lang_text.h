@@ -621,6 +621,10 @@ X(C_SAVE_DIR,
 X(C_CHANGE, "更改…", "變更…", "Change…", "変更…", "변경…", "Changer…", "Ändern…", "Cambiar…")
 X(C_NAME, "文件名格式:", "檔案名稱格式:", "File name format:", "ファイル名の形式:", "파일 이름 형식:", "Format du nom :",
   "Dateinamenformat:", "Formato del nombre:")
+X(C_APP_NAME,
+  "文件名前加上程序名", "檔案名稱前加上程式名稱", "Start the file name with the program's name",
+  "ファイル名の先頭にプログラム名を付ける", "파일 이름 앞에 프로그램 이름 붙이기", "Nom du programme au début du nom de fichier",
+  "Programmnamen vor den Dateinamen setzen", "Anteponer el nombre del programa al del archivo")
 X(C_ALSO_SAVE,
   "截图时同时保存文件", "截圖時同時儲存檔案", "Also save each capture as a file", "キャプチャ時にファイルにも保存する",
   "캡처할 때 파일로도 저장", "Enregistrer aussi chaque capture dans un fichier",

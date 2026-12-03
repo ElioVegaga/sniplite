@@ -14,6 +14,7 @@
 #include "update.h"
 #include "resource.h"
 #include "ov_layout.inc"
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -935,12 +936,57 @@ static void pin_clipboard(void)
         MessageBeep(MB_ICONWARNING);
 }
 
-/* a file's name for this moment, as the settings say, without its ending; returns its length */
-static int file_name(WCHAR *out)
+/* The file name of the program whose window the user saw at that point of the screen (path: MAX_PATH characters);
+ * NULL for the desktop, the taskbar, or none. What cannot be seen there (hidden, cloaked, click-through or wholly
+ * transparent windows) is looked through, and so is sniplite's own: a pin lies where its selection was, a capture
+ * that has just ended may still be there. A Store app is a window of ApplicationFrameHost.exe with the app's own
+ * window inside. Asked only when a file is named, so a capture never waits for it. */
+static const WCHAR *app_at(POINT at, WCHAR *path)
+{
+    static const WCHAR *const shell[] = {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
+    DWORD me = GetCurrentProcessId(), pid = 0;
+    WCHAR cls[32] = L"";
+    HWND w = GetTopWindow(NULL);
+    for (; w; w = GetWindow(w, GW_HWNDNEXT)) {
+        RECT r;
+        BYTE alpha = 255;
+        DWORD how = 0, cloaked = 0;
+        LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
+        if (!IsWindowVisible(w) || (ex & WS_EX_TRANSPARENT) ||
+            (FAILED(DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof r)) && !GetWindowRect(w, &r)) ||
+            !PtInRect(&r, at) || (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked))
+            continue;
+        if ((ex & WS_EX_LAYERED) && GetLayeredWindowAttributes(w, NULL, &alpha, &how) && (how & LWA_ALPHA) && !alpha)
+            continue;
+        if (GetWindowThreadProcessId(w, &pid) && pid != me)
+            break;
+    }
+    if (!w)
+        return NULL;
+    GetClassNameW(w, cls, COUNTOF(cls));
+    for (int i = 0; i < COUNTOF(shell); i++)
+        if (!lstrcmpW(cls, shell[i]))
+            return NULL;
+    HWND core = lstrcmpW(cls, L"ApplicationFrameWindow") ? NULL : FindWindowExW(w, NULL, L"Windows.UI.Core.CoreWindow", NULL);
+    if (core)
+        GetWindowThreadProcessId(core, &pid);
+    DWORD n = MAX_PATH;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    bool known = p && QueryFullProcessImageNameW(p, 0, path, &n);
+    if (p)
+        CloseHandle(p);
+    const WCHAR *name = known ? wcsrchr(path, L'\\') : NULL;
+    return !known ? NULL : name ? name + 1 : path;
+}
+
+/* A file's name for this moment, as the settings say, without its ending; when they say so, with the name of the
+ * program whose window is at that point of the screen in front. Returns its length. */
+static int file_name(WCHAR *out, POINT at)
 {
     SYSTEMTIME now;
+    WCHAR path[MAX_PATH];
     GetLocalTime(&now);
-    return name_format(D.cfg.name, &now, out);
+    return name_format(D.cfg.name, &now, D.cfg.app_name ? app_at(at, path) : NULL, out);
 }
 
 /* A folder of the user's (CSIDL_*), through shell32, which is loaded for it */
@@ -956,11 +1002,11 @@ static bool shell_folder(int csidl, WCHAR *dir)
 
 /* What follows --save-dialog: the file it suggests, then the folders to open in, the one of the file last
  * saved through it and the default save location. Which of them is there is for the helper to find out: a
- * network folder that is gone can keep it waiting for seconds. */
-void save_dialog_args(Str *cmd)
+ * network folder that is gone can keep it waiting for seconds. x, y: the middle of the picture on the screen. */
+void save_dialog_args(Str *cmd, int x, int y)
 {
     WCHAR name[NAME_CAP + 4];
-    lstrcpyW(name + file_name(name), L".png");
+    lstrcpyW(name + file_name(name, (POINT){x, y}), L".png");
     str_add_quoted(cmd, name);
     str_add(cmd, L" ");
     str_add_quoted(cmd, D.cfg.last_dir);
@@ -1015,8 +1061,9 @@ typedef struct {
 #define QUICK_PX 4096
 
 /* The mapping for a picture w by h and the event "its pixels are in it", both for the helper to
- * inherit. Returns the mapping's view with all but the pixels filled in; NULL: no memory. */
-static Quick *quick_open(int w, int h, POINT at, HANDLE give[2])
+ * inherit. Returns the mapping's view with all but the pixels filled in; NULL: no memory. mid: the
+ * point of the screen whose window may name the file. */
+static Quick *quick_open(int w, int h, POINT at, POINT mid, HANDLE give[2])
 {
     uint64_t bytes = QUICK_PX + (uint64_t)w * h * 4;
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
@@ -1025,7 +1072,7 @@ static Quick *quick_open(int w, int h, POINT at, HANDLE give[2])
     Quick *q = give[0] && give[1] ? MapViewOfFile(give[0], FILE_MAP_WRITE, 0, 0, 0) : NULL;
     if (q) {
         q->w = w, q->h = h, q->at = at;
-        file_name(q->name);
+        file_name(q->name, mid);
         lstrcpynW(q->dir, D.cfg.save_dir, MAX_PATH);
     }
     return q;
@@ -1076,7 +1123,7 @@ static void quick_capture(void)
     RECT r = rect_isect(mi.rcMonitor, vs);
     int w = r.right - r.left, h = r.bottom - r.top;
     HANDLE give[2] = {NULL, NULL}, th = NULL; /* the mapping, and an event: the pixels are in it */
-    Quick *q = w > 0 && h > 0 ? quick_open(w, h, at, give) : NULL;
+    Quick *q = w > 0 && h > 0 ? quick_open(w, h, at, at, give) : NULL; /* the window under the mouse names it */
     DWORD started = 0;
     if (q && (th = CreateThread(NULL, 0, quick_helper, give, 0, NULL)) != NULL) {
         OffsetRect(&r, -sh.vx, -sh.vy);
@@ -1117,15 +1164,16 @@ static DWORD WINAPI also_helper(void *give)
 }
 
 /* Called when the copy or the pin is done and the capture is gone, so nothing here delays them.
- * The file is written like a quick capture's, by the same helper, which speaks only when that failed. */
-void also_save(const uint32_t *px, int w, int h)
+ * The file is written like a quick capture's, by the same helper, which speaks only when that failed.
+ * x, y: the middle of where the capture was on the screen. */
+void also_save(const uint32_t *px, int w, int h, int x, int y)
 {
     HANDLE *give = D.cfg.also_save ? mem_alloc(2 * sizeof *give) : NULL, th = NULL;
     if (!give)
         return;
     POINT at = {0, 0};
     GetCursorPos(&at);
-    Quick *q = quick_open(w, h, at, give);
+    Quick *q = quick_open(w, h, at, (POINT){x, y}, give);
     if (q) {
         q->quiet = 1;
         memcpy((uint8_t *)q + QUICK_PX, px, (size_t)w * h * 4);

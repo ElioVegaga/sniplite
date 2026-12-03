@@ -1714,7 +1714,7 @@ FUNC text_image_at
 
 /* ---- save dialog (out of process) ---------------------------------------------------------- */
 
-/* bool save_dialog(WCHAR *path, int cap) */
+/* bool save_dialog(WCHAR *path, int cap, int x, int y) */
 #define SD_EXE 112                      /* WCHAR[MAX_PATH] */
 #define SD_CMD 632                      /* Str */
 #define SD_SA 648
@@ -1727,14 +1727,18 @@ FUNC text_image_at
 #define SD_N 868
 #define SD_BUF 872                      /* WCHAR[MAX_PATH * 2 + 1] */
 #define SD_BUFBYTES 1042
+#define SD_AT 1920                      /* x, y */
+#define SD_FRAME 1936
 FUNC save_dialog
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi
-        ALLOC 1920
+        ALLOC SD_FRAME
         ENDPROLOG
         mov rbx, rcx                    /* path */
         mov esi, edx                    /* cap */
+        mov dword ptr [rsp + SD_AT], r8d
+        mov dword ptr [rsp + SD_AT + 4], r9d
         xor ecx, ecx
         lea rdx, [rsp + SD_EXE]
         mov r8d, K_MAX_PATH
@@ -1750,6 +1754,8 @@ FUNC save_dialog
         lea rdx, [rip + w_arg]
         call str_add
         lea rcx, [rsp + SD_CMD]
+        mov edx, dword ptr [rsp + SD_AT]
+        mov r8d, dword ptr [rsp + SD_AT + 4]
         call save_dialog_args           /* the name and the folders (main.c) */
         cmp qword ptr [rsp + SD_CMD + STR_P], 0
         je .Lsd_false
@@ -1874,7 +1880,7 @@ FUNC save_dialog
 .Lsd_false:
         xor eax, eax
 .Lsd_ret:
-        add rsp, 1920
+        add rsp, SD_FRAME
         pop rdi
         pop rsi
         pop rbx
