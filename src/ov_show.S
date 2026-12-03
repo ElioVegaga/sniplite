@@ -555,6 +555,7 @@ FUNC ov_cancel
         ENDPROLOG
         cmp byte ptr OV(OV_ACTIVE), 0
         je .Lca_ret
+        call capture_closing            /* for the caller of `capture` (main.c) */
         SNAP_END
         cmp byte ptr [rip + ocr_panel_on], 0
         je .Lca_nopanel
@@ -1088,7 +1089,7 @@ FUNC finish
         mov rdx, qword ptr [rsp + FI_OUT + IMG_PX]
         mov r8d, dword ptr [rsp + FI_OUT + IMG_W]
         mov r9d, r8d
-        call clip_put_image
+        call capture_copy               /* clip_put_image, or what `capture` asked for instead (main.c) */
         call ov_cancel                  /* the capture is over before its file is thought of */
         mov rcx, qword ptr [rsp + FI_OUT + IMG_PX]
         mov edx, dword ptr [rsp + FI_OUT + IMG_W]
@@ -1100,7 +1101,7 @@ FUNC finish
         shr eax, 1
         add eax, edi
         mov qword ptr [rsp + 32], rax
-        call also_save                  /* into a file too, while the settings say so (main.c) */
+        call capture_copied             /* also_save: into a file too, while the settings say so (main.c) */
         lea rcx, [rsp + FI_OUT]
         call img_destroy
         jmp .Lfi_ret
@@ -1112,7 +1113,7 @@ FUNC finish
         mov edx, esi
         mov r8d, edi
         xor r9d, r9d
-        call pin_add
+        call capture_pin                /* pin_add (main.c) */
         test al, al
         jz .Lfi_ret
         mov ecx, esi
@@ -1140,7 +1141,7 @@ FUNC finish
         mov rdx, qword ptr [rsp + FI_OUT + IMG_PX]
         mov r8d, dword ptr [rsp + FI_OUT + IMG_W]
         mov r9d, r8d
-        call image_save
+        call capture_saved              /* image_save (main.c) */
         test al, al
         jnz .Lfi_saved
         xor ecx, ecx

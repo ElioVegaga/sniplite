@@ -558,6 +558,7 @@ static void long_end(void)
     img_destroy(&L.barimg);
     mem_free(L.thumb);
     memset(&L, 0, sizeof L);
+    capture_note(END_LONG_DONE, NULL, true);
 }
 
 /* The text of the long picture as it is now. In the panel (it stands beside the region
@@ -638,7 +639,7 @@ static void long_done(int button)
         done = save_dialog(path, COUNTOF(path), (L.rc.left + L.rc.right) / 2, (L.rc.top + L.rc.bottom) / 2);
         if (!L.on || mine != begun)
             return; /* ended while the dialog was open, maybe by a capture that began another */
-        if (done && !image_save(path, L.canvas, L.w, L.w, L.rows)) {
+        if (done && !capture_saved(path, L.canvas, L.w, L.w, L.rows)) {
             MessageBoxW(NULL, T(OV_SAVE_FAILED), L"sniplite", MB_OK | MB_ICONWARNING);
             if (mine != begun)
                 return;
@@ -648,10 +649,10 @@ static void long_done(int button)
         done = img_create(&im, L.w, L.rows);
         if (done) {
             memcpy(im.px, L.canvas, (size_t)L.w * L.rows * 4);
-            done = pin_add(&im, 0, 0, true);
+            done = capture_pin(&im, 0, 0, true);
         }
     } else {
-        done = clip_put_image(daemon, L.canvas, L.w, L.w, L.rows);
+        done = capture_copy(daemon, L.canvas, L.w, L.w, L.rows);
     }
     if (!done) {
         L.rows = rows; /* the picture stays: on with the scrolling */
@@ -750,4 +751,5 @@ void long_begin(void)
         if (wnd[i])
             ShowWindow(wnd[i], SW_SHOWNOACTIVATE);
     SetTimer(L.bar, TIMER_GRAB, 150, NULL); /* the first frame: once the capture window is off the screen */
+    capture_note(END_LONG, NULL, true);
 }

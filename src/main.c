@@ -22,6 +22,8 @@
 #define WM_APP_TRAY (WM_APP + 2)
 #define WM_APP_SETTINGS_DONE (WM_APP + 3)
 #define WM_APP_ALSO_FAILED (WM_APP + 6)
+#define WM_APP_CAPTURE_END (WM_APP + 8) /* posted as a capture of `capture` closed (capture_closing) */
+#define EXIT_PENDING (IPC_PENDING - IPC_BASE) /* cmd_run: the answer comes when the capture is over */
 #define TIMER_MENU_CAPTURE 1
 #define TIMER_UPDATE 2
 #define TIMER_THEME 3 /* a theme that changed during a capture waits for its end */
@@ -291,6 +293,18 @@ static bool resolve_path(const WCHAR *cwd, const WCHAR *file, WCHAR *out, int ca
         return true;
     lstrcpynW(out, file, cap);
     return false;
+}
+
+/* --out: the caller's file or folder as a full path (resolve_path). A folder is one that is there, or a name that ends
+ * with \ or /. */
+static bool out_path(const WCHAR *cwd, const WCHAR *file, WCHAR *out, int cap, bool *folder)
+{
+    int n = lstrlenW(file);
+    if (!resolve_path(cwd, file, out, cap))
+        return false;
+    DWORD a = GetFileAttributesW(out);
+    *folder = (n && (file[n - 1] == L'\\' || file[n - 1] == L'/')) || (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY));
+    return true;
 }
 
 /* the options that set a hotkey, by HK_*, and the NULL that ends a list for args_valid */
@@ -676,7 +690,25 @@ static int cmd_start(int argc, WCHAR **argv, bool json, Str *out)
     return hotkeys_ok() ? EXIT_OK : EXIT_HOTKEY;
 }
 
-static int capture_now(RECT sr, const WCHAR *path, bool clip, bool pin, bool json, Str *out)
+/* One capture opened by `capture` without --rect or --full, from then until it and what it began (a save dialog, a
+ * long screenshot) are over: phase is CAP_NONE again then, the one thing to look at to know whether all is done. */
+enum { CAP_NONE, CAP_OPEN, CAP_CLOSED, CAP_LONG };
+static struct {
+    int phase;
+    int how;                  /* END_*: what came of it so far */
+    RECT r;                   /* the selection on the screen; empty when none was made */
+    bool clip, pin, folder;   /* the outputs asked for in place of the copy: also out, a file or a folder */
+    bool json;
+    bool saved, copied, pinned;
+    WCHAR out[MAX_PATH * 2];
+    WCHAR file[MAX_PATH * 2]; /* the file written, or that could not be */
+    HWND waiter;              /* the reply window of `capture --wait` */
+} K;
+
+static bool folder_file(WCHAR *path, POINT at);
+static void capture_end(int how, const uint32_t *px, int w, int h);
+
+static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, bool json, Str *out)
 {
     Shot sh;
     if (!shot_take(&sh, NULL, NULL)) {
@@ -702,8 +734,9 @@ static int capture_now(RECT sr, const WCHAR *path, bool clip, bool pin, bool jso
     shot_copy(&sh, cr, im.px, w);
     shot_free(&sh);
     bool saved = false, copied = false, pinned = false;
-    if (path)
-        saved = image_save(path, im.px, w, w, h);
+    if (path) /* a folder: the file's name is made for the middle of what was taken */
+        saved = (!folder || folder_file(path, (POINT){(r.left + r.right) / 2, (r.top + r.bottom) / 2})) &&
+                image_save(path, im.px, w, w, h);
     if (clip)
         copied = clip_put_image(D.hwnd, im.px, w, w, h);
     if (pin)
@@ -738,26 +771,36 @@ static int capture_now(RECT sr, const WCHAR *path, bool clip, bool pin, bool jso
 
 static int cmd_capture(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str *out)
 {
-    static const WCHAR *flags[] = {L"--json", L"--full", L"--clip", L"--pin", NULL};
+    static const WCHAR *flags[] = {L"--json", L"--full", L"--clip", L"--pin", L"--wait", NULL};
     static const WCHAR *opts[] = {L"--rect", L"--out", NULL};
     if (!args_valid(argc, argv, flags, opts, 0, out))
         return EXIT_USAGE;
     const WCHAR *rect = opt_val(argc, argv, L"--rect"), *file = opt_val(argc, argv, L"--out");
     bool full = opt_has(argc, argv, L"--full"), clip = opt_has(argc, argv, L"--clip"), pin = opt_has(argc, argv, L"--pin");
+    WCHAR path[MAX_PATH * 2];
+    bool folder = false;
     if (ov_active()) {
         str_add(out, T(CAPTURING));
         return EXIT_FAIL;
     }
-    if (!rect && !full) {
-        if (file || clip || pin) {
-            str_add(out, T(ERR_NEED_RECT));
-            return EXIT_USAGE;
+    if (!rect && !full) { /* the capture F1 opens; what was asked for comes out when it is confirmed the way that copies */
+        if (file && !out_path(cwd, file, path, COUNTOF(path), &folder)) {
+            str_addf(out, T(SAVE_FAILED), path);
+            return EXIT_FAIL;
         }
+        if (K.phase == CAP_CLOSED || K.phase == CAP_LONG) /* the one before is told first */
+            capture_end(K.how, NULL, 0, 0);
+        memset(&K, 0, sizeof K);
+        K.phase = CAP_OPEN;
+        K.clip = clip, K.pin = pin, K.folder = folder, K.json = json;
+        if (file)
+            lstrcpyW(K.out, path);
         if (!ov_begin()) {
+            K.phase = CAP_NONE;
             str_add(out, T(CAP_CANNOT));
             return EXIT_FAIL;
         }
-        return EXIT_OK;
+        return opt_has(argc, argv, L"--wait") ? EXIT_PENDING : EXIT_OK;
     }
     RECT sr;
     if (rect) {
@@ -771,14 +814,13 @@ static int cmd_capture(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str 
         int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         SetRect(&sr, x, y, x + GetSystemMetrics(SM_CXVIRTUALSCREEN), y + GetSystemMetrics(SM_CYVIRTUALSCREEN));
     }
-    WCHAR path[MAX_PATH * 2];
-    if (file && !resolve_path(cwd, file, path, COUNTOF(path))) {
+    if (file && !out_path(cwd, file, path, COUNTOF(path), &folder)) {
         str_addf(out, T(SAVE_FAILED), path);
         return EXIT_FAIL;
     }
     if (!file && !pin)
         clip = true; /* the useful default */
-    return capture_now(sr, file ? path : NULL, clip, pin, json, out);
+    return capture_now(sr, file ? path : NULL, folder, clip, pin, json, out);
 }
 
 static int cmd_pin(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str *out)
@@ -918,7 +960,9 @@ static LRESULT ipc_handle(HWND h, HWND reply, const COPYDATASTRUCT *cd)
         }
     Str out = {0};
     int code = cmd_run(np - 1, parts + 1, parts[0], &out);
-    if (reply && IsWindow(reply)) {
+    if (code == EXIT_PENDING) { /* `capture --wait`: told when the capture is over (capture_end) */
+        K.waiter = reply;
+    } else if (reply && IsWindow(reply)) {
         COPYDATASTRUCT rc = {IPC_REPLY, (DWORD)((out.n + 1) * sizeof(WCHAR)), out.p ? out.p : (WCHAR *)L""};
         SendMessageTimeoutW(reply, WM_COPYDATA, (WPARAM)h, (LPARAM)&rc, SMTO_ABORTIFHUNG, 5000, NULL);
     }
@@ -1230,6 +1274,176 @@ static int quick_save(const WCHAR *arg)
     return ok ? EXIT_OK : EXIT_FAIL;
 }
 
+/* ---- the end of a capture of `capture` ------------------------------------------------------ */
+
+/* A capture's file in the folder path (made when it is not there, with the folders above it): path becomes the file,
+ * named as the settings say, with ".png"; one of the same name gets a number, as a quick capture's does. at: the
+ * middle of the capture on the screen. False when the name does not fit in MAX_PATH * 2 characters. */
+static bool folder_file(WCHAR *path, POINT at)
+{
+    WCHAR name[NAME_CAP];
+    int n = lstrlenW(path);
+    if (n && path[n - 1] == L'\\')
+        path[--n] = 0;
+    for (WCHAR *p = path + 1; p <= path + n; p++) /* each folder in turn, the last one too */
+        if (*p == L'\\' || !*p) {
+            WCHAR c = *p;
+            *p = 0;
+            CreateDirectoryW(path, NULL);
+            *p = c;
+        }
+    int k = file_name(name, at);
+    if (n + k + 9 > MAX_PATH * 2) /* the backslash, the name, "_99.png" and the 0 */
+        return false;
+    n += wsprintfW(path + n, L"\\%s", name);
+    lstrcpyW(path + n, L".png");
+    for (int i = 2; i < 100 && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; i++)
+        wsprintfW(path + n, L"_%d.png", i);
+    return true;
+}
+
+/* Did `capture` ask for outputs in place of the copy? */
+static bool capture_asked(void) { return K.out[0] || K.clip || K.pin; }
+
+/* The one place where a capture of `capture` ends, once it is off the screen: how (END_*), with the picture when it
+ * was confirmed the way that copies (px, w by h). What was asked for comes out in place of the copy, and the caller
+ * of `capture --wait` is told what came out. */
+static void capture_end(int how, const uint32_t *px, int w, int h)
+{
+    static const WCHAR *const kHow[] = {L"cancel", L"copy", L"pin", L"save", L"text", L"long"};
+    if (K.phase == CAP_NONE)
+        return;
+    K.phase = CAP_NONE;
+    K.how = how;
+    bool asked = how == END_COPY && capture_asked();
+    if (asked && px) {
+        Img im;
+        if (K.out[0]) {
+            lstrcpyW(K.file, K.out);
+            K.saved = (!K.folder || folder_file(K.file, (POINT){(K.r.left + K.r.right) / 2, (K.r.top + K.r.bottom) / 2})) &&
+                      image_save(K.file, px, w, w, h);
+        }
+        if (K.clip)
+            K.copied = clip_put_image(D.hwnd, px, w, w, h);
+        if (K.pin && img_create(&im, w, h)) {
+            memcpy(im.px, px, (size_t)w * h * 4);
+            K.pinned = pin_add(&im, K.r.left, K.r.top, false);
+        }
+    }
+    if (!K.waiter)
+        return;
+    /* what had to come out did: each output asked for, else what the button used gives */
+    bool file = asked ? K.out[0] != 0 : how == END_SAVE, clip = asked ? K.clip : how == END_COPY, pin = asked ? K.pin : how == END_PIN;
+    bool ok = (!file || K.saved) && (!clip || K.copied) && (!pin || K.pinned);
+    int code = how == END_CANCEL || (how == END_LONG && !K.saved && !K.copied && !K.pinned) ? EXIT_CANCELLED
+               : ok ? EXIT_OK : EXIT_FAIL;
+    int rw = K.r.right - K.r.left, rh = K.r.bottom - K.r.top;
+    WCHAR c = (WCHAR)(L'0' + code);
+    Str s = {0};
+    str_addn(&s, &c, 1);
+    if (K.json) {
+        str_addf(&s, L"{\"ok\":%s,\"action\":\"%s\",\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"file\":",
+                 code == EXIT_OK ? L"true" : L"false", kHow[how], (int)K.r.left, (int)K.r.top, rw, rh);
+        if (K.file[0])
+            str_add_json(&s, K.file);
+        else
+            str_add(&s, L"null");
+        str_addf(&s, L",\"saved\":%s,\"clipboard\":%s,\"pinned\":%s}\n", K.saved ? L"true" : L"false",
+                 K.copied ? L"true" : L"false", K.pinned ? L"true" : L"false");
+    } else if (how == END_CANCEL) {
+        str_add(&s, T(CAP_CANCELLED));
+    } else {
+        if (how == END_LONG)
+            str_add(&s, T(CAP_LONG));
+        else
+            str_addf(&s, T(CAP_SEL), rw, rh);
+        if (how == END_TEXT)
+            str_add(&s, T(CAP_TEXT));
+        if (K.file[0])
+            str_addf(&s, K.saved ? T(SAVED) : T(SAVE_FAILED), K.file);
+        if (clip || K.copied)
+            str_add(&s, K.copied ? T(COPIED) : T(COPY_FAILED));
+        if (pin || K.pinned)
+            str_add(&s, K.pinned ? T(PINNED) : T(PIN_FAILED));
+    }
+    COPYDATASTRUCT cd = {IPC_DONE, (DWORD)((s.n + 1) * sizeof(WCHAR)), s.p};
+    /* a caller that is gone (Ctrl+C, its window closed) fails at once, one that hangs is not waited for long */
+    if (s.p && IsWindow(K.waiter))
+        SendMessageTimeoutW(K.waiter, WM_COPYDATA, (WPARAM)D.hwnd, (LPARAM)&cd, SMTO_ABORTIFHUNG, 1000, NULL);
+    K.waiter = NULL;
+    str_free(&s);
+}
+
+void capture_note(int how, const WCHAR *file, bool ok)
+{
+    if (K.phase == CAP_NONE)
+        return;
+    if (how == END_LONG_DONE) {
+        if (K.phase == CAP_LONG)
+            capture_end(END_LONG, NULL, 0, 0);
+        return;
+    }
+    if (how == END_LONG)
+        K.phase = CAP_LONG;
+    if (K.how != END_LONG) /* what a long screenshot gives is told with it */
+        K.how = how;
+    if (how == END_SAVE) {
+        K.saved = ok;
+        lstrcpynW(K.file, file, COUNTOF(K.file));
+    } else if (how == END_COPY) {
+        K.copied = ok;
+    } else if (how == END_PIN) {
+        K.pinned = ok;
+    }
+}
+
+/* ov_cancel, while the selection is still there. The end is told from the message loop, so the copy or the pin the
+ * same message goes on to make is part of it; a long screenshot tells its own end. */
+void capture_closing(void)
+{
+    const Shot *sh = (const Shot *)(O + OV_SHOT);
+    const RECT *sel = (const RECT *)(O + OV_SEL);
+    if (K.phase != CAP_OPEN && K.phase != CAP_LONG)
+        return;
+    SetRectEmpty(&K.r);
+    if (*(int32_t *)(O + OV_PHASE) == PH_EDIT)
+        SetRect(&K.r, sh->vx + sel->left, sh->vy + sel->top, sh->vx + sel->right, sh->vy + sel->bottom);
+    if (K.phase == CAP_OPEN) {
+        K.phase = CAP_CLOSED;
+        PostMessageW(D.hwnd, WM_APP_CAPTURE_END, 0, 0);
+    }
+}
+
+bool capture_copy(HWND owner, const uint32_t *px, int stride, int w, int h)
+{
+    if (K.phase == CAP_OPEN && capture_asked())
+        return true; /* capture_end, once the capture is gone */
+    bool ok = clip_put_image(owner, px, stride, w, h);
+    capture_note(END_COPY, NULL, ok);
+    return ok;
+}
+
+void capture_copied(const uint32_t *px, int w, int h, int x, int y)
+{
+    if (K.phase != CAP_CLOSED || !capture_asked())
+        also_save(px, w, h, x, y);
+    capture_end(END_COPY, px, w, h);
+}
+
+bool capture_pin(Img *img, int x, int y, bool at_cursor)
+{
+    bool ok = pin_add(img, x, y, at_cursor);
+    capture_note(END_PIN, NULL, ok);
+    return ok;
+}
+
+bool capture_saved(const WCHAR *path, const uint32_t *px, int stride, int w, int h)
+{
+    bool ok = image_save(path, px, stride, w, h);
+    capture_note(END_SAVE, path, ok);
+    return ok;
+}
+
 /* ---- leaving a capture ---------------------------------------------------------------------- */
 
 static INT_PTR CALLBACK leave_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -1404,6 +1618,10 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_APP_ALSO_FAILED:
         also_failed();
+        return 0;
+    case WM_APP_CAPTURE_END: /* what the capture began in the message that closed it is done */
+        if (K.phase == CAP_CLOSED)
+            capture_end(K.how, NULL, 0, 0);
         return 0;
     case WM_HOTKEY:
         if (wp == HK_CAPTURE) {

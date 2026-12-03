@@ -27,6 +27,7 @@
 #include "ocr.h"
 #include "image.h"
 #include "lang.h"
+#include "overlay.h"
 #include "settings.h"
 #include "shot.h"
 #include "ov_layout.inc"
@@ -289,14 +290,15 @@ void ocr_panel(void)
     H.seen = false;
     ocr_panel_on = 1;
     ocr_follow();
+    capture_note(END_TEXT, NULL, true);
 }
 
 void ocr_copy(void)
 {
     RECT at;
     Pic pic = selection(&at);
-    if (module_there())
-        job_send(OP_COPY, &pic, &at, NULL);
+    if (module_there() && job_send(OP_COPY, &pic, &at, NULL))
+        capture_note(END_TEXT, NULL, true);
 }
 
 void ocr_then(int mode)

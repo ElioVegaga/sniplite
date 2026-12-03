@@ -14,6 +14,7 @@ X(HELP,
   "  sniplite capture             开始截图，和按 F1 一样\n"
   "  sniplite capture --full --out a.png        整个屏幕存成文件\n"
   "  sniplite capture --rect 0,0,800,600        截这块区域到剪贴板\n"
+  "  sniplite capture --wait --out 文件夹\\      选一块区域存进文件夹，选完才返回\n"
   "  sniplite pin [图片]          贴到屏幕，不给图片就贴剪贴板\n"
   "  sniplite ocr                 框选一块区域识别文字，加 --copy 直接复制\n"
   "  sniplite settings            打开首选项\n"
@@ -22,12 +23,12 @@ X(HELP,
   "  sniplite quit                退出\n"
   "\n"
   "小提示：\n"
-  "  capture 还能加 --clip（复制）、--pin（贴图），可以一起用\n"
+  "  capture 还能加 --clip（复制）、--pin（贴图），可以一起用；--out 也可以给文件夹\n"
   "  start 可以临时换热键：--hotkey Ctrl+Alt+A（另有 --pin-hotkey、--toggle-hotkey）\n"
   "  start --gdi 用省内存的截屏方式，--dxgi 换回最快的\n"
   "  任何命令加 --json，输出给程序读\n"
   "\n"
-  "退出码：0 成功，1 失败，2 参数不对，3 没在运行，4 没东西可贴，5 热键被占用\n",
+  "退出码：0 成功，1 失败，2 参数不对，3 没在运行，4 没东西可贴，5 热键被占用，6 截图取消了\n",
 
   "：又快又輕的截圖工具\n"
   "\n"
@@ -35,6 +36,7 @@ X(HELP,
   "  sniplite capture             開始截圖，和按 F1 一樣\n"
   "  sniplite capture --full --out a.png        整個螢幕存成檔案\n"
   "  sniplite capture --rect 0,0,800,600        截這塊區域到剪貼簿\n"
+  "  sniplite capture --wait --out 資料夾\\      選一塊區域存進資料夾，選完才返回\n"
   "  sniplite pin [圖片]          貼到螢幕，不給圖片就貼剪貼簿\n"
   "  sniplite ocr                 框選一塊區域辨識文字，加 --copy 直接複製\n"
   "  sniplite settings            開啟偏好設定\n"
@@ -43,12 +45,12 @@ X(HELP,
   "  sniplite quit                結束\n"
   "\n"
   "小提示：\n"
-  "  capture 還能加 --clip（複製）、--pin（貼圖），可以一起用\n"
+  "  capture 還能加 --clip（複製）、--pin（貼圖），可以一起用；--out 也可以給資料夾\n"
   "  start 可以臨時換快速鍵：--hotkey Ctrl+Alt+A（另有 --pin-hotkey、--toggle-hotkey）\n"
   "  start --gdi 用省記憶體的截圖方式，--dxgi 換回最快的\n"
   "  任何指令加 --json，輸出給程式讀\n"
   "\n"
-  "結束代碼：0 成功，1 失敗，2 參數不對，3 沒在執行，4 沒東西可貼，5 快速鍵被佔用\n",
+  "結束代碼：0 成功，1 失敗，2 參數不對，3 沒在執行，4 沒東西可貼，5 快速鍵被佔用，6 截圖取消了\n",
 
   ": fast, light screenshots\n"
   "\n"
@@ -56,6 +58,7 @@ X(HELP,
   "  sniplite capture             start a capture, like pressing F1\n"
   "  sniplite capture --full --out a.png        save the whole screen to a file\n"
   "  sniplite capture --rect 0,0,800,600        copy that area to the clipboard\n"
+  "  sniplite capture --wait --out folder\\      select an area into that folder; returns when done\n"
   "  sniplite pin [image]         pin an image, or the clipboard without one\n"
   "  sniplite ocr                 select an area and read its text; --copy copies it at once\n"
   "  sniplite settings            open Settings\n"
@@ -64,12 +67,12 @@ X(HELP,
   "  sniplite quit                quit\n"
   "\n"
   "Tips:\n"
-  "  capture also takes --clip (copy) and --pin (pin), together if you like\n"
+  "  capture also takes --clip (copy) and --pin (pin), together if you like; --out also takes a folder\n"
   "  start can set hotkeys for this run: --hotkey Ctrl+Alt+A (also --pin-hotkey, --toggle-hotkey)\n"
   "  start --gdi uses the low-memory capture mode, --dxgi goes back to the fastest\n"
   "  add --json to any command for output a program can read\n"
   "\n"
-  "Exit codes: 0 ok, 1 failed, 2 bad arguments, 3 not running, 4 nothing to pin, 5 hotkey in use\n",
+  "Exit codes: 0 ok, 1 failed, 2 bad arguments, 3 not running, 4 nothing to pin, 5 hotkey in use, 6 cancelled\n",
 
   "：軽くて速いスクリーンショットツール\n"
   "\n"
@@ -77,6 +80,7 @@ X(HELP,
   "  sniplite capture             キャプチャ開始（F1 と同じ）\n"
   "  sniplite capture --full --out a.png        画面全体をファイルに保存\n"
   "  sniplite capture --rect 0,0,800,600        この範囲をクリップボードにコピー\n"
+  "  sniplite capture --wait --out フォルダー\\  範囲を選んでフォルダーに保存、終わってから戻る\n"
   "  sniplite pin [画像]          画像をピン留め（省略時はクリップボード）\n"
   "  sniplite ocr                 範囲を選んで文字を読み取る。--copy でそのままコピー\n"
   "  sniplite settings            設定を開く\n"
@@ -85,12 +89,12 @@ X(HELP,
   "  sniplite quit                終了\n"
   "\n"
   "ヒント：\n"
-  "  capture には --clip（コピー）と --pin（ピン留め）も付けられます（併用可）\n"
+  "  capture には --clip（コピー）と --pin（ピン留め）も付けられます（併用可）。--out にはフォルダーも指定可\n"
   "  start でホットキーを一時変更：--hotkey Ctrl+Alt+A（--pin-hotkey、--toggle-hotkey も）\n"
   "  start --gdi は省メモリ方式、--dxgi で最速の方式に戻します\n"
   "  どのコマンドも --json でプログラム向けの出力になります\n"
   "\n"
-  "終了コード：0 成功、1 失敗、2 引数エラー、3 未起動、4 ピン留め対象なし、5 ホットキー使用中\n",
+  "終了コード：0 成功、1 失敗、2 引数エラー、3 未起動、4 ピン留め対象なし、5 ホットキー使用中、6 キャンセル\n",
 
   ": 가볍고 빠른 화면 캡처 도구\n"
   "\n"
@@ -98,6 +102,7 @@ X(HELP,
   "  sniplite capture             캡처 시작 (F1과 같음)\n"
   "  sniplite capture --full --out a.png        전체 화면을 파일로 저장\n"
   "  sniplite capture --rect 0,0,800,600        이 영역을 클립보드에 복사\n"
+  "  sniplite capture --wait --out 폴더\\        영역을 골라 폴더에 저장, 끝나면 돌아옴\n"
   "  sniplite pin [이미지]        화면에 고정 (이미지가 없으면 클립보드)\n"
   "  sniplite ocr                 영역을 선택해 텍스트 인식, --copy 는 바로 복사\n"
   "  sniplite settings            설정 열기\n"
@@ -106,12 +111,12 @@ X(HELP,
   "  sniplite quit                종료\n"
   "\n"
   "팁:\n"
-  "  capture에 --clip(복사), --pin(고정)을 함께 쓸 수 있습니다\n"
+  "  capture에 --clip(복사), --pin(고정)을 함께 쓸 수 있습니다. --out에는 폴더도 됩니다\n"
   "  start로 단축키를 임시 변경: --hotkey Ctrl+Alt+A (--pin-hotkey, --toggle-hotkey도 가능)\n"
   "  start --gdi는 메모리 절약 방식을 쓰고, --dxgi는 가장 빠른 방식으로 되돌립니다\n"
   "  어떤 명령이든 --json을 붙이면 프로그램용 출력이 됩니다\n"
   "\n"
-  "종료 코드: 0 성공, 1 실패, 2 잘못된 인수, 3 실행 중 아님, 4 고정할 것 없음, 5 단축키 사용 중\n",
+  "종료 코드: 0 성공, 1 실패, 2 잘못된 인수, 3 실행 중 아님, 4 고정할 것 없음, 5 단축키 사용 중, 6 취소됨\n",
 
   " : des captures d'écran rapides et légères\n"
   "\n"
@@ -119,6 +124,7 @@ X(HELP,
   "  sniplite capture             lancer une capture, comme avec F1\n"
   "  sniplite capture --full --out a.png        enregistrer tout l'écran dans un fichier\n"
   "  sniplite capture --rect 0,0,800,600        copier cette zone dans le presse-papiers\n"
+  "  sniplite capture --wait --out dossier\\     choisir une zone pour ce dossier, attendre la fin\n"
   "  sniplite pin [image]         épingler une image, sinon le presse-papiers\n"
   "  sniplite ocr                 sélectionner une zone et lire son texte ; --copy le copie aussitôt\n"
   "  sniplite settings            ouvrir les préférences\n"
@@ -127,12 +133,12 @@ X(HELP,
   "  sniplite quit                quitter\n"
   "\n"
   "Astuces :\n"
-  "  capture accepte aussi --clip (copier) et --pin (épingler), ensemble si besoin\n"
+  "  capture accepte aussi --clip (copier) et --pin (épingler), ensemble si besoin ; --out accepte un dossier\n"
   "  start peut changer les raccourcis pour cette fois : --hotkey Ctrl+Alt+A (aussi --pin-hotkey, --toggle-hotkey)\n"
   "  start --gdi choisit la capture économe en mémoire, --dxgi revient à la plus rapide\n"
   "  ajoutez --json à une commande pour une sortie lisible par un programme\n"
   "\n"
-  "Codes de sortie : 0 succès, 1 échec, 2 arguments invalides, 3 non lancé, 4 rien à épingler, 5 raccourci déjà pris\n",
+  "Codes de sortie : 0 succès, 1 échec, 2 arguments invalides, 3 non lancé, 4 rien à épingler, 5 raccourci déjà pris, 6 annulée\n",
 
   ": schnelles, schlankes Screenshot-Tool\n"
   "\n"
@@ -140,6 +146,7 @@ X(HELP,
   "  sniplite capture             Aufnahme starten, wie mit F1\n"
   "  sniplite capture --full --out a.png        ganzen Bildschirm in eine Datei speichern\n"
   "  sniplite capture --rect 0,0,800,600        diesen Bereich in die Zwischenablage kopieren\n"
+  "  sniplite capture --wait --out Ordner\\      Bereich wählen, in diesen Ordner; wartet bis zum Ende\n"
   "  sniplite pin [Bild]          Bild anheften, ohne Bild die Zwischenablage\n"
   "  sniplite ocr                 Bereich wählen und Text erkennen; --copy kopiert ihn sofort\n"
   "  sniplite settings            Einstellungen öffnen\n"
@@ -148,12 +155,12 @@ X(HELP,
   "  sniplite quit                beenden\n"
   "\n"
   "Tipps:\n"
-  "  capture kennt auch --clip (kopieren) und --pin (anheften), auch zusammen\n"
+  "  capture kennt auch --clip (kopieren) und --pin (anheften), auch zusammen; --out nimmt auch einen Ordner\n"
   "  start kann Tastenkürzel für diesen Lauf setzen: --hotkey Ctrl+Alt+A (auch --pin-hotkey, --toggle-hotkey)\n"
   "  start --gdi nimmt den sparsamen Aufnahmemodus, --dxgi wieder den schnellsten\n"
   "  mit --json liefert jeder Befehl eine Ausgabe für Programme\n"
   "\n"
-  "Exitcodes: 0 ok, 1 Fehler, 2 falsche Argumente, 3 läuft nicht, 4 nichts zum Anheften, 5 Tastenkürzel belegt\n",
+  "Exitcodes: 0 ok, 1 Fehler, 2 falsche Argumente, 3 läuft nicht, 4 nichts zum Anheften, 5 Tastenkürzel belegt, 6 abgebrochen\n",
 
   ": capturas de pantalla rápidas y ligeras\n"
   "\n"
@@ -161,6 +168,7 @@ X(HELP,
   "  sniplite capture             iniciar una captura, como con F1\n"
   "  sniplite capture --full --out a.png        guardar toda la pantalla en un archivo\n"
   "  sniplite capture --rect 0,0,800,600        copiar esa zona al portapapeles\n"
+  "  sniplite capture --wait --out carpeta\\     elegir una zona para esa carpeta y esperar al final\n"
   "  sniplite pin [imagen]        fijar una imagen o, sin ella, el portapapeles\n"
   "  sniplite ocr                 seleccionar una zona y leer su texto; --copy lo copia al momento\n"
   "  sniplite settings            abrir los ajustes\n"
@@ -169,12 +177,12 @@ X(HELP,
   "  sniplite quit                salir\n"
   "\n"
   "Consejos:\n"
-  "  capture también admite --clip (copiar) y --pin (fijar), juntos si quieres\n"
+  "  capture también admite --clip (copiar) y --pin (fijar), juntos si quieres; --out admite una carpeta\n"
   "  start puede cambiar los atajos para esta vez: --hotkey Ctrl+Alt+A (también --pin-hotkey, --toggle-hotkey)\n"
   "  start --gdi usa el modo ligero, --dxgi vuelve al rápido\n"
   "  añade --json a cualquier comando para una salida legible por programas\n"
   "\n"
-  "Códigos de salida: 0 correcto, 1 error, 2 argumentos incorrectos, 3 no iniciado, 4 nada que fijar, 5 atajo en uso\n")
+  "Códigos de salida: 0 correcto, 1 error, 2 argumentos incorrectos, 3 no iniciado, 4 nada que fijar, 5 atajo en uso, 6 cancelada\n")
 
 X(NO_EXE,
   "找不到 sniplite.exe，它必须和 sniplite.com 放在同一个文件夹里\n",
@@ -239,6 +247,11 @@ X(NOT_RUNNING,
   "sniplite 没有在运行\n", "sniplite 沒有在執行\n", "sniplite is not running\n",
   "sniplite は起動していません\n", "sniplite가 실행 중이 아닙니다\n", "sniplite n'est pas lancé\n",
   "sniplite läuft nicht\n", "sniplite no está en ejecución\n")
+X(GONE,
+  "sniplite 在截图结束前退出了\n", "sniplite 在截圖結束前結束了\n", "sniplite quit before the capture ended\n",
+  "キャプチャの終了前に sniplite が終了しました\n", "캡처가 끝나기 전에 sniplite가 종료되었습니다\n",
+  "sniplite s'est fermé avant la fin de la capture\n", "sniplite wurde vor dem Ende der Aufnahme beendet\n",
+  "sniplite se cerró antes de terminar la captura\n")
 X(NO_CONNECT,
   "无法连接 sniplite 后台进程\n", "無法連線到 sniplite 背景處理程序\n",
   "Cannot reach the sniplite background process\n", "sniplite のバックグラウンドプロセスに接続できません\n",
@@ -427,13 +440,10 @@ X(PIN_FAILED,
 X(CAPTURING,
   "正在截图中\n", "正在截圖\n", "A capture is in progress\n", "キャプチャ中です\n", "캡처 중입니다\n",
   "Capture en cours\n", "Eine Aufnahme läuft bereits\n", "Captura en curso\n")
-X(ERR_NEED_RECT,
-  "--out / --clip / --pin 需要和 --rect 或 --full 一起用\n",
-  "--out / --clip / --pin 需要和 --rect 或 --full 一起用\n",
-  "--out / --clip / --pin need --rect or --full\n", "--out / --clip / --pin には --rect か --full が必要です\n",
-  "--out / --clip / --pin은 --rect 또는 --full과 함께 써야 합니다\n",
-  "--out / --clip / --pin exigent --rect ou --full\n", "--out / --clip / --pin brauchen --rect oder --full\n",
-  "--out / --clip / --pin requieren --rect o --full\n")
+/* `capture --wait`: how the capture ended */
+X(CAP_SEL,
+  "已截取 %d×%d\n", "已截圖 %d×%d\n", "Captured %d×%d\n", "%d×%d をキャプチャしました\n", "%d×%d 캡처됨\n",
+  "Capturé %d×%d\n", "%d×%d aufgenommen\n", "Capturado %d×%d\n")
 X(CAP_CANNOT,
   "无法开始截图\n", "無法開始截圖\n", "Cannot start a capture\n", "キャプチャを開始できません\n",
   "캡처를 시작할 수 없습니다\n", "Impossible de lancer la capture\n", "Aufnahme lässt sich nicht starten\n",
@@ -1034,5 +1044,16 @@ X(SAVE_FILTER,
   "Imagen PNG (*.png)|*.png|Imagen JPEG (*.jpg)|*.jpg;*.jpeg|Imagen BMP (*.bmp)|*.bmp|")
 X(SAVE_TITLE, "保存截图", "儲存截圖", "Save the capture", "キャプチャを保存", "캡처 저장",
   "Enregistrer la capture", "Aufnahme speichern", "Guardar captura")
+
+/* ---- more of `capture --wait` (CAP_SEL): here at the end, so the numbers of the rows the capture uses stay ---- */
+X(CAP_TEXT,
+  "已识别文字\n", "已辨識文字\n", "Text recognized\n", "テキストを認識しました\n", "텍스트 인식됨\n",
+  "Texte reconnu\n", "Text erkannt\n", "Texto reconocido\n")
+X(CAP_LONG,
+  "长截图已结束\n", "長截圖已結束\n", "Long screenshot ended\n", "長いスクリーンショットを終了しました\n",
+  "긴 스크린샷 종료됨\n", "Capture longue terminée\n", "Lange Aufnahme beendet\n", "Captura larga terminada\n")
+X(CAP_CANCELLED,
+  "截图已取消\n", "截圖已取消\n", "Capture cancelled\n", "キャプチャをキャンセルしました\n", "캡처 취소됨\n",
+  "Capture annulée\n", "Aufnahme abgebrochen\n", "Captura cancelada\n")
 
 #endif

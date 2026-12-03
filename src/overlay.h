@@ -23,6 +23,18 @@ bool leave_ok(HWND owner);  /* the question alone, above owner; true: leave */
 /* main.c: a capture was copied or pinned and is off the screen. While the settings say "also save",
  * its picture goes into a file too. x, y: the middle of where it was on the screen. */
 void also_save(const uint32_t *px, int w, int h, int x, int y);
+/* main.c: what came of a capture, for the caller of `capture` (capture_end). The capture tells the copy, the pin, a
+ * file saved through the dialog, the text panel used (END_TEXT), a long screenshot begun with its selection (END_LONG),
+ * that long screenshot over (END_LONG_DONE), and that it closes (capture_closing, from ov_cancel). Each capture_*
+ * below does what the function it stands in for does, and tells it. */
+enum { END_CANCEL, END_COPY, END_PIN, END_SAVE, END_TEXT, END_LONG, END_LONG_DONE };
+void capture_note(int how, const WCHAR *file, bool ok);
+void capture_closing(void);
+/* clip_put_image; nothing yet when `capture` asked for outputs in place of the copy */
+bool capture_copy(HWND owner, const uint32_t *px, int stride, int w, int h);
+void capture_copied(const uint32_t *px, int w, int h, int x, int y); /* also_save, after the copy */
+bool capture_pin(Img *img, int x, int y, bool at_cursor);             /* pin_add */
+bool capture_saved(const WCHAR *path, const uint32_t *px, int stride, int w, int h); /* image_save */
 
 /* scroll.c: the long screenshot. long_begin is called by the capture, which closes
  * right after: its selection becomes the region that grows as the user scrolls. */

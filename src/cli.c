@@ -182,7 +182,7 @@ int wmain(int argc, WCHAR **argv)
     Str reply = {0};
     int code = ipc_call(d, ac, av, &reply);
     if (code < 0) {
-        print(T(NO_CONNECT), true);
+        print(code == -2 ? T(GONE) : T(NO_CONNECT), true);
         str_free(&reply);
         return EXIT_FAIL;
     }
