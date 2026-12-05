@@ -1008,11 +1008,12 @@ static void pin_clipboard(void)
 }
 
 /* The file name of the program whose window the user saw at that point of the screen (path: MAX_PATH characters);
- * NULL for the desktop, the taskbar, or none. What cannot be seen there (hidden, cloaked, click-through or wholly
+ * NULL for the desktop, the taskbar, or none. With title (MAX_PATH characters), that window's title instead, unless
+ * nothing of it would be left in a file's name. What cannot be seen there (hidden, cloaked, click-through or wholly
  * transparent windows) is looked through, and so is sniplite's own: a pin lies where its selection was, a capture
  * that has just ended may still be there. A Store app is a window of ApplicationFrameHost.exe with the app's own
- * window inside. Asked only when a file is named, so a capture never waits for it. */
-static const WCHAR *app_at(POINT at, WCHAR *path)
+ * window inside; its title is the frame's. Asked only when a file is named, so a capture never waits for it. */
+static const WCHAR *app_at(POINT at, WCHAR *path, WCHAR *title)
 {
     static const WCHAR *const shell[] = {L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"};
     DWORD me = GetCurrentProcessId(), pid = 0;
@@ -1038,6 +1039,8 @@ static const WCHAR *app_at(POINT at, WCHAR *path)
     for (int i = 0; i < COUNTOF(shell); i++)
         if (!lstrcmpW(cls, shell[i]))
             return NULL;
+    if (title && GetWindowTextW(w, title, MAX_PATH) && name_app(title, path)) /* not asked of another program */
+        return title;
     HWND core = lstrcmpW(cls, L"ApplicationFrameWindow") ? NULL : FindWindowExW(w, NULL, L"Windows.UI.Core.CoreWindow", NULL);
     if (core)
         GetWindowThreadProcessId(core, &pid);
@@ -1051,13 +1054,13 @@ static const WCHAR *app_at(POINT at, WCHAR *path)
 }
 
 /* A file's name for this moment, as the settings say, without its ending; when they say so, with the name of the
- * program whose window is at that point of the screen in front. Returns its length. */
+ * program whose window is at that point of the screen, or that window's title, in front. Returns its length. */
 static int file_name(WCHAR *out, POINT at)
 {
     SYSTEMTIME now;
-    WCHAR path[MAX_PATH];
+    WCHAR path[MAX_PATH], title[MAX_PATH];
     GetLocalTime(&now);
-    return name_format(D.cfg.name, &now, D.cfg.app_name ? app_at(at, path) : NULL, out);
+    return name_format(D.cfg.name, &now, D.cfg.app_name ? app_at(at, path, D.cfg.app_title ? title : NULL) : NULL, out);
 }
 
 /* A folder of the user's (CSIDL_*), through shell32, which is loaded for it */

@@ -97,7 +97,7 @@ Select the area, click the long screenshot button (Ctrl+L) and scroll the page y
 
 **Where are my captures saved?**
 
-Ctrl+S opens the save dialog in the folder you last saved to; the first time, or if that folder is gone, in the default save location if you changed it, else in Pictures. Quick captures (Shift+F1) go straight into the default save location, which is the desktop until you change it on the Capture page of Settings. Tick "Also save each capture as a file" there, and every capture you copy or pin goes into that folder too. Under File name format, on the same page, you pick how the files are named, from a few patterns with the date and time. Tick "Start the file name with the program's name" below it, and each name begins with the program whose window you captured, as in `Obsidian_sniplite_2026-12-03_10-15-00.png`.
+Ctrl+S opens the save dialog in the folder you last saved to; the first time, or if that folder is gone, in the default save location if you changed it, else in Pictures. Quick captures (Shift+F1) go straight into the default save location, which is the desktop until you change it on the Capture page of Settings. Tick "Also save each capture as a file" there, and every capture you copy or pin goes into that folder too. Under File name format, on the same page, you pick how the files are named, from a few patterns with the date and time. Tick "Start the file name with:" below it, and each name begins with the program whose window you captured, as in `Obsidian_sniplite_2026-12-03_10-15-00.png`, or with that window's title, as you choose in the list under it.
 
 **What if the hotkeys get in the way of a game?**
 

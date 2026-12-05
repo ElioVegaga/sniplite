@@ -23,6 +23,7 @@ typedef struct {
     int detect;                       /* DETECT_* (ov_layout.inc) */
     int name;                         /* which of the NAME_COUNT file names (name_format) */
     bool app_name;                    /* the program whose window was captured goes in front of the file's name */
+    int app_title;                    /* and by what: 0 the program's name, 1 the window's title */
     bool open_capture;                /* sniplite opened by hand starts a capture, and quits when it is done */
     WCHAR save_dir[MAX_PATH];         /* default save location; empty: the desktop */
     WCHAR last_dir[MAX_PATH];         /* the folder of the file last saved through the save dialog */
@@ -36,10 +37,13 @@ void config_set_pin_top(bool on);            /* that one setting, changed from a
 void config_set_exit_ask(bool on);           /* and that one, from the question itself */
 void config_set_last_dir(const WCHAR *dir);  /* and the save dialog's folder, after it closed */
 void config_path(WCHAR *out, int cap);
-/* The name of a file made at that time, without its ending. app: a program's file name to put in front of it with
- * a "_", or NULL; its ".exe" and what a file name cannot hold are left out, and at most APP_CAP characters kept.
- * out: NAME_CAP characters; returns its length. */
+/* The name of a file made at that time, without its ending. app: a program's file name or a window's title to put in
+ * front of it with a "_", or NULL; as name_app makes it. out: NAME_CAP characters; returns its length. */
 int name_format(int name, const SYSTEMTIME *t, const WCHAR *app, WCHAR *out);
+/* That text as it goes into a file's name: a final ".exe" and what a file name cannot hold left out, a run of white
+ * space made one space, no spaces or dots at either end, at most APP_CAP characters. out: APP_CAP characters, not
+ * ended with a 0; returns its length, 0 when nothing is left (or app is NULL). */
+int name_app(const WCHAR *app, WCHAR *out);
 
 bool hotkey_parse(const WCHAR *s, UINT *mod, UINT *vk); /* "Ctrl+Alt+A", "F1", "none" */
 void hotkey_format(UINT mod, UINT vk, WCHAR *out);      /* out: >= 40 chars; "none" if vk == 0 */

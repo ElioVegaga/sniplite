@@ -121,19 +121,38 @@ static const WCHAR *kNames[NAME_COUNT] = {L"sniplite_yyyy-MM-dd_HH-mm-ss",   L"s
                                           L"yyyy-MM-dd_HH-mm-ss",            L"yyyyMMdd_HHmmss",
                                           L"yyyyMMddHHmmss"};
 
+int name_app(const WCHAR *app, WCHAR *out)
+{
+    WCHAR *o = out;
+    bool gap = false;
+    int n = app ? lstrlenW(app) : 0;
+    if (n > 4 && !lstrcmpiW(app + n - 4, L".exe"))
+        n -= 4;
+    for (int i = 0; i < n && o - out < APP_CAP; i++) {
+        WCHAR c = app[i];
+        if (c < L' ' || wcschr(L"<>:\"/\\|?*", c) || (o == out && c == L'.'))
+            continue;
+        if (c == L' ' || c == 0xa0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200a)) { /* the spaces of Unicode */
+            gap = o > out;
+            continue;
+        }
+        if (gap)
+            *o++ = L' ', gap = false;
+        if (o - out < APP_CAP)
+            *o++ = c;
+    }
+    if (o - out == APP_CAP && IS_HIGH_SURROGATE(o[-1])) /* half a character */
+        o--;
+    while (o > out && (o[-1] == L' ' || o[-1] == L'.'))
+        o--;
+    return (int)(o - out);
+}
+
 int name_format(int name, const SYSTEMTIME *t, const WCHAR *app, WCHAR *out)
 {
     static const WCHAR letter[] = L"yMdHms";
     static const uint8_t part[] = {0, 1, 3, 4, 5, 6}; /* that WORD of a SYSTEMTIME */
-    WCHAR *o = out;
-    int n = app ? lstrlenW(app) : 0;
-    if (n > 4 && !lstrcmpiW(app + n - 4, L".exe"))
-        n -= 4;
-    for (int i = 0; i < n && o - out < APP_CAP; i++)
-        if (app[i] >= L' ' && !wcschr(L"<>:\"/\\|?*", app[i]))
-            *o++ = app[i];
-    if (o - out == APP_CAP && IS_HIGH_SURROGATE(o[-1])) /* half a character */
-        o--;
+    WCHAR *o = out + name_app(app, out);
     if (o > out)
         *o++ = L'_';
     for (const WCHAR *p = kNames[name]; *p;) {
@@ -235,6 +254,7 @@ bool config_load(Config *c)
     c->detect = ini_pick(path, L"detect", kDetects, COUNTOF(kDetects));
     c->name = ini_pick(path, L"file_name", kNames, NAME_COUNT);
     c->app_name = GetPrivateProfileIntW(L"sniplite", L"app_name", 0, path) != 0;
+    c->app_title = GetPrivateProfileIntW(L"sniplite", L"app_title", 0, path) != 0;
     c->open_capture = GetPrivateProfileIntW(L"sniplite", L"open_capture", 0, path) != 0;
     char *text = ini_text(path);
     ini_utf8(text, "save_dir", c->save_dir, COUNTOF(c->save_dir));
@@ -265,9 +285,10 @@ bool config_save(const Config *c)
     str_addf(&s, L"block_fullscreen=%d\r\nblock_apps=%s\r\n", c->block_fullscreen ? 1 : 0, c->block_apps);
     str_addf(&s, L"capture=%s\r\ntray=%d\r\nauto_update=%d\r\npin_top=%d\r\npin_text=%d\r\n", c->gdi ? L"gdi" : L"dxgi",
              c->tray ? 1 : 0, c->auto_update ? 1 : 0, c->pin_top ? 1 : 0, c->pin_text ? 1 : 0);
-    str_addf(&s, L"exit_ask=%d\r\ntheme=%s\r\ndetect=%s\r\nalso_save=%d\r\nfile_name=%s\r\napp_name=%d\r\nopen_capture=%d\r\nsave_dir=",
+    str_addf(&s, L"exit_ask=%d\r\ntheme=%s\r\ndetect=%s\r\nalso_save=%d\r\nfile_name=%s\r\napp_name=%d\r\napp_title=%d\r\n"
+             L"open_capture=%d\r\nsave_dir=",
              c->exit_ask ? 1 : 0, kThemes[c->theme], kDetects[c->detect], c->also_save ? 1 : 0, kNames[c->name],
-             c->app_name ? 1 : 0, c->open_capture ? 1 : 0);
+             c->app_name ? 1 : 0, c->app_title ? 1 : 0, c->open_capture ? 1 : 0);
     str_add(&s, c->save_dir); /* by itself: str_addf stops at 1024 characters */
     str_add(&s, L"\r\nlast_dir=");
     str_add(&s, c->last_dir);

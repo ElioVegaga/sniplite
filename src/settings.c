@@ -1112,7 +1112,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             set_language(lang);
         return;
     }
-    int *choice = id == IDC_THEME ? &S.cfg.theme : id == IDC_DETECT ? &S.cfg.detect : id == IDC_NAME ? &S.cfg.name : NULL;
+    int *choice = id == IDC_THEME ? &S.cfg.theme : id == IDC_DETECT ? &S.cfg.detect : id == IDC_NAME ? &S.cfg.name
+                 : id == IDC_APP_TITLE ? &S.cfg.app_title : NULL;
     if (choice) { /* a list of a setting's values, in their order */
         int i = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
         if (code == CBN_SELCHANGE && i >= 0) {
@@ -1235,6 +1236,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         break;
     case IDC_APP_NAME:
         S.cfg.app_name = IsDlgButtonChecked(page, IDC_APP_NAME) == BST_CHECKED;
+        EnableWindow(GetDlgItem(page, IDC_APP_TITLE), S.cfg.app_name); /* it keeps its choice */
         apply();
         break;
     case IDC_HELPBTN:
@@ -1277,6 +1279,9 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             SendDlgItemMessageW(page, IDC_NAME, CB_SETCURSEL, (WPARAM)d.name, 0);
             S.cfg.app_name = d.app_name;
             CheckDlgButton(page, IDC_APP_NAME, d.app_name ? BST_CHECKED : BST_UNCHECKED);
+            S.cfg.app_title = d.app_title;
+            SendDlgItemMessageW(page, IDC_APP_TITLE, CB_SETCURSEL, (WPARAM)d.app_title, 0);
+            EnableWindow(GetDlgItem(page, IDC_APP_TITLE), d.app_name);
             S.cfg.also_save = d.also_save;
             CheckDlgButton(page, IDC_ALSO_SAVE, d.also_save ? BST_CHECKED : BST_UNCHECKED);
         } else if (page == S.page[PG_HOTKEYS]) {
@@ -1475,6 +1480,10 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         show_save_dir();
         show_names();
         CheckDlgButton(c, IDC_APP_NAME, S.cfg.app_name ? BST_CHECKED : BST_UNCHECKED);
+        for (int i = 0; i < 2; i++) /* in the order of app_title */
+            SendDlgItemMessageW(c, IDC_APP_TITLE, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_APP_PROGRAM + i]);
+        SendDlgItemMessageW(c, IDC_APP_TITLE, CB_SETCURSEL, (WPARAM)S.cfg.app_title, 0);
+        EnableWindow(GetDlgItem(c, IDC_APP_TITLE), S.cfg.app_name);
         CheckDlgButton(c, IDC_ALSO_SAVE, S.cfg.also_save ? BST_CHECKED : BST_UNCHECKED);
         SetDlgItemTextW(S.page[PG_ABOUT], IDC_VERSION,
                         S.portable ? L"sniplite " SNIPLITE_VERSION L" portable" : L"sniplite " SNIPLITE_VERSION);

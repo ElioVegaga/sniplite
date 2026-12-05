@@ -100,6 +100,7 @@
 #define IDC_HK_APPS 231
 #define IDC_APP_NAME 239 /* the program's name in front of a file's */
 #define IDC_OPEN_CAPTURE 240 /* opened by hand: a capture, then quit */
+#define IDC_APP_TITLE 241 /* the program's name or the window's title */
 
 /* the list of programs the hotkeys step aside for (settings.c), and its text */
 #define IDD_APPS 115
