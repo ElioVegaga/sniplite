@@ -59,10 +59,13 @@ Il existe aussi deux versions portables, sans installation : `sniplite_<version>
 | **Ctrl+O** | Reconnaître le texte de la sélection |
 | **Ctrl+Shift+C** | Copier le texte de la sélection |
 | **Ctrl+L** | Capture défilante : faites défiler, elle s'assemble |
+| **Ctrl+R** | Saisir la position et la taille de la sélection, ou choisir un préréglage |
 | **Esc** | Annuler la capture |
 | **Flèches**, **W A S D** | Déplacer le curseur ou la sélection d'un pixel ; de dix avec Shift |
 | **Molette** | Pendant la capture : choisir une fenêtre plus grande ou plus petite ; sur une épingle : zoomer |
 | **Double-clic** | Fermer une épingle |
+
+Un clic sur l'étiquette de taille au-dessus d'une sélection ouvre la même fenêtre : position et taille en pixels, comme les prend `sniplite capture --rect`, et des préréglages comme 1920 × 1080.
 
 ## Questions fréquentes
 

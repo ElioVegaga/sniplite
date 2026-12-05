@@ -68,6 +68,7 @@
 #define K_D 0x44                        /* = 'D' */
 #define K_L 0x4C                        /* = 'L' */
 #define K_O 0x4F                        /* = 'O' */
+#define K_R 0x52                        /* = 'R' */
 #define K_S 0x53                        /* = 'S' */
 #define K_T 0x54                        /* = 'T' */
 #define K_V 0x56                        /* = 'V' */
@@ -447,10 +448,28 @@ FUNC on_lbutton_down
         mov rcx, rbx
         call hit_edges
         test eax, eax
-        jz .Lld_tool
+        jz .Lld_label
         mov dword ptr [rip + O + OV_DRAG], DR_RESIZE
         mov dword ptr [rip + O + OV_EDGES], eax
         jmp .Lld_drag0
+.Lld_label:                             /* the size label above the selection: its dialog (where there is no
+                                           room above, it is drawn inside, and the click is the picture's) */
+        mov eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_T]
+        cmp eax, dword ptr [rip + O + OV_SEL + RC_T]
+        jge .Lld_tool
+        cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_L]
+        jl .Lld_tool
+        cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_R]
+        jge .Lld_tool
+        mov rax, rbx
+        shr rax, 32
+        cmp eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_T]
+        jl .Lld_tool
+        cmp eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_B]
+        jge .Lld_tool
+        add rsp, 80
+        pop rbx
+        jmp size_dialog
 .Lld_tool:
         cmp dword ptr [rip + O + OV_TOOL], T_TEXT
         jne .Lld_target
@@ -1026,6 +1045,8 @@ FUNC on_key
         je .Lky_redo
         cmp ebx, K_A
         je .Lky_all
+        cmp ebx, K_R
+        je .Lky_size
         lea eax, [rbx - K_1]            /* Ctrl+1..9: the tools */
         cmp eax, 8
         ja .Lky_ret
@@ -1137,6 +1158,17 @@ FUNC on_key
 .Lky_redo:
         call redo
         jmp .Lky_refresh
+.Lky_size:                              /* Ctrl+R: the selection's position and size typed in */
+        cmp dword ptr [rip + O + OV_DRAG], DR_NONE
+        jne .Lky_ret
+        cmp byte ptr [rip + O + OV_LDOWN], 0
+        jne .Lky_ret
+        add rsp, 56
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        jmp size_dialog
 .Lky_all:                               /* Ctrl+A: the monitor under the cursor */
         cmp dword ptr [rip + O + OV_DRAG], DR_NONE
         jne .Lky_ret
@@ -1165,6 +1197,31 @@ FUNC on_key
         pop rdi
         pop rsi
         pop rbx
+        ret
+ENDF
+
+/* void size_dialog(void): the selection's position and size typed in or picked (main.c, size_ask). Confirmed,
+ * it is taken as Ctrl+A takes a monitor: while choosing, editing begins with it; else it is O.sel, which the
+ * rest follows (sel_changed), as when a handle is dragged. */
+SFUNC size_dialog
+        ALLOC 56                        /* RECT at 32 */
+        ENDPROLOG
+        call release_capture
+        lea rcx, [rsp + 32]
+        call size_ask
+        test al, al
+        jz 2f
+        cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
+        jne 1f
+        lea rcx, [rsp + 32]
+        call enter_edit
+        jmp 2f
+1:      movups xmm0, xmmword ptr [rsp + 32]
+        movups xmmword ptr [rip + O + OV_SEL], xmm0
+        call sel_changed
+        add rsp, 56
+        jmp refresh
+2:      add rsp, 56
         ret
 ENDF
 

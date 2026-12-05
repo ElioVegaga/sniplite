@@ -766,6 +766,12 @@ X(SC_NUDGE10, "挪十个像素", "移動十個像素", "Move by ten pixels", "10
   "Déplacer de dix pixels", "Um 10 Pixel verschieben", "Mover diez píxeles")
 X(SC_COLOR, "取颜色", "取色", "Pick a color", "色を取得", "색상 추출", "Prélever une couleur", "Farbe kopieren",
   "Copiar el color")
+X(SC_SIZE, "选区位置和大小", "選取範圍位置和大小", "Selection position and size", "選択範囲の位置とサイズ",
+  "선택 영역 위치와 크기", "Position et taille de la sélection", "Position und Größe der Auswahl",
+  "Posición y tamaño de la selección")
+X(SZ_POS, "位置", "位置", "Position", "位置", "위치", "Position", "Position", "Posición")
+X(SZ_SIZE, "大小", "大小", "Size", "サイズ", "크기", "Taille", "Größe", "Tamaño")
+X(SZ_PRESET, "预设", "預設", "Preset", "プリセット", "프리셋", "Préréglage", "Vorgabe", "Predefinido")
 X(K_CLICK, "单击", "點一下", "Click", "クリック", "클릭", "Clic", "Klick", "Clic")
 X(K_ENTER_DBL,
   "Enter 或 双击", "Enter 或 點兩下", "Enter or double-click", "Enter またはダブルクリック", "Enter 또는 더블클릭",

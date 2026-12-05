@@ -118,6 +118,18 @@
 #define IDC_L_TEXT 221
 #define IDC_L_ASK 222
 
+/* the selection's position and size, typed in or picked (main.c) */
+#define IDD_SIZE 117
+#define IDC_SZ_POS 242
+#define IDC_SZ_X 243
+#define IDC_SZ_Y 244
+#define IDC_SZ_SIZE 245
+#define IDC_SZ_W 246
+#define IDC_SZ_H 247
+#define IDC_SZ_PRESET_LABEL 248
+#define IDC_SZ_PRESET 249
+#define IDC_SZ_BY 250
+
 /* installer */
 #define IDD_SETUP 200
 #define IDC_S_TITLE 201

@@ -59,10 +59,13 @@ También hay dos versiones portables, sin instalación: `sniplite_<versión>_por
 | **Ctrl+O** | Reconocer el texto de la selección |
 | **Ctrl+Shift+C** | Copiar el texto de la selección |
 | **Ctrl+L** | Captura con desplazamiento: desplaza y se une sola |
+| **Ctrl+R** | Escribir la posición y el tamaño de la selección, o elegir uno predefinido |
 | **Esc** | Cancelar la captura |
 | **Flechas**, **W A S D** | Mover el cursor o la selección un píxel; con Shift, diez |
 | **Rueda** | Al capturar: elegir una ventana mayor o menor; sobre una imagen fijada: zoom |
 | **Doble clic** | Cerrar una imagen fijada |
+
+Un clic en la etiqueta de tamaño sobre una selección abre la misma ventana: posición y tamaño en píxeles, como los toma `sniplite capture --rect`, y tamaños predefinidos como 1920 × 1080.
 
 ## Preguntas frecuentes
 

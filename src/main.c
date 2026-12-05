@@ -1565,6 +1565,125 @@ void ov_leave(void)
     ov_cancel();
 }
 
+/* ---- the selection's position and size ----------------------------------------------------- */
+
+static const short kPresets[][2] = {{1920, 1080}, {1600, 900}, {1280, 720}, {1080, 1080},
+                                    {1024, 768},  {800, 600},  {640, 480}};
+static int g_size[4]; /* x, y, w, h on the screen: the dialog's start, and what it was confirmed with */
+
+/* A number typed into the dialog, with spaces around it and a minus sign. Past a million it is a million, which the
+ * clamp makes what fits. False when there is none. */
+static bool size_num(const WCHAR *s, int *v)
+{
+    while (*s == L' ')
+        s++;
+    bool neg = *s == L'-';
+    if (neg)
+        s++;
+    if (*s < L'0' || *s > L'9')
+        return false;
+    int x = 0;
+    while (*s >= L'0' && *s <= L'9') {
+        x = x * 10 + (*s++ - L'0');
+        if (x > 1000000)
+            x = 1000000;
+    }
+    while (*s == L' ')
+        s++;
+    if (*s)
+        return false;
+    *v = neg ? -x : x;
+    return true;
+}
+
+/* x, y, w, h on the screen, as `capture --rect` takes them, as a selection of the overlay, which covers vw x vh from
+ * vx, vy: at least 1 x 1 as the handles leave it, at most all of it, and moved back where it reaches past an edge. */
+static RECT size_clamp(const int *v, int vx, int vy, int vw, int vh)
+{
+    int w = v[2] < 1 ? 1 : v[2] > vw ? vw : v[2];
+    int h = v[3] < 1 ? 1 : v[3] > vh ? vh : v[3];
+    int x = v[0] - vx, y = v[1] - vy;
+    x = x < 0 ? 0 : x > vw - w ? vw - w : x;
+    y = y < 0 ? 0 : y > vh - h ? vh - h : y;
+    return (RECT){x, y, x + w, y + h};
+}
+
+static INT_PTR CALLBACK size_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    static const int ids[4] = {IDC_SZ_X, IDC_SZ_Y, IDC_SZ_W, IDC_SZ_H};
+    WCHAR t[24];
+    (void)lp;
+    switch (m) {
+    case WM_INITDIALOG:
+        SetWindowTextW(h, T(SC_SIZE));
+        SetDlgItemTextW(h, IDC_SZ_POS, T(SZ_POS));
+        SetDlgItemTextW(h, IDC_SZ_SIZE, T(SZ_SIZE));
+        SetDlgItemTextW(h, IDC_SZ_BY, L"\x00D7");
+        SetDlgItemTextW(h, IDC_SZ_PRESET_LABEL, T(SZ_PRESET));
+        SetDlgItemTextW(h, IDOK, T(OK_BTN));
+        SetDlgItemTextW(h, IDCANCEL, T(O_CANCEL_BTN));
+        for (int i = 0; i < 4; i++)
+            SetDlgItemInt(h, ids[i], (UINT)g_size[i], TRUE);
+        for (int i = 0; i < COUNTOF(kPresets); i++) {
+            wsprintfW(t, L"%d \x00D7 %d", kPresets[i][0], kPresets[i][1]);
+            SendDlgItemMessageW(h, IDC_SZ_PRESET, CB_ADDSTRING, 0, (LPARAM)t);
+        }
+        return TRUE;
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDC_SZ_PRESET && HIWORD(wp) == CBN_SELCHANGE) { /* its width and height; the place stays */
+            int i = (int)SendDlgItemMessageW(h, IDC_SZ_PRESET, CB_GETCURSEL, 0, 0);
+            if (i >= 0 && i < COUNTOF(kPresets)) {
+                SetDlgItemInt(h, IDC_SZ_W, (UINT)kPresets[i][0], FALSE);
+                SetDlgItemInt(h, IDC_SZ_H, (UINT)kPresets[i][1], FALSE);
+            }
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDOK) /* a box without a number keeps what it had */
+            for (int i = 0; i < 4; i++) {
+                GetDlgItemTextW(h, ids[i], t, COUNTOF(t));
+                size_num(t, &g_size[i]);
+            }
+        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            EndDialog(h, LOWORD(wp));
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+/* The capture's dialog for the selection's position and size (Ctrl+R, a click on the size label), above the overlay.
+ * It starts from the selection; while choosing, from the window in the highlight, else the monitor under the cursor.
+ * True when it is confirmed: r is then the selection, in the overlay's coordinates, for the overlay to take. */
+bool size_ask(RECT *r)
+{
+    const Shot *sh = (const Shot *)(O + OV_SHOT);
+    const RECT *hl = (const RECT *)(O + OV_HL);
+    if (D.asking)
+        return false;
+    if (*(int32_t *)(O + OV_PHASE) == PH_EDIT) {
+        *r = *(const RECT *)(O + OV_SEL);
+    } else if (hl->right > hl->left && hl->bottom > hl->top) {
+        *r = *hl;
+    } else {
+        POINT at = *(const POINT *)(O + OV_CUR);
+        MONITORINFO mi = {sizeof mi};
+        at.x += sh->vx, at.y += sh->vy;
+        GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi);
+        *r = mi.rcMonitor;
+        OffsetRect(r, -sh->vx, -sh->vy);
+    }
+    g_size[0] = sh->vx + r->left, g_size[1] = sh->vy + r->top;
+    g_size[2] = r->right - r->left, g_size[3] = r->bottom - r->top;
+    D.asking = true; /* the hotkeys wait for it, as for the question before leaving */
+    bool ok = lang_dialog_box(D.inst, IDD_SIZE, *(HWND *)(O + OV_HWND), size_proc) == IDOK;
+    D.asking = false;
+    if (!ok || !ov_active())
+        return false;
+    *r = size_clamp(g_size, sh->vx, sh->vy, sh->vw, sh->vh);
+    return true;
+}
+
 /* ---- the tray menu ------------------------------------------------------------------------- */
 
 enum { TM_CAPTURE = 1, TM_PIN, TM_TOGGLE, TM_CLOSE_PINS, TM_SETTINGS, TM_HELP, TM_UPDATE, TM_ABOUT, TM_EXIT };

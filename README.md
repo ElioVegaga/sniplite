@@ -59,10 +59,13 @@ There are two portable versions too, with nothing to install: `sniplite_<version
 | **Ctrl+O** | Recognize the text of the selection |
 | **Ctrl+Shift+C** | Copy the text of the selection |
 | **Ctrl+L** | Long screenshot: scroll, and it is stitched |
+| **Ctrl+R** | Type in the selection's position and size, or pick a preset |
 | **Esc** | Cancel the capture |
 | **Arrow keys**, **W A S D** | Move the cursor or the selection by one pixel; with Shift, by ten |
 | **Wheel** | Capturing: pick a bigger or smaller window; on a pin: zoom |
 | **Double-click** | Close a pin |
+
+A click on the size label above a selection opens the same box: the position and size in pixels, as `sniplite capture --rect` takes them, and presets such as 1920 × 1080.
 
 ## FAQ
 
