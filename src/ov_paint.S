@@ -14,6 +14,8 @@
  *     a narrow rect that has no GDI text in tall bands at its own stride (one
  *     SetDIBitsToDevice or layer upload instead of one per BAND_H rows);
  *   - a band without GDI text skips the flush and the clip reset;
+ *   - the hit test walks the bar under the cursor, not a list of every button;
+ *   - with GDI nothing is composed under the bars, which are opaque;
  *   - the magnifier fills its zoomed cells one pixel row per cell row and copies
  *     that row, and skips its two text lines in bands far from them;
  *   - the screenshot, canvas and layer rows are composed with SSE2, or AVX2 when
@@ -1096,67 +1098,88 @@ FUNC tb_items
         ret
 ENDF
 
-/* int tb_hit(POINT p): rcx = p (x low, y high) */
+/* In tb_hit: jump to no unless the point (edx, ecx) lies in the RECT at [r] */
+.macro INSIDE r, no
+        cmp ecx, dword ptr [\r + RC_T]
+        jl \no
+        cmp ecx, dword ptr [\r + RC_B]
+        jge \no
+        cmp edx, dword ptr [\r + RC_L]
+        jl \no
+        cmp edx, dword ptr [\r + RC_R]
+        jge \no
+.endm
+
+/* In tb_hit: the property bar's run of n buttons from id0, x = edx from its left, bs = r9d:
+ * eax = the button's id there (to 9f), or x moved past the run and its separator (to 8f
+ * when it falls in the separator) */
+.macro HIT_RUN id0, n
+        mov eax, \id0
+95:     cmp edx, r9d
+        jl 9f
+        sub edx, r9d
+        inc eax
+        cmp eax, \id0 + \n
+        jb 95b
+        sub edx, dword ptr [rip + .Ls9]
+        js 8f
+.endm
+
+/* int tb_hit(POINT p): rcx = p (x low, y high) -> the id of the button at p, -1 elsewhere on
+ * the bars, 0 off them. The bar holding p is walked as tb_items lays it out. */
 FUNC tb_hit
-        PUSHREG rbx
-        PUSHREG rsi
-        PUSHREG rdi
-        ALLOC 832                               /* [rsp + 32]: Item it[40] */
+        ALLOC 40
         ENDPROLOG
-        mov ebx, ecx                            /* x */
-        shr rcx, 32
-        mov esi, ecx                            /* y */
-        xor eax, eax                            /* on neither bar's rows: no item either */
-        cmp esi, dword ptr Ov(OV_VIS + VIS_TB + RC_T)
-        jl 10f
-        cmp esi, dword ptr Ov(OV_VIS + VIS_TB + RC_B)
-        jl 11f
-10:     cmp esi, dword ptr Ov(OV_VIS + VIS_PB + RC_T)
+        mov edx, ecx                            /* x */
+        shr rcx, 32                             /* y */
+        lea r8, Ov(OV_VIS + VIS_TB)
+        INSIDE r8, 1f
+        jmp 2f
+1:      lea r8, Ov(OV_VIS + VIS_PB)
+        INSIDE r8, 7f
+2:      ST_ENSURE
+        mov r9d, dword ptr [rip + .Ls30]        /* bs */
+        mov eax, dword ptr [rip + .Ls4]         /* from the first button's corner */
+        sub edx, dword ptr [r8 + RC_L]
+        sub edx, eax
+        sub ecx, dword ptr [r8 + RC_T]
+        sub ecx, eax
+        cmp ecx, r9d
+        jae 8f                                  /* above or below the buttons */
+        test edx, edx
+        js 8f
+        lea rax, Ov(OV_VIS + VIS_PB)
+        cmp r8, rax
+        je 5f
+        mov r10, qword ptr [rip + tb_order]     /* the tool bar: its order */
+        xor r11d, r11d
+3:      cmp r11d, dword ptr [rip + tb_count]
+        jae 8f
+        mov eax, dword ptr [r10 + r11*4]
+        inc r11d
+        test eax, eax
+        js 4f
+        cmp edx, r9d
         jl 9f
-        cmp esi, dword ptr Ov(OV_VIS + VIS_PB + RC_B)
-        jge 9f
-11:     lea rcx, Ov(OV_VIS)
-        lea rdx, [rsp + 32]
-        call tb_items
-        lea rdi, [rsp + 32]
-        mov ecx, eax
-1:      test ecx, ecx
-        jle 3f
-        cmp ebx, dword ptr [rdi + ITEM_RC + RC_L]
-        jl 2f
-        cmp ebx, dword ptr [rdi + ITEM_RC + RC_R]
-        jge 2f
-        cmp esi, dword ptr [rdi + ITEM_RC + RC_T]
-        jl 2f
-        cmp esi, dword ptr [rdi + ITEM_RC + RC_B]
-        jge 2f
-        mov eax, dword ptr [rdi + ITEM_ID]
+        sub edx, r9d
+        jmp 3b
+4:      sub edx, dword ptr [rip + .Ls9]         /* a separator */
+        jns 3b
+        jmp 8f
+5:      mov r10d, dword ptr Ov(OV_VIS + VIS_PB_RUNS)    /* the property bar: its runs */
+        test r10d, PB_ORDER
+        jz 6f
+        HIT_RUN B_FRONT, 2
+6:      test r10d, PB_SIZES
+        jz 10f
+        HIT_RUN B_SIZE, 3
+10:     test r10d, PB_COLORS
+        jz 8f
+        HIT_RUN B_COLOR, 8
+8:      mov eax, -1                             /* the bars' background */
         jmp 9f
-2:      add rdi, ITEM_BYTES
-        dec ecx
-        jmp 1b
-3:      mov eax, -1                             /* the bars' background */
-        cmp ebx, dword ptr Ov(OV_VIS + VIS_TB + RC_L)
-        jl 4f
-        cmp ebx, dword ptr Ov(OV_VIS + VIS_TB + RC_R)
-        jge 4f
-        cmp esi, dword ptr Ov(OV_VIS + VIS_TB + RC_T)
-        jl 4f
-        cmp esi, dword ptr Ov(OV_VIS + VIS_TB + RC_B)
-        jl 9f
-4:      cmp ebx, dword ptr Ov(OV_VIS + VIS_PB + RC_L)
-        jl 5f
-        cmp ebx, dword ptr Ov(OV_VIS + VIS_PB + RC_R)
-        jge 5f
-        cmp esi, dword ptr Ov(OV_VIS + VIS_PB + RC_T)
-        jl 5f
-        cmp esi, dword ptr Ov(OV_VIS + VIS_PB + RC_B)
-        jl 9f
-5:      xor eax, eax
-9:      add rsp, 832
-        pop rdi
-        pop rsi
-        pop rbx
+7:      xor eax, eax
+9:      add rsp, 40
         ret
 ENDF
 
@@ -3551,6 +3574,62 @@ FUNC compose_base
         jmp compose_pass
 ENDF
 
+/* compose_base(s, B) for paint_rect: with GDI, not under the bars, which are opaque and
+ * drawn over all of their rects afterwards (whenever paint_rect draws the tool bar) */
+#define CU_P 32                                 /* B minus the tool bar: up to 4 RECTs */
+#define CU_Q 96                                 /* one of them minus the property bar */
+SFUNC compose_under
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG r12
+        PUSHREG r13
+        ALLOC 176
+        ENDPROLOG
+        cmp byte ptr Ov(OV_DC), 0
+        jne 9f
+        cmp dword ptr Ov(OV_PHASE), PH_SELECT
+        je 9f
+        JEMPTY(rip + O + OV_VIS + VIS_TB, 9f)
+        mov rbx, rcx
+        lea rcx, [rsp + CU_P]
+        lea r8, Ov(OV_VIS + VIS_TB)
+        call rect_sub                           /* rdx = &B */
+        mov rsi, rax
+        lea rdi, [rsp + CU_P]
+1:      cmp rdi, rsi
+        jae 8f
+        lea rcx, [rsp + CU_Q]
+        mov rdx, rdi
+        lea r8, Ov(OV_VIS + VIS_PB)
+        call rect_sub
+        mov r13, rax
+        lea r12, [rsp + CU_Q]
+2:      cmp r12, r13
+        jae 3f
+        mov rcx, rbx
+        mov rdx, r12
+        call compose_gdi
+        add r12, 16
+        jmp 2b
+3:      add rdi, 16
+        jmp 1b
+8:      add rsp, 176
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+9:      add rsp, 176
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        jmp compose_base
+ENDF
+
 /* composition mode, by pass: the UI layer's own picture; under the label and the
  * magnifier (they may be translucent) the GDI picture, so they look the same (they
  * are made opaque after drawing); nothing under the rest, which is opaque */
@@ -4466,11 +4545,7 @@ FUNC draw_toolbar
         mov rax, qword ptr [rip + ui_pal]
         mov r8d, dword ptr [rax + P_SEP*4]
         call d_fill
-0:      mov rcx, rbx
-        lea rdx, [rdi + ITEM_RC]
-        call touches
-        test eax, eax
-        jz .Ldt_next
+0:      OVERLAP rdi + ITEM_RC, rbx + SURF_CL, .Ldt_next
         mov ebp, dword ptr [rdi + ITEM_ID]      /* id */
         xor r12d, r12d                          /* active */
         lea eax, [rbp - T_RECT]
@@ -4746,7 +4821,7 @@ SFUNC paint_rect
         movzx r14d, byte ptr [rcx + rax]
 1:      lea rcx, [rsp + PB_S]
         lea rdx, [rsp + PB_B]
-        call compose_base
+        call compose_under
         cmp dword ptr Ov(OV_PHASE), PH_EDIT
         jne .Lpb_deco
         test r14d, D_ANNOS
@@ -5323,5 +5398,5 @@ ovp_locals:
         .quad scale_tab, ovp_cpu, ovp_isect, ovp_union, ovp_inflate, inv_rect, px_copy, px_dim, px_zero
         .quad px_alpha, pix_at, put_int, tip_text, pb_runs, tx_check, ring4, rect_sub, covered
         .quad item_look, compose_pass, paint_rect, tall_rows, zero_rect, same16, sh_check, live_area
-        .quad live_x, frame_rects, handle_pos, paint_part, ovp_sync, refresh_dc, op_extra, 0
+        .quad live_x, frame_rects, handle_pos, paint_part, ovp_sync, refresh_dc, op_extra, compose_under, 0
 #endif
