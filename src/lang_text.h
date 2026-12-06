@@ -704,7 +704,7 @@ X(LEAVE_YES, "退出", "結束", "Leave", "終了", "종료", "Quitter", "Verlas
 X(H_CAPTURE, "截屏:", "截圖:", "Capture:", "キャプチャ:", "캡처:", "Capturer :", "Aufnehmen:", "Capturar:")
 X(H_COPY,
   "截屏并自动复制:", "截圖並自動複製:", "Capture and copy:", "キャプチャしてコピー:", "캡처 후 자동 복사:",
-  "Capturer et copier :", "Aufnehmen & kopieren:", "Capturar y copiar:")
+  "Capturer et copier :", "Aufnahme kopieren:", "Capturar y copiar:")
 X(H_QUICK, "快速截屏:", "快速截圖:", "Quick capture:", "クイック撮影:", "빠른 캡처:", "Capture rapide :", "Schnellaufnahme:",
   "Captura rápida:")
 X(H_PIN, "贴图:", "貼圖:", "Pin:", "ピン留め:", "고정:", "Épingler :", "Anheften:", "Fijar:")
