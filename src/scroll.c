@@ -92,6 +92,7 @@ static struct {
     int auto_delta;   /* rows the last wheel step moved the page */
     int auto_miss;    /* steps that brought nothing new */
     bool auto_sent;
+    bool auto_moved;  /* a step of this run brought new rows: steps that bring none mean the end */
     bool cursor_saved; /* the wheel needs the cursor over the page: it was moved once */
     POINT cursor_at;
     uint64_t settle;  /* no grab before this tick: the page is still moving */
@@ -552,7 +553,7 @@ static void auto_toggle(void)
         L.auto_done = L.auto_manual = false;
         L.auto_miss = 0;
         L.auto_delta = 0;
-        L.auto_sent = false;
+        L.auto_sent = L.auto_moved = false;
         L.auto_rows = L.rows;
         SetTimer(L.bar, TIMER_AUTO, 250, NULL);
         SetTimer(L.bar, TIMER_GRAB, TICK_MS, NULL);
@@ -566,7 +567,7 @@ static void auto_toggle(void)
  * cursor; when the cursor is not over the page it is moved to the middle of the region
  * once and kept there, and put back when the scrolling stops. It never moves per step,
  * so the pointer does not jitter. */
-static void auto_wheel(void)
+static bool auto_wheel(void)
 {
     /* Small steps: two frames need enough rows in common to find where the page went. */
     int notches = CLAMPI(L.h / 300, 2, 4);
@@ -589,7 +590,7 @@ static void auto_wheel(void)
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = MOUSEEVENTF_WHEEL;
     in.mi.mouseData = (DWORD)(-WHEEL_DELTA * notches);
-    SendInput(1, &in, sizeof in);
+    return SendInput(1, &in, sizeof in) == 1; /* refused: another desktop has the input, or a program above us */
 }
 
 static void auto_step(void)
@@ -606,17 +607,23 @@ static void auto_step(void)
     }
     if (L.auto_sent) {
         if (L.rows == L.auto_rows) {
+            /* Three steps without a new row: the end of the page when the steps had moved it before,
+             * else the wheel does not move this page and it is scrolled by hand. */
             if (++L.auto_miss >= 3) {
-                auto_stop(L.rows > L.h, L.rows <= L.h);
+                auto_stop(L.auto_moved, !L.auto_moved);
                 return;
             }
         } else {
             L.auto_miss = 0;
+            L.auto_moved = true;
         }
     }
     L.auto_rows = L.rows;
     L.auto_sent = true;
-    auto_wheel();
+    if (!auto_wheel()) {
+        auto_stop(false, true);
+        return;
+    }
     L.settle = GetTickCount64() + AUTO_SETTLE_MS;
     SetTimer(L.bar, TIMER_AUTO, AUTO_STEP_MS, NULL);
     SetTimer(L.bar, TIMER_GRAB, TICK_MS, NULL);
