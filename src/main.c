@@ -1561,10 +1561,12 @@ static void once_check(void)
         PostMessageW(D.hwnd, WM_APP_CAPTURE_END, 1, 0);
 }
 
+static volatile LONG g_rec_busy; /* a recording is starting or running: its helper process, until it ends */
+
 /* Is anything left? */
 static bool once_busy(void)
 {
-    return K.phase != CAP_NONE || ov_active() || pin_count() || D.settings || D.helpers;
+    return K.phase != CAP_NONE || ov_active() || pin_count() || D.settings || D.helpers || g_rec_busy;
 }
 
 /* Opened by hand, as the Startup folder's shortcut opens it too, without arguments: was it that shortcut? Windows
@@ -1601,8 +1603,6 @@ typedef struct {
     POINT at;
     WCHAR path[2 * MAX_PATH];
 } RecDone;
-
-static volatile LONG g_rec_busy;
 
 /* The file's path: as the settings say, on the desktop when they say nothing; a second
  * recording in the same second gets a number. The folder is made when it is gone. */
@@ -2059,15 +2059,21 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 notice_corner(T(REC_FAILED), L"", d->at, 4000);
             }
             mem_free(d);
+            if (D.once) /* a once process: the notice is seen before the process goes */
+                notice_wait();
         }
         InterlockedExchange(&g_rec_busy, 0);
+        once_check();
         return 0;
     }
     case WM_APP_REC_FAILED: {
         POINT at = {0, 0};
         GetCursorPos(&at);
-        InterlockedExchange(&g_rec_busy, 0);
         notice_corner(T(REC_FAILED), L"", at, 4000);
+        if (D.once)
+            notice_wait();
+        InterlockedExchange(&g_rec_busy, 0);
+        once_check();
         return 0;
     }
     case WM_HOTKEY:
