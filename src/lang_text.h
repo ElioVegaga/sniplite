@@ -716,7 +716,7 @@ X(H_OCRCOPY, "复制文字:", "複製文字:", "Copy text:", "文字コピー:",
   "Copiar texto:")
 X(H_PICK, "取色器:", "取色器:", "Color picker:", "カラーピッカー:", "색상 추출:", "Pipette :", "Farbwähler:",
   "Cuentagotas:")
-X(H_RECORD, "录屏:", "螢幕錄影:", "Screen recording:", "画面録画:", "화면 녹화:", "Enregistrement d'écran :",
+X(H_RECORD, "录屏:", "螢幕錄影:", "Screen recording:", "画面録画:", "화면 녹화:", "Filmer l'écran :",
   "Bildschirmaufnahme:", "Grabar pantalla:")
 X(H_HINT,
   "单击输入框后按下新的快捷键，Backspace 清除。", "點一下輸入框後按下新的快速鍵，Backspace 清除。",
