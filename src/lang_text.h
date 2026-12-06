@@ -96,7 +96,7 @@ X(HELP,
   "  sniplite capture --wait --once             起動していなければ、終わったら終了\n"
   "  sniplite pin [画像]          画像をピン留め（省略時はクリップボード）\n"
   "  sniplite pick                カラーピッカーを開き、クリックで色をコピー（連続可）\n"
-  "  sniplite ruler               画面定規を開く。2 点をドラッグして距離・サイズ・角度を測定\n"
+  "  sniplite ruler               画面定規を開く。2 点をドラッグして距離、サイズ、角度を測定\n"
   "  sniplite ruler --edge        画面端の定規を表示、--hide で隠す\n"
   "  sniplite ocr                 範囲を選んで文字を読み取る。--copy でそのままコピー\n"
   "  sniplite settings            設定を開く\n"
