@@ -1224,8 +1224,9 @@ ENDF
 
 /* ---- state transitions --------------------------------------------------------------- */
 
-/* void enter_edit(RECT r) */
-FUNC enter_edit
+/* bool take_sel(const RECT *r): r & client_rect(), unless that is empty, becomes the selection: the choosing
+ * ends (its press and drag, the detection, the capture-and-copy key's wish) and the canvas is let go */
+SFUNC take_sel
         ALLOC 40
         ENDPROLOG
         xor eax, eax                    /* r & client_rect() */
@@ -1243,10 +1244,11 @@ FUNC enter_edit
         mov eax, dword ptr OV(OV_SHOT + SHOT_VH)
         cmp r11d, eax
         cmovg r11d, eax
+        xor eax, eax
         cmp r10d, r8d
-        jle .Lee_ret
+        jle .Lts_ret
         cmp r11d, r9d
-        jle .Lee_ret
+        jle .Lts_ret
         mov dword ptr OV(OV_PHASE), PH_EDIT
         mov dword ptr OV(OV_SEL + RC_L), r8d
         mov dword ptr OV(OV_SEL + RC_T), r9d
@@ -1257,6 +1259,19 @@ FUNC enter_edit
         mov byte ptr [rip + ov_auto_copy], 0
         SNAP_END
         call canvas_free
+        mov al, 1
+.Lts_ret:
+        add rsp, 40
+        ret
+ENDF
+
+/* void enter_edit(const RECT *r): editing begins with r as the selection */
+FUNC enter_edit
+        ALLOC 40
+        ENDPROLOG
+        call take_sel
+        test al, al
+        jz .Lee_ret
         call update_scale
         add rsp, 40
         jmp refresh
@@ -1265,39 +1280,14 @@ FUNC enter_edit
         ret
 ENDF
 
-/* void enter_copy(const RECT *r): clip to client rect and copy immediately */
+/* void enter_copy(const RECT *r): r as the selection is copied at once, without editing (the
+ * capture-and-copy hotkey, when the mouse lets go of the selection) */
 FUNC enter_copy
         ALLOC 40
         ENDPROLOG
-        xor eax, eax                    /* r & client_rect() */
-        mov r8d, dword ptr [rcx + RC_L]
-        test r8d, r8d
-        cmovl r8d, eax
-        mov r9d, dword ptr [rcx + RC_T]
-        test r9d, r9d
-        cmovl r9d, eax
-        mov r10d, dword ptr [rcx + RC_R]
-        mov eax, dword ptr OV(OV_SHOT + SHOT_VW)
-        cmp r10d, eax
-        cmovg r10d, eax
-        mov r11d, dword ptr [rcx + RC_B]
-        mov eax, dword ptr OV(OV_SHOT + SHOT_VH)
-        cmp r11d, eax
-        cmovg r11d, eax
-        cmp r10d, r8d
-        jle .Lec_ret
-        cmp r11d, r9d
-        jle .Lec_ret
-        mov dword ptr OV(OV_PHASE), PH_EDIT
-        mov dword ptr OV(OV_SEL + RC_L), r8d
-        mov dword ptr OV(OV_SEL + RC_T), r9d
-        mov dword ptr OV(OV_SEL + RC_R), r10d
-        mov dword ptr OV(OV_SEL + RC_B), r11d
-        mov word ptr OV(OV_LDOWN), 0    /* rubber, ldown */
-        mov dword ptr OV(OV_DRAG), DR_NONE
-        mov byte ptr [rip + ov_auto_copy], 0
-        SNAP_END
-        call canvas_free
+        call take_sel
+        test al, al
+        jz .Lec_ret
         mov ecx, ACT_COPY
         add rsp, 40
         jmp finish
