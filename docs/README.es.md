@@ -69,6 +69,8 @@ Un clic en la etiqueta de tamaño sobre una selección abre la misma ventana: po
 
 Sin ninguna herramienta elegida, todo lo dibujado sobre una captura se puede arrastrar a otro sitio; con la herramienta Texto, un clic en un texto lo edita y arrastrarlo lo mueve.
 
+«Capturar y copiar» no tiene tecla hasta que le pongas una en la pestaña Atajos de los ajustes: con ella, la selección se copia en cuanto sueltas el ratón, sin pasar por la barra de herramientas.
+
 ## Preguntas frecuentes
 
 **¿Cuánto ocupa?**

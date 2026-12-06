@@ -69,6 +69,8 @@ Un clic sur l'étiquette de taille au-dessus d'une sélection ouvre la même fen
 
 Sans outil choisi, tout ce qui est dessiné sur une capture se fait glisser ailleurs ; avec l'outil Texte, un clic sur un texte le modifie et un glisser le déplace.
 
+« Capturer et copier » n'a pas de touche tant que vous ne lui en donnez pas une dans l'onglet Raccourcis des préférences : avec elle, la sélection est copiée dès que la souris la relâche, sans barre d'outils.
+
 ## Questions fréquentes
 
 **Quelle est sa taille ?**

@@ -69,6 +69,8 @@ A click on the size label above a selection opens the same box: the position and
 
 With no tool chosen, anything drawn on a capture can be dragged to another place; with the text tool, a click on a text types into it and a drag moves it.
 
+Capture and copy has no key until you set one on the Hotkeys page of Settings: with it, a selection is copied as soon as the mouse lets go of it, with no tool bar in between.
+
 ## FAQ
 
 **How big is it?**
