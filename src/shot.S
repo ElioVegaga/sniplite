@@ -2042,7 +2042,7 @@ ENDF
 /* void shot_copy(const Shot *sh, RECT r, uint32_t *dst, int stride): r in client
  * coordinates, rdx = &r. Rows of 128 bytes and more with rep movsb (the fastest
  * measured into a fresh DIB section), shorter ones with overlapping SSE2/integer
- * moves. Black first where no monitor is (gaps). */
+ * moves. Black first where no monitor is (gaps), unless one monitor holds all of r. */
 FUNC shot_copy
         PUSHREG rbx
         PUSHREG rbp
@@ -2068,6 +2068,25 @@ FUNC shot_copy
         mov r15d, r13d
         sub r15d, r11d                  /* rows */
         jle .Lsc_tiles
+        /* a monitor that holds all of r writes every pixel: nothing to blacken */
+        mov ebp, dword ptr [rbx + SHOT_NTILE]
+        lea rsi, [rbx + SHOT_TILE]
+.Lsc_cover:
+        dec ebp
+        js .Lsc_black
+        cmp qword ptr [rsi + TILE_BITS], 0
+        je 1f
+        cmp dword ptr [rsi + TILE_RC + RC_L], r10d
+        jg 1f
+        cmp dword ptr [rsi + TILE_RC + RC_T], r11d
+        jg 1f
+        cmp dword ptr [rsi + TILE_RC + RC_R], r12d
+        jl 1f
+        cmp dword ptr [rsi + TILE_RC + RC_B], r13d
+        jge .Lsc_tiles
+1:      add rsi, TILE_BYTES
+        jmp .Lsc_cover
+.Lsc_black:
         shl r14, 2
         mov rdx, r8
         xor eax, eax
