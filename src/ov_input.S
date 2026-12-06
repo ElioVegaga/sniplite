@@ -243,6 +243,18 @@ HFUNC on_mouse_move, 32
         mov byte ptr [rip + O + OV_RULER_ON], 1
         jmp .Lmm_refresh
 
+.Lmm_tsel:                              /* selecting in the text being typed (the drag chain's last case): the
+                                           caret follows. Filled to 64 bytes and placed before the chain, so that
+                                           the jumps to it and over it stay short and the code after it keeps
+                                           its place in the cache lines */
+        cmp eax, DR_TSEL
+        jne .Lmm_hover
+        mov rcx, rbx
+        mov edx, 1
+        call text_caret_at
+        jmp .Lmm_refresh
+        .skip 64 - (. - .Lmm_tsel), 0xCC
+
 .Lmm_edit:
         mov eax, dword ptr [rip + O + OV_DRAG]
         test eax, eax
@@ -293,14 +305,6 @@ HFUNC on_mouse_move, 32
         mov r8d, 450
         xor r9d, r9d
         API SetTimer
-        jmp .Lmm_refresh
-
-.Lmm_tsel:                              /* selecting in the text being typed: the caret follows */
-        cmp eax, DR_TSEL
-        jne .Lmm_hover
-        mov rcx, rbx
-        mov edx, 1
-        call text_caret_at
         jmp .Lmm_refresh
 
 .Lmm_button:                            /* pressed on a button: lit while over it */
