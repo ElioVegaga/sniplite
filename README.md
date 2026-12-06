@@ -108,7 +108,7 @@ Ctrl+S opens the save dialog in the folder you last saved to; the first time, or
 
 **What if the hotkeys get in the way of a game?**
 
-On the Hotkeys page of Settings, tick "Leave the hotkeys to full-screen apps (like games)": while a program that fills its screen is in front, sniplite lets go of its hotkeys and the keys reach that program; they come back when you switch away. Programs that do not run full screen can be added under "Leave the hotkeys to": click Manage, then New to type a file name such as `game.exe`, or Browse to pick the program.
+On the Hotkeys page of Settings, tick "Leave the hotkeys to full-screen apps (like games)": while a program that fills its screen is in front, sniplite lets go of its hotkeys and the keys reach that program; they come back when you switch away. Programs that do not run full screen can be added under "Leave the hotkeys to": click Manage, then New to type a file name such as `game.exe`, or Browse to pick the program. Or choose Disable hotkeys in the tray menu: every hotkey is let go until you choose it again.
 
 **How much memory does it use?**
 
