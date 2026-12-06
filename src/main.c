@@ -1893,6 +1893,14 @@ static void menu_item(HMENU m, UINT id, const WCHAR *text, int hk, bool enabled)
     AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED), id, t);
 }
 
+/* The edge ruler's two items, ticked while shown. Not in tray_menu itself: daemon_proc takes that in whole, and
+ * these would keep values in one more register there, saved on the way to the capture key too. */
+static __attribute__((noinline)) void menu_edge_items(HMENU m)
+{
+    AppendMenuW(m, MF_STRING | (edge_ruler_visible() ? MF_CHECKED : 0), TM_EDGE_RULER, T(SC_EDGE_RULER));
+    AppendMenuW(m, MF_STRING | (edge_ruler_cross_visible() ? MF_CHECKED : 0), TM_EDGE_CROSS, T(SC_EDGE_CROSS));
+}
+
 static void tray_menu(POINT at)
 {
     HMENU m = CreatePopupMenu();
@@ -1902,16 +1910,7 @@ static void tray_menu(POINT at)
     menu_item(m, TM_PICK, T(SC_PICKER), HK_PICK, true);
     menu_item(m, TM_RECORD, T(SC_REC), HK_RECORD, !g_rec_busy);
     menu_item(m, TM_RULER, T(SC_RULER), 0, true);
-    {
-        WCHAR t[96];
-        UINT flags = MF_STRING | (edge_ruler_visible() ? MF_CHECKED : 0);
-        lstrcpynW(t, T(SC_EDGE_RULER), COUNTOF(t));
-        AppendMenuW(m, flags, TM_EDGE_RULER, t);
-    }
-    {
-        UINT flags = MF_STRING | (edge_ruler_cross_visible() ? MF_CHECKED : 0);
-        AppendMenuW(m, flags, TM_EDGE_CROSS, T(SC_EDGE_CROSS));
-    }
+    menu_edge_items(m);
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     menu_item(m, TM_TOGGLE, pins && !pin_any_visible() ? T(M_SHOW_PINS) : T(M_HIDE_PINS), HK_TOGGLE, pins);
     menu_item(m, TM_CLOSE_PINS, T(M_CLOSE_PINS), 0, pins);
