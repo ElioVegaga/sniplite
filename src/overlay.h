@@ -14,6 +14,7 @@ typedef struct {
 extern uint8_t ov_auto_copy;
 bool ov_init(HINSTANCE inst, HWND daemon);
 bool ov_begin(void);      /* start an interactive capture; false if busy or failed */
+bool ov_begin_pick(void); /* the color picker: the same overlay, no selection */
 bool ov_active(void);
 void ov_pin_hotkey(void); /* pin hotkey pressed while capturing */
 void ov_cancel(void);
@@ -23,6 +24,7 @@ bool ov_last_timing(OvTiming *t); /* false before the first capture */
 void ov_leave(void);        /* the capture itself: asks when a selection is made */
 bool leave_ok(HWND owner);  /* the question alone, above owner; true: leave */
 bool size_ask(RECT *r);     /* the selection's position and size typed in; true: r is the new selection */
+void color_hex_set(int on); /* main.c: keep the picker's HEX / RGB choice */
 /* main.c: a capture was copied or pinned and is off the screen. While the settings say "also save",
  * its picture goes into a file too. x, y: the middle of where it was on the screen. */
 void also_save(const uint32_t *px, int w, int h, int x, int y);
