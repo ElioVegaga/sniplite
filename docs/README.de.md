@@ -67,6 +67,8 @@ Dazu gibt es zwei portable Versionen ohne Installation: `sniplite_<Version>_port
 
 Ein Klick auf die Größenangabe über einer Auswahl öffnet dasselbe Fenster: Position und Größe in Pixeln, wie `sniplite capture --rect` sie nimmt, und Vorgaben wie 1920 × 1080.
 
+Ohne gewähltes Werkzeug lässt sich alles, was auf eine Aufnahme gezeichnet ist, an eine andere Stelle ziehen; mit dem Textwerkzeug bearbeitet ein Klick einen Text, Ziehen verschiebt ihn.
+
 ## Häufige Fragen
 
 **Wie groß ist es?**

@@ -397,7 +397,7 @@ FUNC on_mouse_move
 ENDF
 
 /* void on_lbutton_down(POINT p) */
-#define LD_A 32                         /* Anno: a new number */
+#define LD_A 32                         /* Anno: a new number; typing: the text's index, O.nann */
 FUNC on_lbutton_down
         PUSHREG rbx                     /* p */
         ALLOC 80
@@ -430,10 +430,19 @@ FUNC on_lbutton_down
         mov dword ptr [rip + O + OV_TIP], 0
         cmp byte ptr [rip + O + OV_TE_ON], 0
         je .Lld_grab
+        mov eax, dword ptr [rip + O + OV_NANN]
+        mov dword ptr [rsp + LD_A + 4], eax
+        mov ecx, dword ptr [rip + O + OV_TE_EDIT1]
+        dec ecx                         /* the text being typed, once ended: a new one goes on top */
+        cmovs ecx, eax
+        mov dword ptr [rsp + LD_A], ecx
         mov ecx, 1                      /* typing: the click ends the text */
         call text_end
         cmp dword ptr [rip + O + OV_TOOL], T_TEXT
         jne .Lld_refresh
+        mov eax, dword ptr [rip + O + OV_NANN]
+        cmp eax, dword ptr [rsp + LD_A + 4]
+        jl .Lld_blank                   /* kept blank, so deleted: nothing of it is left */
         jmp .Lld_text_at
 .Lld_grab:                              /* 1. a handle of the selected annotation */
         mov rcx, rbx
@@ -474,16 +483,24 @@ FUNC on_lbutton_down
         cmp dword ptr [rip + O + OV_TOOL], T_TEXT
         jne .Lld_target
         call pick_clear
+.Lld_blank:
+        or dword ptr [rsp + LD_A], -1   /* no text being typed */
 .Lld_text_at:
         SEL_HAS_RBX .Lld_refresh
         mov rcx, rbx
+        mov edx, dword ptr [rsp + LD_A]
         call text_at
-        jmp .Lld_refresh
+        test eax, eax
+        js .Lld_refresh
+        mov byte ptr [rip + O + OV_LDOWN], 1    /* a text: grabbed as below, a click until it moved S(3) */
+        mov qword ptr [rip + O + OV_DOWN], rbx
+        jmp .Lld_pick
 .Lld_target:                            /* 3. an annotation: select it and drag it */
         mov rcx, rbx
         call grab_target
         test eax, eax
         js .Lld_new
+.Lld_pick:
         mov ecx, eax
         call pick_set
         xor ecx, ecx
@@ -601,7 +618,17 @@ FUNC on_lbutton_up
         call end_draw
         jmp .Llu_refresh
 .Llu_grab:
+        cmp byte ptr [rip + O + OV_LDOWN], 0
+        jne .Llu_click
         call end_grab
+        jmp .Llu_refresh
+.Llu_click:                             /* a text pressed with the text tool and not dragged: typed into */
+        mov byte ptr [rip + O + OV_LDOWN], 0
+        call end_grab                   /* nothing moved: no step */
+        mov ecx, dword ptr [rip + O + OV_PICK]
+        test ecx, ecx
+        js .Llu_refresh
+        call text_edit
         jmp .Llu_refresh
 .Llu_button:                            /* released on the button pressed: its action */
         mov rcx, rbx
@@ -711,6 +738,7 @@ FUNC on_rbutton_up
         call cancel_grab
         inc dword ptr [rip + O + OV_ACT_VER]
         mov dword ptr [rip + O + OV_DRAG], DR_NONE
+        mov byte ptr [rip + O + OV_LDOWN], 0
         call release_capture
 .Lru_refresh:
         add rsp, 40

@@ -1730,7 +1730,19 @@ FUNC cursor_for
         jnz .Lcf_move
         mov rax, qword ptr OV(OV_C_MOVE)
         jmp .Lcf_in
-.Lcf_text:
+.Lcf_text:                              /* the text tool: a text not being typed can be dragged */
+        mov rcx, rbx
+        call anno_at
+        test eax, eax
+        js .Lcf_ibeam
+        lea ecx, [rax + 1]
+        cmp ecx, dword ptr OV(OV_TE_EDIT1)
+        je .Lcf_ibeam
+        imul eax, eax, AN_BYTES
+        add rax, qword ptr OV(OV_ANN)
+        cmp dword ptr [rax + AN_TOOL], T_TEXT
+        je .Lcf_move
+.Lcf_ibeam:
         mov rax, qword ptr OV(OV_C_IBEAM)
 .Lcf_in:                                /* rax if p is in the selection, else the arrow */
         mov ecx, ebx
@@ -2096,6 +2108,9 @@ FUNC grab_update
         movsxd rbx, dword ptr OV(OV_PICK)
         imul rbx, rbx, AN_BYTES
         add rbx, qword ptr OV(OV_ANN)   /* a */
+        cmp byte ptr OV(OV_LDOWN), 0    /* a text pressed with the text tool: a click until it moved S(3) */
+        jne .Lgu_click
+.Lgu_follow:
         mov eax, ecx
         sub eax, dword ptr OV(OV_DRAG0 + PT_X)  /* dx */
         shr rcx, 32
@@ -2229,11 +2244,32 @@ FUNC grab_update
         mov dword ptr [r11 + PT_Y], r10d
 .Lgu_done:
         inc dword ptr OV(OV_ACT_VER)
+.Lgu_ret:
         add rsp, 32
         pop rdi
         pop rsi
         pop rbx
         ret
+.Lgu_click:                             /* as a rubber band while choosing (on_mouse_move) */
+        SPX eax, .Lf3
+        mov edx, ecx
+        sub edx, dword ptr OV(OV_DOWN + PT_X)
+        mov r8d, edx
+        neg r8d
+        cmovl r8d, edx
+        cmp r8d, eax
+        jg .Lgu_moved
+        mov rdx, rcx
+        shr rdx, 32
+        sub edx, dword ptr OV(OV_DOWN + PT_Y)
+        mov r8d, edx
+        neg r8d
+        cmovl r8d, edx
+        cmp r8d, eax
+        jle .Lgu_ret
+.Lgu_moved:
+        mov byte ptr OV(OV_LDOWN), 0
+        jmp .Lgu_follow
 ENDF
 
 /* void end_grab(void): finish a move or handle drag, one undo step if anything changed */

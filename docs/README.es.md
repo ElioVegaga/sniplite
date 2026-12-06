@@ -67,6 +67,8 @@ También hay dos versiones portables, sin instalación: `sniplite_<versión>_por
 
 Un clic en la etiqueta de tamaño sobre una selección abre la misma ventana: posición y tamaño en píxeles, como los toma `sniplite capture --rect`, y tamaños predefinidos como 1920 × 1080.
 
+Sin ninguna herramienta elegida, todo lo dibujado sobre una captura se puede arrastrar a otro sitio; con la herramienta Texto, un clic en un texto lo edita y arrastrarlo lo mueve.
+
 ## Preguntas frecuentes
 
 **¿Cuánto ocupa?**

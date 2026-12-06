@@ -67,6 +67,8 @@ There are two portable versions too, with nothing to install: `sniplite_<version
 
 A click on the size label above a selection opens the same box: the position and size in pixels, as `sniplite capture --rect` takes them, and presets such as 1920 × 1080.
 
+With no tool chosen, anything drawn on a capture can be dragged to another place; with the text tool, a click on a text types into it and a drag moves it.
+
 ## FAQ
 
 **How big is it?**

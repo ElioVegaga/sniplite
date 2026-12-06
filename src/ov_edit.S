@@ -1856,12 +1856,16 @@ FUNC text_end
         ret
 ENDF
 
-/* void text_at(POINT p): click with the text tool: edit the text under p, or start one */
+/* int text_at(POINT p, int typed): a press with the text tool. Returns the text under p for the
+ * caller to grab as without a tool (a drag moves it, a click types into it on release); the one
+ * that was being typed (typed) is typed into at once, as before, and elsewhere a new text begins:
+ * then -1. */
 FUNC text_at
         PUSHREG rbx
         ALLOC 32
         ENDPROLOG
         mov rbx, rcx
+        mov dword ptr [rsp + 56], edx   /* typed, in its home slot */
         call anno_at
         test eax, eax
         js .Lta_begin
@@ -1869,15 +1873,20 @@ FUNC text_at
         ANNP r8, rdx
         cmp dword ptr [r8 + AN_TOOL], T_TEXT
         jne .Lta_begin
+        cmp eax, dword ptr [rsp + 56]
+        jne .Lta_ret
         mov ecx, eax
-        add rsp, 32
-        pop rbx
-        jmp text_edit
+        call text_edit
+        jmp .Lta_none
 .Lta_begin:
         mov rcx, rbx
+        call text_begin
+.Lta_none:
+        mov eax, -1
+.Lta_ret:
         add rsp, 32
         pop rbx
-        jmp text_begin
+        ret
 ENDF
 
 /* void text_insert(const WCHAR *t, int n) */

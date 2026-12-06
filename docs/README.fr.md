@@ -67,6 +67,8 @@ Il existe aussi deux versions portables, sans installation : `sniplite_<version>
 
 Un clic sur l'étiquette de taille au-dessus d'une sélection ouvre la même fenêtre : position et taille en pixels, comme les prend `sniplite capture --rect`, et des préréglages comme 1920 × 1080.
 
+Sans outil choisi, tout ce qui est dessiné sur une capture se fait glisser ailleurs ; avec l'outil Texte, un clic sur un texte le modifie et un glisser le déplace.
+
 ## Questions fréquentes
 
 **Quelle est sa taille ?**
