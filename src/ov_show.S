@@ -559,9 +559,11 @@ FUNC ov_cancel
         cmp byte ptr OV(OV_ACTIVE), 0
         je .Lca_ret
         call capture_closing            /* for the caller of `capture` (main.c) */
+        cmp byte ptr OV(OV_PICKER), 0   /* only the picker hides the overlay from captures */
+        je .Lca_wda
         mov rcx, qword ptr OV(OV_HWND_GDI)
         xor edx, edx
-        API SetWindowDisplayAffinity  /* WDA_NONE: a normal capture may show the overlay */
+        API SetWindowDisplayAffinity    /* WDA_NONE: a normal capture may show the overlay */
         mov rcx, qword ptr OV(OV_HWND_DC)
         test rcx, rcx
         jz .Lca_wda
