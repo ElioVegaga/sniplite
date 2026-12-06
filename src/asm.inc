@@ -39,6 +39,21 @@
         .seh_proc \name
 .endm
 
+/* An exported function of the mouse-move and paint path: \at bytes into a 64-byte line, whatever the functions
+ * before it (by name: the linker sorts the .text$ sections) come to. \at is where 1.6.2 had it, which is what the
+ * timings were measured with, so that a change elsewhere does not move the path through the instruction cache. */
+.macro HFUNC name, at
+        .section .text$\name,"x"
+        .globl \name
+        .def \name; .scl 2; .type 32; .endef
+        .balign 64
+        .if \at
+        .skip \at, 0xCC
+        .endif
+\name:
+        .seh_proc \name
+.endm
+
 .macro SFUNC name               /* local to the file */
         .section .text$\name,"x"
         .def \name; .scl 3; .type 32; .endef

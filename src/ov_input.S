@@ -154,7 +154,7 @@ w_ov_nl:        .short 0x000A, 0x0000
 /* ---- mouse ----------------------------------------------------------------------------- */
 
 /* void on_mouse_move(POINT p) */
-FUNC on_mouse_move
+HFUNC on_mouse_move, 32
         PUSHREG rbx                     /* p, clamped */
         PUSHREG rsi
         ALLOC 40
@@ -1616,7 +1616,7 @@ ENDF
 
 /* LRESULT CALLBACK ov_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) */
 #define PR_R 32                         /* RECT */
-FUNC ov_proc
+HFUNC ov_proc, 16
         cmp byte ptr [rip + O + OV_ACTIVE], 0   /* not capturing: everything is default */
         je .Lp_inactive
         ALLOC 56

@@ -1128,7 +1128,7 @@ ENDF
 
 /* int tb_hit(POINT p): rcx = p (x low, y high) -> the id of the button at p, -1 elsewhere on
  * the bars, 0 off them. The bar holding p is walked as tb_items lays it out. */
-FUNC tb_hit
+HFUNC tb_hit, 16
         ALLOC 40
         ENDPROLOG
         mov edx, ecx                            /* x */
@@ -1185,7 +1185,7 @@ FUNC tb_hit
 ENDF
 
 /* void place_label(Visual *v): "w × h" above the bright area (below if no room) */
-FUNC place_label
+HFUNC place_label, 48
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi
@@ -2153,7 +2153,7 @@ ENDF
 #define RF_SCH 576
 #define RF_ITEMS 592
 #define RF_MASK 1392
-FUNC refresh
+HFUNC refresh, 32
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi
@@ -4931,7 +4931,7 @@ ENDF
 
 /* void paint_band(HDC hdc, RECT B): paint B (at most BAND_H rows) through the band
  * buffer: blitted to hdc, or uploaded to the composition layer */
-FUNC paint_band
+HFUNC paint_band, 32
         ENDPROLOG
         mov r8d, dword ptr Ov(OV_BAND + IMG_W)
         jmp paint_rect
@@ -5350,7 +5350,7 @@ ENDF
 #define OP_RGN 192
 #define OP_L2 2272                              /* the top layer's area to paint */
 #define OP_A 2288
-FUNC on_paint
+HFUNC on_paint, 16
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi

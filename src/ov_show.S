@@ -361,7 +361,7 @@ ENDF
 #define PA_SI 48                        /* SYSTEM_INFO */
 #define PA_JOBS 96                      /* PaintJob[2] */
 #define PA_CODE 112
-FUNC paint_all
+HFUNC paint_all, 32
         PUSHREG rbx
         PUSHREG rsi
         ALLOC 120
@@ -1611,7 +1611,7 @@ ENDF
  * where they are on the screen and the canvas already covers them; but a dim layer
  * reaches as far as the selection, and a mosaic or a magnifier drawn live (picked, or
  * above the pick) reads from the canvas, which must cover its part that is now visible. */
-FUNC sel_changed
+HFUNC sel_changed, 16
         PUSHREG rbx
         PUSHREG rsi
         ALLOC 56
@@ -2004,7 +2004,7 @@ FUNC grab_target
 ENDF
 
 /* HCURSOR cursor_for(POINT p) */
-FUNC cursor_for
+HFUNC cursor_for, 48
         PUSHREG rbx
         ALLOC 32
         ENDPROLOG

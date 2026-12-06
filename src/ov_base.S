@@ -769,7 +769,7 @@ ENDF
 
 /* void update_scale(void): O.s from the monitor under the cursor (editing: under
  * the selection's bottom-right corner) */
-FUNC update_scale
+HFUNC update_scale, 0
         ALLOC 40
         ENDPROLOG
         mov edx, dword ptr o(OV_CUR + PT_X)
@@ -968,7 +968,7 @@ ENDF
 #define UC_R 32                         /* RECT from GetWindowRect */
 #define UC_CP 48                        /* POINT for ScreenToClient */
 #define UC_KIDS 64                      /* RECT kids[12] */
-FUNC update_chain
+HFUNC update_chain, 16
         cmp byte ptr o(OV_DETECT), DETECT_ELEMENTS
         je snap_update                  /* snap.c: the elements UI Automation knows as well */
         PUSHREG rbx

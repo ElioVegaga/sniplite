@@ -1146,7 +1146,7 @@ ENDF
 /* int anno_at(POINT p): the topmost annotation under p, -1 none. Only the part
  * inside the selection is visible. A spotlight is taken by its inside only where no
  * other annotation is under p: what lies in it stays in reach. */
-FUNC anno_at
+HFUNC anno_at, 32
         PUSHREG rbx
         PUSHREG rsi
         ALLOC 88                        /* [80]: the topmost spotlight p is inside */
