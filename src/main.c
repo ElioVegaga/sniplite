@@ -1263,6 +1263,27 @@ static DWORD WINAPI quick_touch(void *part)
     return s;
 }
 
+/* A quick capture's helper and view, handed to quick_run. */
+typedef struct {
+    HANDLE give[2]; /* the mapping, and an event: the pixels are in it */
+    Quick *q;
+} QuickRun;
+
+/* Starts the helper, and lets the view go once the pixels are in it (unmapping a filled view takes
+ * milliseconds): the capture waits for neither. Beeps when the helper could not be started. */
+static DWORD WINAPI quick_run(void *run)
+{
+    QuickRun *k = run;
+    bool started = quick_helper(k->give);
+    WaitForSingleObject(k->give[1], INFINITE);
+    UnmapViewOfFile(k->q);
+    quick_close(k->give);
+    mem_free(k);
+    if (!started)
+        MessageBeep(MB_ICONWARNING);
+    return 0;
+}
+
 /* Only the screen is read here. Naming the file, encoding and writing it take far
  * longer, and a folder can be slow: all that, and the notice, is the helper's. The
  * mapping is made, the helper started and the mapping's pages touched before the
@@ -1283,11 +1304,15 @@ static void quick_capture(void)
     RECT vs = {vx, vy, vx + GetSystemMetrics(SM_CXVIRTUALSCREEN), vy + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
     RECT r = rect_isect(mi.rcMonitor, vs);
     int w = r.right - r.left, h = r.bottom - r.top;
-    HANDLE give[2] = {NULL, NULL}, th = NULL, tt[2] = {NULL, NULL}; /* the mapping, and an event: the pixels are in it */
-    Quick *q = w > 0 && h > 0 ? quick_open(w, h, at, at, give) : NULL; /* the window under the mouse names it */
-    DWORD started = 0;
+    QuickRun *k = w > 0 && h > 0 ? mem_alloc(sizeof *k) : NULL;
+    Quick *q = k ? quick_open(w, h, at, at, k->give) : NULL; /* the window under the mouse names it */
+    HANDLE th = NULL, tt[2] = {NULL, NULL};
     bool ok = false;
-    if (q && (th = CreateThread(NULL, 0, quick_helper, give, 0, NULL)) != NULL) {
+    if (q) {
+        k->q = q;
+        th = CreateThread(NULL, 0, quick_run, k, 0, NULL);
+    }
+    if (th) { /* from here on the view and the handles are quick_run's once the event is set */
         uint8_t *px = (uint8_t *)q + QUICK_PX;
         size_t half = (size_t)w * h * 2;
         Touch t[2] = {{px, half}, {px + half, half}};
@@ -1306,17 +1331,16 @@ static void quick_capture(void)
                 WaitForSingleObject(tt[i], INFINITE); /* done long ago as a rule; the view is theirs until then */
                 CloseHandle(tt[i]);
             }
-        SetEvent(give[1]);
-    }
-    if (q)
-        UnmapViewOfFile(q);
-    if (th) {
-        WaitForSingleObject(th, INFINITE); /* done long ago as a rule; the handles are its until then */
-        GetExitCodeThread(th, &started);
+        SetEvent(k->give[1]);
         CloseHandle(th);
+    } else {
+        if (q)
+            UnmapViewOfFile(q);
+        if (k)
+            quick_close(k->give);
+        mem_free(k);
     }
-    quick_close(give);
-    if (!started || !ok)
+    if (!ok)
         MessageBeep(MB_ICONWARNING);
 }
 
