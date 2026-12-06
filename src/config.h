@@ -37,6 +37,7 @@ bool config_save(const Config *c);
 void config_set_pin_top(bool on);            /* that one setting, changed from a pin's menu: into the file */
 void config_set_exit_ask(bool on);           /* and that one, from the question itself */
 void config_set_last_dir(const WCHAR *dir);  /* and the save dialog's folder, after it closed */
+void config_set_color_hex(bool on);          /* and the picker's HEX / RGB, from the picker */
 void config_path(WCHAR *out, int cap);
 /* The name of a file made at that time, without its ending. app: a program's file name or a window's title to put in
  * front of it with a "_", or NULL; as name_app makes it. out: NAME_CAP characters; returns its length. */

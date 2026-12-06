@@ -333,6 +333,14 @@ void config_set_exit_ask(bool on)
     config_save(&c);
 }
 
+void config_set_color_hex(bool on)
+{
+    Config c;
+    config_load(&c);
+    c.color_hex = on;
+    config_save(&c);
+}
+
 void config_set_last_dir(const WCHAR *dir)
 {
     Config c;

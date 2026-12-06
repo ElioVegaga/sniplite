@@ -568,52 +568,15 @@ static void apply_config(const Config *in, bool force_keys)
     watch_apply();
 }
 
-/* The capture toggles HEX / RGB with Shift: remember the choice. The overlay's window
- * thread only hands the settings to a writer thread: a disk write never stalls it. */
-static HANDLE g_save_event;
-static Config *volatile g_save_job;
-
-static DWORD WINAPI save_thread(void *unused)
-{
-    (void)unused;
-    for (;;) {
-        WaitForSingleObject(g_save_event, INFINITE);
-        Config *job = InterlockedExchangePointer((void *volatile *)&g_save_job, NULL);
-        if (job) {
-            config_save(job);
-            mem_free(job);
-        }
-    }
-    return 0;
-}
-
+/* The picker toggles HEX / RGB with Shift: the choice goes into the file as the other settings changed
+ * outside the preferences do (config_set_*), so nothing newer in the file is written over. */
 void color_hex_set(int on)
 {
     on = !!on;
     if (D.cfg.color_hex == on)
         return;
     D.cfg.color_hex = on;
-    Config *job = mem_alloc(sizeof *job);
-    if (!job)
-        return;
-    *job = D.cfg;
-    Config *old = InterlockedExchangePointer((void *volatile *)&g_save_job, job);
-    if (old)
-        mem_free(old);
-    if (!g_save_event) {
-        g_save_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-        HANDLE th = g_save_event ? CreateThread(NULL, 0, save_thread, NULL, 0, NULL) : NULL;
-        if (th)
-            CloseHandle(th);
-        else {
-            CloseHandle(g_save_event);
-            g_save_event = NULL;
-            InterlockedExchangePointer((void *volatile *)&g_save_job, NULL);
-            mem_free(job);
-            return;
-        }
-    }
-    SetEvent(g_save_event);
+    config_set_color_hex(on);
 }
 
 /* A newer release was found by `--update-check`: say so once, in a balloon. */
