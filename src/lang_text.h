@@ -510,6 +510,9 @@ X(M_HIDE_PINS,
 X(M_CLOSE_PINS,
   "关闭所有贴图", "關閉所有貼圖", "Close all pins", "すべてのピンを閉じる", "고정 이미지 모두 닫기",
   "Fermer les épingles", "Alle Pins schließen", "Cerrar las fijadas")
+X(M_DISABLE_HK,
+  "禁用快捷键", "停用快速鍵", "Disable hotkeys", "ホットキーを無効化", "단축키 비활성화",
+  "Désactiver les raccourcis", "Tastenkürzel deaktivieren", "Desactivar atajos")
 X(M_SETTINGS, "首选项...", "偏好設定...", "Settings...", "設定...", "설정...", "Préférences...",
   "Einstellungen...", "Ajustes...")
 X(M_HELP, "帮助", "說明", "Help", "ヘルプ", "도움말", "Aide", "Hilfe", "Ayuda")

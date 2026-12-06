@@ -61,6 +61,7 @@ static struct {
     HWINEVENTHOOK watch[2]; /* the window in front changed (watch_apply) */
     HWND front;          /* that window, as last seen */
     int aside;           /* the hotkeys are released for it: 1 its program is listed, 2 it fills its screen */
+    bool hk_disabled;    /* user paused all global hotkeys from the tray menu */
     bool once;           /* opened for one capture: no hotkeys, no tray icon, and it quits when all is done (once_check) */
     volatile LONG helpers; /* files of also_save whose helper process is not started yet */
 } D;
@@ -81,7 +82,7 @@ static void hotkey_apply(int id, UINT mod, UINT vk)
     /* the two for text only while there is a module to read it: without one they would take keys for nothing.
      * None while they step aside for the program in front: its own keys reach it. */
     bool wanted = vk && (id < HK_OCR || ocr_there);
-    k->ok = !wanted || D.aside || RegisterHotKey(D.hwnd, id, mod | MOD_NOREPEAT, vk);
+    k->ok = !wanted || D.aside || D.hk_disabled || RegisterHotKey(D.hwnd, id, mod | MOD_NOREPEAT, vk);
 }
 
 static bool hotkeys_ok(void)
@@ -389,7 +390,7 @@ static void status_json(Str *out)
     for (int id = 1; id < HK_COUNT; id++)
         str_addf(out, L"%s\"%s\":{\"key\":\"%s\",\"ok\":%s}", id > 1 ? L"," : L"", keys[id], D.hk[id].text,
                  D.hk[id].ok ? L"true" : L"false");
-    str_addf(out, L"},\"hotkeys_released\":%s,\"last_capture\":", D.aside ? L"true" : L"false");
+    str_addf(out, L"},\"hotkeys_released\":%s,\"last_capture\":", (D.aside || D.hk_disabled) ? L"true" : L"false");
     OvTiming t;
     if (ov_last_timing(&t)) {
         const double v[] = {t.total, t.grab, t.windows, t.paint, t.focus};
@@ -412,12 +413,16 @@ static void tray_tip(WCHAR *tip, int cap)
 {
     WCHAR t[256];
     lstrcpyW(t, L"sniplite");
-    for (int i = 0; i < 2; i++) {
-        const Hotkey *k = &D.hk[i ? HK_PIN : HK_CAPTURE];
-        if (k->vk)
-            wsprintfW(t + lstrlenW(t), i ? T(TRAY_PIN) : T(TRAY_CAPTURE), k->text);
-        if (!k->ok)
-            lstrcatW(t, T(ST_HK_FAILED));
+    if (D.hk_disabled) {
+        wsprintfW(t + lstrlenW(t), L"\n%s", T(M_DISABLE_HK));
+    } else {
+        for (int i = 0; i < 2; i++) {
+            const Hotkey *k = &D.hk[i ? HK_PIN : HK_CAPTURE];
+            if (k->vk)
+                wsprintfW(t + lstrlenW(t), i ? T(TRAY_PIN) : T(TRAY_CAPTURE), k->text);
+            if (!k->ok)
+                lstrcatW(t, T(ST_HK_FAILED));
+        }
     }
     lstrcpynW(tip, t, cap);
 }
@@ -1686,7 +1691,7 @@ bool size_ask(RECT *r)
 
 /* ---- the tray menu ------------------------------------------------------------------------- */
 
-enum { TM_CAPTURE = 1, TM_PIN, TM_TOGGLE, TM_CLOSE_PINS, TM_SETTINGS, TM_HELP, TM_UPDATE, TM_ABOUT, TM_EXIT };
+enum { TM_CAPTURE = 1, TM_PIN, TM_TOGGLE, TM_CLOSE_PINS, TM_DISABLE_HK, TM_SETTINGS, TM_HELP, TM_UPDATE, TM_ABOUT, TM_EXIT };
 
 static void menu_item(HMENU m, UINT id, const WCHAR *text, int hk, bool enabled)
 {
@@ -1707,6 +1712,8 @@ static void tray_menu(POINT at)
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     menu_item(m, TM_TOGGLE, pins && !pin_any_visible() ? T(M_SHOW_PINS) : T(M_HIDE_PINS), HK_TOGGLE, pins);
     menu_item(m, TM_CLOSE_PINS, T(M_CLOSE_PINS), 0, pins);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | (D.hk_disabled ? MF_CHECKED : 0), TM_DISABLE_HK, T(M_DISABLE_HK));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     menu_item(m, TM_SETTINGS, T(M_SETTINGS), 0, true);
     menu_item(m, TM_HELP, T(M_HELP), 0, true);
@@ -1733,6 +1740,13 @@ static void tray_menu(POINT at)
         break;
     case TM_CLOSE_PINS:
         pin_close_all();
+        break;
+    case TM_DISABLE_HK:
+        D.hk_disabled = !D.hk_disabled;
+        for (int id = 1; id < HK_COUNT; id++)
+            hotkey_apply(id, D.hk[id].mod, D.hk[id].vk);
+        tray_refresh_tip();
+        watch_apply();
         break;
     case TM_SETTINGS:
         settings_open(NULL);
