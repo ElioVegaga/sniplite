@@ -571,6 +571,9 @@ FUNC ov_cancel
         API SetWindowDisplayAffinity
 .Lca_wda:
         mov byte ptr OV(OV_PICKER), 0
+        mov byte ptr OV(OV_RULER), 0
+        mov byte ptr OV(OV_RULER_ON), 0
+        mov dword ptr OV(OV_RULER_DRAG), 0
         mov byte ptr OV(OV_PICK_SKIP), 0
         mov byte ptr OV(OV_PICK_SMALL), 0
         SNAP_END
@@ -692,12 +695,14 @@ FUNC frame_cb
         ret
 ENDF
 
-/* bool ov_begin_ex(int picker): start an interactive capture; false if busy or failed.
+/* bool ov_begin_ex(int mode): start an interactive capture; false if busy or failed.
  * The overlay is shown during the capture without appearing in it: with
  * composition transparent (nothing committed yet), and its appearance is what
  * makes DWM present the frame; with GDI cloaked (cloaked windows are not
- * composed). The window enumeration runs on a thread meanwhile. With picker
- * set the overlay stays open for colors only: no selection, no editing. */
+ * composed). The window enumeration runs on a thread meanwhile. mode 1 is the
+ * picker, mode 2 the screen ruler, mode 3 a recording: the picked area is recorded
+ * at once. 1 and 2 stay open without a selection or editing.
+ * The ruler always uses GDI: its line and guides need the whole picture. */
 #define BG_CLOAK 56
 #define BG_SHOW 64                      /* ShotShow */
 #define BG_T0 96
@@ -715,7 +720,23 @@ FUNC ov_begin_ex
         xor eax, eax
         cmp byte ptr OV(OV_ACTIVE), 0
         jne .Lbg_ret
-        mov byte ptr OV(OV_PICKER), cl
+        mov byte ptr OV(OV_RULER), 0
+        mov byte ptr OV(OV_PICKER), 0
+        mov byte ptr OV(OV_RECORD), 0
+        cmp ecx, 3
+        je .Lbg_record_mode
+        cmp ecx, 1
+        jb .Lbg_flags
+        cmp ecx, 2
+        je .Lbg_ruler_mode
+        mov byte ptr OV(OV_PICKER), 1
+        jmp .Lbg_flags
+.Lbg_record_mode:
+        mov byte ptr OV(OV_RECORD), 1
+        jmp .Lbg_flags
+.Lbg_ruler_mode:
+        mov byte ptr OV(OV_RULER), 1
+.Lbg_flags:
         mov byte ptr OV(OV_PICK_SKIP), 0
         call now_ms
         movsd qword ptr [rsp + BG_T0], xmm0
@@ -734,6 +755,8 @@ FUNC ov_begin_ex
         /* composition when a GPU is there: the frame goes straight to the screen and
          * is read back only after the overlay is visible; otherwise GDI painting */
         xor edi, edi                    /* O.dc */
+        cmp byte ptr OV(OV_RULER), 0    /* the ruler needs the whole picture in one surface */
+        jne .Lbg_mode
         mov rcx, qword ptr OV(OV_HWND_DC)
         test rcx, rcx
         jz .Lbg_mode
@@ -884,6 +907,9 @@ FUNC ov_begin_ex
         call shot_free
 .Lbg_fail:
         mov byte ptr OV(OV_PICKER), 0
+        mov byte ptr OV(OV_RULER), 0
+        mov byte ptr OV(OV_RULER_ON), 0
+        mov dword ptr OV(OV_RULER_DRAG), 0
         mov byte ptr OV(OV_PICK_SMALL), 0
         mov rcx, qword ptr OV(OV_HWND)
         xor edx, edx
@@ -932,13 +958,30 @@ FUNC ov_begin_ex
         mov eax, dword ptr [rsp + BG_PT + PT_Y]
         sub eax, dword ptr OV(OV_SHOT + SHOT_VY)
         mov dword ptr OV(OV_CUR + PT_Y), eax
-        cmp byte ptr OV(OV_PICK_SMALL), 0
+        cmp byte ptr OV(OV_RULER), 0
         je .Lbg_scale
+        mov eax, dword ptr OV(OV_CUR + PT_X)
+        mov dword ptr OV(OV_RULER_AX), eax
+        mov dword ptr OV(OV_RULER_BX), eax
+        mov dword ptr OV(OV_RULER_CX), eax
+        mov dword ptr OV(OV_RULER_PX), eax
+        mov eax, dword ptr OV(OV_CUR + PT_Y)
+        mov dword ptr OV(OV_RULER_AY), eax
+        mov dword ptr OV(OV_RULER_BY), eax
+        mov dword ptr OV(OV_RULER_CY), eax
+        mov dword ptr OV(OV_RULER_PY), eax
+        mov dword ptr OV(OV_RULER_DRAG), 0
+        mov byte ptr OV(OV_RULER_ON), 0
+.Lbg_scale:
+        cmp byte ptr OV(OV_PICK_SMALL), 0
+        je .Lbg_scale2
         call pick_track
         mov byte ptr OV(OV_PIXELS), 1
-.Lbg_scale:
+.Lbg_scale2:
         call update_scale
         cmp byte ptr OV(OV_PICKER), 0
+        jne 4f
+        cmp byte ptr OV(OV_RULER), 0
         jne 4f
         call update_chain
 4:
@@ -950,6 +993,8 @@ FUNC ov_begin_ex
         jne 5f
         cmp byte ptr OV(OV_PICKER), 0
         jne 5f
+        cmp byte ptr OV(OV_RULER), 0
+        jne 5f
         call snap_begin                 /* its thread starts now, not on the way to visible */
 5:
         cmp byte ptr OV(OV_PIXELS), 0
@@ -958,7 +1003,12 @@ FUNC ov_begin_ex
         lea rcx, OV(OV_SHOT)
         call shot_map
         mov byte ptr OV(OV_PIXELS), 1
-        cmp byte ptr OV(OV_PICKER), 0
+        cmp byte ptr OV(OV_RULER), 0
+        je 8f
+        INV_VIS VIS_MAG
+        INV_VIS VIS_LABEL
+        jmp 7f
+8:      cmp byte ptr OV(OV_PICKER), 0
         je 6f
         INV_VIS VIS_MAG                 /* the magnifier can show the screenshot now */
         jmp 7f
@@ -990,6 +1040,20 @@ ENDF
 FUNC ov_begin_pick
         ENDPROLOG
         mov ecx, 1
+        jmp ov_begin_ex
+ENDF
+
+/* bool ov_begin_ruler(void): the screen ruler. */
+FUNC ov_begin_ruler
+        ENDPROLOG
+        mov ecx, 2
+        jmp ov_begin_ex
+ENDF
+
+/* bool ov_begin_record(void): choose an area, then record it. */
+FUNC ov_begin_record
+        ENDPROLOG
+        mov ecx, 3
         jmp ov_begin_ex
 ENDF
 
@@ -1121,7 +1185,7 @@ FUNC output_image
 ENDF
 
 /* void finish(int act): ACT_COPY, ACT_SAVE or ACT_PIN the selection, ACT_OCR its text,
- * ACT_LONG a long screenshot that begins with it */
+ * ACT_LONG a long screenshot that begins with it, ACT_RECORD a screen recording */
 #define FI_OUT 48                       /* Img */
 #define FI_PATH 96                      /* WCHAR[MAX_PATH * 2] */
 #define FI_FRAME (FI_PATH + 2 * W_PATH_CAP)
@@ -1153,8 +1217,24 @@ FUNC finish
         jmp .Lfi_cancel
 .Lfi_notocr:
         cmp ebx, ACT_LONG
-        jne .Lfi_picture
+        jne .Lfi_notlong
         call long_begin                 /* the selection, growing as the user scrolls (scroll.c) */
+        jmp .Lfi_cancel
+.Lfi_notlong:
+        cmp ebx, ACT_RECORD
+        jne .Lfi_picture
+        mov rcx, qword ptr OV(OV_HWND)
+        xor edx, edx
+        API ShowWindow
+        mov ecx, dword ptr OV(OV_SHOT + SHOT_VX)
+        add ecx, dword ptr OV(OV_SEL + RC_L)
+        mov edx, dword ptr OV(OV_SHOT + SHOT_VY)
+        add edx, dword ptr OV(OV_SEL + RC_T)
+        mov r8d, dword ptr OV(OV_SEL + RC_R)
+        sub r8d, dword ptr OV(OV_SEL + RC_L)
+        mov r9d, dword ptr OV(OV_SEL + RC_B)
+        sub r9d, dword ptr OV(OV_SEL + RC_T)
+        call record_begin               /* starts the recording helper (main.c) */
         jmp .Lfi_cancel
 .Lfi_picture:
         /* gone from the screen first: nothing is painted until the next message */
@@ -1272,6 +1352,8 @@ FUNC ov_pin_hotkey
         ENDPROLOG
         cmp byte ptr OV(OV_ACTIVE), 0
         je .Lph_ret
+        cmp byte ptr OV(OV_RULER), 0    /* the ruler has no picture to pin: take the readout */
+        jne ruler_copy
         cmp byte ptr OV(OV_PICKER), 0  /* the picker has nothing to pin: take the color */
         jne copy_color
         mov ecx, ACT_PIN
@@ -1400,6 +1482,27 @@ FUNC copy_color
         jmp refresh
 ENDF
 
+/* void ruler_copy(void): the measurement as text; the ruler stays open. */
+#define RL_TEXT 48                      /* WCHAR[40] */
+FUNC ruler_copy
+        ALLOC 136
+        ENDPROLOG
+        cmp byte ptr OV(OV_RULER_ON), 0
+        je .Lrulerc_ret
+        lea rcx, [rsp + RL_TEXT]
+        mov edx, 40
+        lea r8, OV(OV_RULER_AX)
+        call ruler_label
+        mov rcx, qword ptr OV(OV_DAEMON)
+        lea rdx, [rsp + RL_TEXT]
+        call clip_put_text
+        xor ecx, ecx                    /* MB_OK */
+        API MessageBeep
+.Lrulerc_ret:
+        add rsp, 136
+        ret
+ENDF
+
 /* ---- state transitions --------------------------------------------------------------- */
 
 /* bool take_sel(const RECT *r): r & client_rect(), unless that is empty, becomes the selection: the choosing
@@ -1450,9 +1553,15 @@ FUNC enter_edit
         call take_sel
         test al, al
         jz .Lee_ret
+        cmp byte ptr OV(OV_RECORD), 0
+        jne .Lee_record
         call update_scale
         add rsp, 40
         jmp refresh
+.Lee_record:
+        add rsp, 40
+        mov ecx, ACT_RECORD
+        jmp finish
 .Lee_ret:
         add rsp, 40
         ret
@@ -2641,6 +2750,9 @@ FUNC on_button
 7:
         mov ecx, ACT_OCR
         cmp ebx, B_OCRCOPY
+        je .Lob_finish
+        mov ecx, ACT_RECORD
+        cmp ebx, B_REC
         je .Lob_finish
         mov ecx, ACT_LONG
         cmp ebx, B_LONG

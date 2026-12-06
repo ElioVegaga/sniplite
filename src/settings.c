@@ -416,6 +416,12 @@ static void show_save_dir(void)
     SetDlgItemTextW(S.page[PG_CAPTURE], IDC_SAVE_DIR, dir);
 }
 
+/* the recording location: its own folder, or a note that it follows the one above */
+static void show_rec_dir(void)
+{
+    SetDlgItemTextW(S.page[PG_CAPTURE], IDC_REC_DIR, S.cfg.rec_dir[0] ? S.cfg.rec_dir : T(C_REC_SAME));
+}
+
 /* the file names to choose from, each shown as the name it gives right now (without a program's name in front: the
  * longest would not fit the list) */
 static void show_names(void)
@@ -743,6 +749,7 @@ static const Shortcut kShortcuts[] = {
     {0, S_PM_OCR, L"Ctrl+Shift+C", 0, 0},
     {0, S_SC_LONG, L"Ctrl+L", 0, 0},
     {0, S_SC_SIZE, L"Ctrl+R", 0, 0},
+    {0, S_SC_REC, L"Ctrl+Shift+R", 0, 0},
     {0, S_SC_UNDO, L"Ctrl+Z", 0, 0},
     {0, S_SC_CANCEL, L"Esc", 0, 0},
     {1, S_SC_PIN_CLIP, NULL, 0, HK_PIN},
@@ -1125,7 +1132,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         }
         return;
     }
-    if (id >= IDC_HK_FIELD1 && id <= IDC_HK_FIELD8) {
+    if (id >= IDC_HK_FIELD1 && id <= IDC_HK_FIELD9) {
         int hk = id - IDC_HK_FIELD1 + 1;
         if (code == HKN_BEGIN) {
             daemon_cmd(L"_hotkeys", L"off"); /* let our own hotkeys reach the field */
@@ -1137,7 +1144,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         }
         return;
     }
-    if (id >= IDC_HK_CLEAR1 && id <= IDC_HK_CLEAR8) {
+    if (id >= IDC_HK_CLEAR1 && id <= IDC_HK_CLEAR9) {
         int hk = id - IDC_HK_CLEAR1 + 1;
         S.cfg.mod[hk] = S.cfg.vk[hk] = 0;
         show_hotkeys();
@@ -1233,6 +1240,12 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             apply();
         }
         break;
+    case IDC_REC_PICK:
+        if (pick_path(S.dlg, S.cfg.rec_dir, COUNTOF(S.cfg.rec_dir), false)) {
+            show_rec_dir();
+            apply();
+        }
+        break;
     case IDC_ALSO_SAVE:
         S.cfg.also_save = IsDlgButtonChecked(page, IDC_ALSO_SAVE) == BST_CHECKED;
         apply();
@@ -1278,6 +1291,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             CheckDlgButton(page, IDC_EXIT_ASK, d.exit_ask ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.save_dir[0] = 0;
             show_save_dir();
+            S.cfg.rec_dir[0] = 0;
+            show_rec_dir();
             S.cfg.name = d.name;
             SendDlgItemMessageW(page, IDC_NAME, CB_SETCURSEL, (WPARAM)d.name, 0);
             S.cfg.app_name = d.app_name;
@@ -1317,9 +1332,9 @@ static INT_PTR CALLBACK page_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_DRAWITEM: {
         const DRAWITEMSTRUCT *di = (const DRAWITEMSTRUCT *)lp;
         int id = (int)di->CtlID, kind = RI_NONE;
-        if (id >= IDC_HK_CLEAR1 && id <= IDC_HK_CLEAR8)
+        if (id >= IDC_HK_CLEAR1 && id <= IDC_HK_CLEAR9)
             kind = RI_CLEAR;
-        else if (id >= IDC_HK_STATE1 && id <= IDC_HK_STATE8) {
+        else if (id >= IDC_HK_STATE1 && id <= IDC_HK_STATE9) {
             int hk = id - IDC_HK_STATE1 + 1;
             kind = !S.cfg.vk[hk] || S.state[hk] == 2 ? RI_NONE : S.state[hk] ? RI_OK : RI_FAIL;
         } else if (id == IDC_HELPBTN)
@@ -1377,6 +1392,8 @@ static const struct {
     {PG_CAPTURE, IDC_EXIT_ASK, S_C_EXIT_ASK},
     {PG_CAPTURE, IDC_SAVE_LABEL, S_C_SAVE_DIR},
     {PG_CAPTURE, IDC_SAVE_PICK, S_C_CHANGE},
+    {PG_CAPTURE, IDC_REC_DIR_LABEL, S_C_REC_DIR},
+    {PG_CAPTURE, IDC_REC_PICK, S_C_CHANGE},
     {PG_CAPTURE, IDC_NAME_LABEL, S_C_NAME},
     {PG_CAPTURE, IDC_APP_NAME, S_C_APP_NAME},
     {PG_CAPTURE, IDC_ALSO_SAVE, S_C_ALSO_SAVE},
@@ -1386,8 +1403,9 @@ static const struct {
     {PG_HOTKEYS, IDC_HK_LABEL4, S_H_PIN},
     {PG_HOTKEYS, IDC_HK_LABEL5, S_H_TOGGLE},
     {PG_HOTKEYS, IDC_HK_LABEL6, S_H_PICK},
-    {PG_HOTKEYS, IDC_HK_LABEL7, S_H_OCR},
-    {PG_HOTKEYS, IDC_HK_LABEL8, S_H_OCRCOPY},
+    {PG_HOTKEYS, IDC_HK_LABEL7, S_H_RECORD},
+    {PG_HOTKEYS, IDC_HK_LABEL8, S_H_OCR},
+    {PG_HOTKEYS, IDC_HK_LABEL9, S_H_OCRCOPY},
     {PG_HOTKEYS, IDC_HINT, S_H_HINT},
     {PG_HOTKEYS, IDC_HK_FULLSCREEN, S_H_FULLSCREEN},
     {PG_HOTKEYS, IDC_HK_APPS_LABEL, S_H_APPS},
@@ -1483,6 +1501,7 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         SendDlgItemMessageW(c, IDC_DETECT, CB_SETCURSEL, (WPARAM)S.cfg.detect, 0);
         CheckDlgButton(c, IDC_EXIT_ASK, S.cfg.exit_ask ? BST_CHECKED : BST_UNCHECKED);
         show_save_dir();
+        show_rec_dir();
         show_names();
         CheckDlgButton(c, IDC_APP_NAME, S.cfg.app_name ? BST_CHECKED : BST_UNCHECKED);
         for (int i = 0; i < 2; i++) /* in the order of app_title */
@@ -1633,6 +1652,7 @@ int settings_main(HINSTANCE inst, const WCHAR *page)
                    : arg_eq(page, L"update")              ? PG_UPDATE
                    : arg_eq(page, L"ocr") || S.ocr_auto   ? PG_OCR
                    : arg_eq(page, L"about")               ? PG_ABOUT
+                   : arg_eq(page, L"hotkeys")             ? PG_HOTKEYS
                                                           : PG_GENERAL;
     HWND open = ipc_find_dialog(SETTINGS_MARK);
     if (open) {
