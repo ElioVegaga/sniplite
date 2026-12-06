@@ -101,6 +101,8 @@ typedef struct {
     float scale;      /* its DPI */
     int src_x, src_y; /* crop inside it */
     int out_w, out_h; /* video size, even */
+    HMONITOR mon;     /* the monitor and the area asked for, to find them again (rec_reopen) */
+    RECT region;
     uint8_t *nv12;
 
     IMFSinkWriter *writer;
@@ -676,6 +678,8 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
                  region.top + (region.bottom - region.top) / 2};
     r->scale = dpi_scale_at(mid);
     HMONITOR mon = MonitorFromRect(&region, MONITOR_DEFAULTTONEAREST);
+    r->mon = mon;
+    r->region = region;
     hr = rec_open_output(r, mon, region);
     if (FAILED(hr))
         return hr;
@@ -687,6 +691,42 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
     if (!r->nv12)
         return E_OUTOFMEMORY;
     hr = rec_open_writer(r, path, fps);
+    return hr;
+}
+
+/* The duplication is lost when the display mode changes, a secure desktop (the UAC prompt, the lock screen) comes up
+ * or a program takes the screen for itself: it is made again for the same area. E_ABORT when the area no longer has
+ * the video's size on its monitor (what was recorded is kept); another failure while it cannot be made yet. */
+static HRESULT rec_reopen(Rec *r)
+{
+    int w = r->out_w, h = r->out_h;
+    if (r->dupl) {
+        IDXGIOutputDuplication_Release(r->dupl);
+        r->dupl = NULL;
+    }
+    if (r->staging) {
+        ID3D11Texture2D_Release(r->staging);
+        r->staging = NULL;
+    }
+    if (r->ctx) {
+        ID3D11DeviceContext_Release(r->ctx);
+        r->ctx = NULL;
+    }
+    if (r->dev) {
+        ID3D11Device_Release(r->dev);
+        r->dev = NULL;
+    }
+    HRESULT hr = rec_open_output(r, r->mon, r->region);
+    if (SUCCEEDED(hr) && (r->out_w != w || r->out_h != h))
+        hr = E_ABORT;
+    if (SUCCEEDED(hr))
+        hr = rec_open_staging(r);
+    r->out_w = w; /* the buffers were made for this size */
+    r->out_h = h;
+    if (FAILED(hr) && r->dupl) {
+        IDXGIOutputDuplication_Release(r->dupl);
+        r->dupl = NULL;
+    }
     return hr;
 }
 
@@ -727,7 +767,7 @@ static HRESULT rec_run(Rec *r, int fps, int duration_ms)
 static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause)
 {
     double start = now_ms();
-    double paused_at = 0, paused_total = 0;
+    double paused_at = 0, paused_total = 0, retry_at = 0;
     int last = -1;
     bool have = false, paused = false;
     for (;;) {
@@ -755,7 +795,21 @@ static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause)
             continue;
         }
         bool got = false;
-        HRESULT hr = rec_grab(r, have ? 0 : 100, &got);
+        HRESULT hr = r->dupl ? rec_grab(r, have ? 0 : 100, &got) : DXGI_ERROR_ACCESS_LOST;
+        if (hr == DXGI_ERROR_ACCESS_LOST) { /* made again, four times a second; until then the last frame goes on */
+            if (now_ms() >= retry_at) {
+                retry_at = now_ms() + 250;
+                if (rec_reopen(r) == E_ABORT)
+                    break;
+            }
+            if (!have) {
+                if (stopping)
+                    break;
+                Sleep(10);
+                continue;
+            }
+            hr = S_OK;
+        }
         if (FAILED(hr))
             return hr;
         if (got)
