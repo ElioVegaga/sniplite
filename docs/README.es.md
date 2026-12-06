@@ -29,7 +29,7 @@
 - **Fijar**: fija una captura por encima de todas las ventanas para tenerla a la vista mientras trabajas
 - **Completo**: capturas, imágenes fijadas, flechas, texto, mosaico, foco, lupa: no falta nada
 - **Reconocimiento de texto**: lee el texto de una captura, tablas incluidas; un módulo opcional que funciona por completo en tu equipo
-- **Capturas con desplazamiento**: desplaza la página y se va uniendo sola
+- **Capturas con desplazamiento**: la página se desplaza sola y se va uniendo
 - **Limpio**: sin anuncios, de código abierto, sin archivos de registro, sin recopilar datos
 - **Multilingüe**: 8 idiomas; sigue el de Windows salvo que elijas otro
 
@@ -58,7 +58,7 @@ También hay dos versiones portables, sin instalación: `sniplite_<versión>_por
 | **Clic central** | Fijar la captura en pantalla |
 | **Ctrl+O** | Reconocer el texto de la selección |
 | **Ctrl+Shift+C** | Copiar el texto de la selección |
-| **Ctrl+L** | Captura con desplazamiento: desplaza y se une sola |
+| **Ctrl+L** | Captura con desplazamiento: se desplaza sola, clic en el texto de estado para pausar |
 | **Ctrl+R** | Escribir la posición y el tamaño de la selección, o elegir uno predefinido |
 | **Esc** | Cancelar la captura |
 | **Flechas**, **W A S D** | Mover el cursor o la selección un píxel; con Shift, diez |
@@ -98,7 +98,7 @@ Selecciona una zona y pulsa el botón de texto (Ctrl+O): el texto aparece en un 
 
 **¿Cómo hago una captura larga?**
 
-Selecciona la zona, pulsa el botón de captura con desplazamiento (Ctrl+L) y desplaza la página tú mismo. sniplite une lo que va pasando, y una franja junto a la zona muestra el resultado. Enter copia y Esc cancela; también puedes guardarla, fijarla o leer su texto.
+Selecciona la zona y pulsa Ctrl+L: sniplite desplaza la página y la va uniendo. Haz clic en el texto de estado de la barra para pausar o continuar, o desplázala tú mismo. Una franja junto a la zona muestra el resultado. Enter copia y Esc cancela; también puedes guardarla, fijarla o leer su texto.
 
 **¿Dónde se guardan las capturas?**
 

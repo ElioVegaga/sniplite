@@ -29,7 +29,7 @@
 - **Pins**: einen Screenshot über allen Fenstern anheften, damit er beim Arbeiten im Blick bleibt
 - **Komplett**: Screenshots, Pins, Pfeile, Text, Verpixeln, Spotlight, Lupe, alles dabei
 - **Texterkennung**: liest den Text einer Aufnahme, auch Tabellen; ein optionales Modul, das vollständig auf dem eigenen Computer läuft
-- **Scrollaufnahmen**: Seite scrollen, sie wird laufend zusammengesetzt
+- **Scrollaufnahmen**: die Seite scrollt von selbst und wird laufend zusammengesetzt
 - **Sauber**: keine Werbung, Open Source, keine Protokolle, keine Datensammlung
 - **Mehrsprachig**: 8 Sprachen; richtet sich nach Windows, solange Sie keine wählen
 
@@ -58,7 +58,7 @@ Dazu gibt es zwei portable Versionen ohne Installation: `sniplite_<Version>_port
 | **Mittelklick** | Aufnahme anheften |
 | **Ctrl+O** | Text der Auswahl erkennen |
 | **Ctrl+Shift+C** | Text der Auswahl kopieren |
-| **Ctrl+L** | Scrollaufnahme: scrollen, sie wird zusammengesetzt |
+| **Ctrl+L** | Scrollaufnahme: scrollt von selbst, Klick auf den Statustext pausiert |
 | **Ctrl+R** | Position und Größe der Auswahl eingeben oder eine Vorgabe wählen |
 | **Esc** | Aufnahme abbrechen |
 | **Pfeiltasten**, **W A S D** | Cursor oder Auswahl um 1 Pixel verschieben, mit Shift um 10 |
@@ -98,7 +98,7 @@ Einen Bereich auswählen und auf die Text-Schaltfläche klicken (Ctrl+O): Der Te
 
 **Wie mache ich eine Scrollaufnahme?**
 
-Den Bereich auswählen, auf die Schaltfläche für die Scrollaufnahme klicken (Ctrl+L) und die Seite selbst scrollen. sniplite setzt zusammen, was vorbeiläuft, und ein Streifen neben dem Bereich zeigt das Ergebnis. Enter kopiert, Esc bricht ab; speichern, anheften oder den Text erkennen geht ebenfalls.
+Den Bereich auswählen und Ctrl+L drücken: sniplite scrollt die Seite selbst und setzt sie dabei zusammen. Ein Klick auf den Statustext der Leiste pausiert oder setzt fort; selbst scrollen geht auch. Ein Streifen neben dem Bereich zeigt das Ergebnis. Enter kopiert, Esc bricht ab; speichern, anheften oder den Text erkennen geht ebenfalls.
 
 **Wo werden die Aufnahmen gespeichert?**
 

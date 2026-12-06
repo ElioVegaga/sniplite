@@ -29,7 +29,7 @@
 - **Épingles** : épinglez une capture au-dessus de toutes les fenêtres pour la garder sous les yeux pendant que vous travaillez
 - **Complet** : captures, épingles, flèches, texte, mosaïque, projecteur, loupe : tout y est
 - **Reconnaissance de texte** : lit le texte d'une capture, tableaux compris ; un module facultatif qui fonctionne entièrement sur votre ordinateur
-- **Captures défilantes** : faites défiler une page, elle est assemblée au fur et à mesure
+- **Captures défilantes** : la page défile toute seule et elle est assemblée au fur et à mesure
 - **Propre** : sans publicité, open source, sans journaux, sans collecte de données
 - **Multilingue** : 8 langues ; suit celle de Windows, sauf si vous en choisissez une
 
@@ -58,7 +58,7 @@ Il existe aussi deux versions portables, sans installation : `sniplite_<version>
 | **Clic du milieu** | Épingler la capture à l'écran |
 | **Ctrl+O** | Reconnaître le texte de la sélection |
 | **Ctrl+Shift+C** | Copier le texte de la sélection |
-| **Ctrl+L** | Capture défilante : faites défiler, elle s'assemble |
+| **Ctrl+L** | Capture défilante : la page défile seule, cliquez sur le texte d'état pour suspendre |
 | **Ctrl+R** | Saisir la position et la taille de la sélection, ou choisir un préréglage |
 | **Esc** | Annuler la capture |
 | **Flèches**, **W A S D** | Déplacer le curseur ou la sélection d'un pixel ; de dix avec Shift |
@@ -98,7 +98,7 @@ Sélectionnez une zone et cliquez sur le bouton de texte (Ctrl+O) : le texte app
 
 **Comment faire une capture défilante ?**
 
-Sélectionnez la zone, cliquez sur le bouton de capture défilante (Ctrl+L) et faites défiler la page vous-même. sniplite assemble ce qui défile, et une bande à côté de la zone montre le résultat. Enter copie et Esc annule ; vous pouvez aussi enregistrer, épingler ou lire le texte.
+Sélectionnez la zone et appuyez sur Ctrl+L : sniplite fait défiler la page et l'assemble au fur et à mesure. Cliquez sur le texte d'état de la barre pour suspendre ou reprendre, ou faites défiler vous-même. Une bande à côté de la zone montre le résultat. Enter copie et Esc annule ; vous pouvez aussi enregistrer, épingler ou lire le texte.
 
 **Où sont enregistrées les captures ?**
 
