@@ -102,7 +102,6 @@ void config_defaults(Config *c)
     hotkey_parse(L"Shift+F3", &c->mod[HK_TOGGLE], &c->vk[HK_TOGGLE]);
     hotkey_parse(L"F4", &c->mod[HK_OCR], &c->vk[HK_OCR]);
     hotkey_parse(L"Shift+F4", &c->mod[HK_OCRCOPY], &c->vk[HK_OCRCOPY]);
-    hotkey_parse(L"Ctrl+Alt+R", &c->mod[HK_RECORD], &c->vk[HK_RECORD]);
     c->tray = true;
     c->pin_top = true;
     c->pin_text = true;

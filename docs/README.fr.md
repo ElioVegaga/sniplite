@@ -31,7 +31,7 @@
 - **Mesurer** : une règle d'écran mesure la distance, la taille et l'angle entre deux points ; Maj accroche à 0°/45°/90°, Alt mesure depuis le centre et Entrée copie le relevé ; la règle de bord garde des graduations en haut et à gauche de l'écran, avec un fin réticule qui suit la souris, un cadre de coordonnées et une loupe de pixels à l'arrêt
 - **Reconnaissance de texte** : lit le texte d'une capture, tableaux compris ; un module facultatif qui fonctionne entièrement sur votre ordinateur
 - **Captures défilantes** : la page défile toute seule et elle est assemblée au fur et à mesure
-- **Enregistrement** : sélectionnez une zone et appuyez sur Ctrl+Shift+R pour l'enregistrer avec le pointeur en MP4 (H.264, 30 i/s) ; la barre permet de mettre en pause ; le menu de la zone de notification ou Ctrl+Alt+R lance l'enregistrement dès que la zone est choisie
+- **Enregistrement** : sélectionnez une zone et appuyez sur Ctrl+Shift+R pour l'enregistrer avec le pointeur en MP4 (H.264, 30 i/s) ; la barre permet de mettre en pause ; le menu de la zone de notification, ou un raccourci que vous définissez dans l'onglet Raccourcis des préférences, lance l'enregistrement dès que la zone est choisie
 - **Propre** : sans publicité, open source, sans journaux, sans collecte de données
 - **Multilingue** : 8 langues ; suit celle de Windows, sauf si vous en choisissez une
 
@@ -66,7 +66,6 @@ Il existe aussi deux versions portables, sans installation : `sniplite_<version>
 | **Ctrl+L** | Capture défilante : la page défile seule, cliquez sur le texte d'état pour suspendre |
 | **Ctrl+R** | Saisir la position et la taille de la sélection, ou choisir un préréglage |
 | **Ctrl+Shift+R** | Enregistrer la sélection en vidéo MP4 ; cliquez sur le bouton d'arrêt ou appuyez sur Esc pour terminer |
-| **Ctrl+Alt+R** | Lancer un enregistrement : choisissez la zone, l'enregistrement démarre aussitôt (modifiable dans Préférences → Raccourcis) |
 | **Bouton pause** | Met l'enregistrement en pause ou le reprend ; le temps en pause n'est pas dans la vidéo |
 | **Esc** | Annuler la capture |
 | **Flèches**, **W A S D** | Déplacer le curseur ou la sélection d'un pixel ; de dix avec Shift |

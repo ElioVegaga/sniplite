@@ -31,7 +31,7 @@
 - **Measure**: a screen ruler measures the distance, size and angle between two points; Shift snaps to 0°/45°/90°, Alt measures from the centre, Enter copies the readout; an edge ruler keeps ticks along the top and left edges, and a crosshair follows the mouse with a coordinate box when it stops and a pixel loupe — the two run and switch independently in the tray menu
 - **Text recognition**: read the text in a capture, tables included; an optional module that runs entirely on your computer
 - **Long screenshots**: the page is scrolled for you and stitched together as it goes
-- **Record**: select an area and press Ctrl+Shift+R to record it with the pointer into an MP4 (H.264, 30 fps); pause from the bar; the tray menu or Ctrl+Alt+R starts a recording straight after you pick the area
+- **Record**: select an area and press Ctrl+Shift+R to record it with the pointer into an MP4 (H.264, 30 fps); pause from the bar; the tray menu, or a hotkey you set on the Hotkeys page of Settings, starts a recording straight after you pick the area
 - **Clean**: no ads, open source, no logs, no data collected
 - **Multilingual**: 8 languages, following Windows unless you pick one
 
@@ -66,7 +66,6 @@ There are two portable versions too, with nothing to install: `sniplite_<version
 | **Ctrl+L** | Long screenshot: scrolls automatically, click the status text to pause |
 | **Ctrl+R** | Type in the selection's position and size, or pick a preset |
 | **Ctrl+Shift+R** | Record the selection as an MP4 video; click the stop button or press Esc to finish |
-| **Ctrl+Alt+R** | Start a recording: pick the area, then record at once (change it in Settings → Hotkeys) |
 | **Pause button** | Pause or resume the recording; the paused time is left out of the video |
 | **Esc** | Cancel the capture |
 | **Arrow keys**, **W A S D** | Move the cursor or the selection by one pixel; with Shift, by ten |

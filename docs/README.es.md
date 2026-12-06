@@ -31,7 +31,7 @@
 - **Medir**: una regla de pantalla mide la distancia, el tamaño y el ángulo entre dos puntos; Mayús ajusta a 0°/45°/90°, Alt mide desde el centro e Intro copia la lectura; la regla de borde mantiene marcas en el borde superior e izquierdo, con una cruz fina que sigue el ratón, un cuadro de coordenadas y una lupa de píxeles al detenerse
 - **Reconocimiento de texto**: lee el texto de una captura, tablas incluidas; un módulo opcional que funciona por completo en tu equipo
 - **Capturas con desplazamiento**: la página se desplaza sola y se va uniendo
-- **Grabación**: selecciona una zona y pulsa Ctrl+Shift+R para grabarla con el puntero en MP4 (H.264, 30 fps); la barra permite pausar; el menú de la bandeja o Ctrl+Alt+R empieza a grabar en cuanto eliges la zona
+- **Grabación**: selecciona una zona y pulsa Ctrl+Shift+R para grabarla con el puntero en MP4 (H.264, 30 fps); la barra permite pausar; el menú de la bandeja, o un atajo que pongas en la pestaña Atajos de los ajustes, empieza a grabar en cuanto eliges la zona
 - **Limpio**: sin anuncios, de código abierto, sin archivos de registro, sin recopilar datos
 - **Multilingüe**: 8 idiomas; sigue el de Windows salvo que elijas otro
 
@@ -66,7 +66,6 @@ También hay dos versiones portables, sin instalación: `sniplite_<versión>_por
 | **Ctrl+L** | Captura con desplazamiento: se desplaza sola, clic en el texto de estado para pausar |
 | **Ctrl+R** | Escribir la posición y el tamaño de la selección, o elegir uno predefinido |
 | **Ctrl+Shift+R** | Grabar la selección como vídeo MP4; pulsa el botón de detener o Esc para terminar |
-| **Ctrl+Alt+R** | Empezar a grabar: elige la zona y la grabación arranca al momento (se cambia en Ajustes → Atajos) |
 | **Botón de pausa** | Pausa o reanuda la grabación; el tiempo en pausa no aparece en el vídeo |
 | **Esc** | Cancelar la captura |
 | **Flechas**, **W A S D** | Mover el cursor o la selección un píxel; con Shift, diez |
