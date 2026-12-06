@@ -621,6 +621,7 @@ FUNC ov_cancel
         mov dword ptr OV(OV_FBUF_CAP), 0
         call free_fonts
         call draw_release
+        mov byte ptr [rip + ov_auto_copy], 0
         mov byte ptr OV(OV_ACTIVE), 0
 .Lca_ret:
         add rsp, 56
@@ -1253,12 +1254,54 @@ FUNC enter_edit
         mov dword ptr OV(OV_SEL + RC_B), r11d
         mov word ptr OV(OV_LDOWN), 0    /* rubber, ldown */
         mov dword ptr OV(OV_DRAG), DR_NONE
+        mov byte ptr [rip + ov_auto_copy], 0
         SNAP_END
         call canvas_free
         call update_scale
         add rsp, 40
         jmp refresh
 .Lee_ret:
+        add rsp, 40
+        ret
+ENDF
+
+/* void enter_copy(const RECT *r): clip to client rect and copy immediately */
+FUNC enter_copy
+        ALLOC 40
+        ENDPROLOG
+        xor eax, eax                    /* r & client_rect() */
+        mov r8d, dword ptr [rcx + RC_L]
+        test r8d, r8d
+        cmovl r8d, eax
+        mov r9d, dword ptr [rcx + RC_T]
+        test r9d, r9d
+        cmovl r9d, eax
+        mov r10d, dword ptr [rcx + RC_R]
+        mov eax, dword ptr OV(OV_SHOT + SHOT_VW)
+        cmp r10d, eax
+        cmovg r10d, eax
+        mov r11d, dword ptr [rcx + RC_B]
+        mov eax, dword ptr OV(OV_SHOT + SHOT_VH)
+        cmp r11d, eax
+        cmovg r11d, eax
+        cmp r10d, r8d
+        jle .Lec_ret
+        cmp r11d, r9d
+        jle .Lec_ret
+        mov dword ptr OV(OV_PHASE), PH_EDIT
+        mov dword ptr OV(OV_SEL + RC_L), r8d
+        mov dword ptr OV(OV_SEL + RC_T), r9d
+        mov dword ptr OV(OV_SEL + RC_R), r10d
+        mov dword ptr OV(OV_SEL + RC_B), r11d
+        mov word ptr OV(OV_LDOWN), 0    /* rubber, ldown */
+        mov dword ptr OV(OV_DRAG), DR_NONE
+        mov byte ptr [rip + ov_auto_copy], 0
+        SNAP_END
+        call canvas_free
+        mov ecx, ACT_COPY
+        add rsp, 40
+        jmp finish
+.Lec_ret:
         add rsp, 40
         ret
 ENDF

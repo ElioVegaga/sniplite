@@ -11,11 +11,13 @@ typedef struct {
     double focus;   /* activation after becoming visible (does not delay what you see) */
 } OvTiming;
 
+extern uint8_t ov_auto_copy;
 bool ov_init(HINSTANCE inst, HWND daemon);
 bool ov_begin(void);      /* start an interactive capture; false if busy or failed */
 bool ov_active(void);
 void ov_pin_hotkey(void); /* pin hotkey pressed while capturing */
 void ov_cancel(void);
+void enter_copy(const RECT *r);
 bool ov_last_timing(OvTiming *t); /* false before the first capture */
 /* main.c: the user leaves (Esc, a close button). A capture that holds something may ask first. */
 void ov_leave(void);        /* the capture itself: asks when a selection is made */
