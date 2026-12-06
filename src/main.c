@@ -18,6 +18,7 @@
 #include "resource.h"
 #include "ov_layout.inc"
 #include <dwmapi.h>
+#include <emmintrin.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -1263,6 +1264,29 @@ static DWORD WINAPI quick_touch(void *part)
     return s;
 }
 
+/* The quick capture's copy when one monitor holds all of r and the rows are whole 16-byte units: streaming
+ * stores, which pass the cache by (the helper reads the pixels in another process, later). False: not so. */
+static bool quick_stream(const Shot *sh, RECT r, uint8_t *px)
+{
+    int w = r.right - r.left;
+    if ((w & 3) || ((uintptr_t)px & 15))
+        return false;
+    for (int i = 0; i < sh->ntile; i++) {
+        const Tile *t = &sh->tile[i];
+        if (!t->bits || t->rc.left > r.left || t->rc.top > r.top || t->rc.right < r.right || t->rc.bottom < r.bottom)
+            continue;
+        for (int y = r.top; y < r.bottom; y++, px += (size_t)w * 4) {
+            const __m128i *s = (const __m128i *)tile_row(t, r.left, y);
+            __m128i *d = (__m128i *)px;
+            for (int k = 0; k < w / 4; k++)
+                _mm_stream_si128(d + k, _mm_loadu_si128(s + k));
+        }
+        _mm_sfence();
+        return true;
+    }
+    return false;
+}
+
 /* A quick capture's helper and view, handed to quick_run. */
 typedef struct {
     HANDLE give[2]; /* the mapping, and an event: the pixels are in it */
@@ -1321,7 +1345,8 @@ static void quick_capture(void)
         ok = shot_take_in(&sh, &r); /* only this monitor */
         if (ok) { /* the screen as it is now, should it have changed meanwhile: whatever no monitor covers stays black */
             OffsetRect(&r, -sh.vx, -sh.vy);
-            shot_copy(&sh, r, (uint32_t *)px, w);
+            if (!quick_stream(&sh, r, px))
+                shot_copy(&sh, r, (uint32_t *)px, w);
             shot_free(&sh);
         } else {
             q->w = 0; /* the helper writes nothing */
