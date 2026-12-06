@@ -1248,8 +1248,25 @@ static DWORD WINAPI quick_helper(void *give)
     return (DWORD)ok;
 }
 
+/* A part of the mapping's pixels, read one byte a page so that its pages are there when the pixels come. */
+typedef struct {
+    const volatile uint8_t *p;
+    size_t n;
+} Touch;
+
+static DWORD WINAPI quick_touch(void *part)
+{
+    const Touch *t = part;
+    uint8_t s = 0;
+    for (size_t k = 0; k < t->n; k += 4096)
+        s += t->p[k];
+    return s;
+}
+
 /* Only the screen is read here. Naming the file, encoding and writing it take far
- * longer, and a folder can be slow: all that, and the notice, is the helper's. */
+ * longer, and a folder can be slow: all that, and the notice, is the helper's. The
+ * mapping is made, the helper started and the mapping's pages touched before the
+ * screen is read, while the capture waits for the GPU. */
 static void quick_capture(void)
 {
     POINT at = {0, 0};
@@ -1258,22 +1275,39 @@ static void quick_capture(void)
     if (ov_active() || D.asking)
         return;
     GetCursorPos(&at);
-    if (!GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi) || !shot_take(&sh, NULL, NULL)) {
+    if (!GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi)) {
         MessageBeep(MB_ICONWARNING);
         return;
     }
-    RECT vs = {sh.vx, sh.vy, sh.vx + sh.vw, sh.vy + sh.vh};
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    RECT vs = {vx, vy, vx + GetSystemMetrics(SM_CXVIRTUALSCREEN), vy + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
     RECT r = rect_isect(mi.rcMonitor, vs);
     int w = r.right - r.left, h = r.bottom - r.top;
-    HANDLE give[2] = {NULL, NULL}, th = NULL; /* the mapping, and an event: the pixels are in it */
+    HANDLE give[2] = {NULL, NULL}, th = NULL, tt[2] = {NULL, NULL}; /* the mapping, and an event: the pixels are in it */
     Quick *q = w > 0 && h > 0 ? quick_open(w, h, at, at, give) : NULL; /* the window under the mouse names it */
     DWORD started = 0;
+    bool ok = false;
     if (q && (th = CreateThread(NULL, 0, quick_helper, give, 0, NULL)) != NULL) {
-        OffsetRect(&r, -sh.vx, -sh.vy);
-        shot_copy(&sh, r, (uint32_t *)((uint8_t *)q + QUICK_PX), w);
+        uint8_t *px = (uint8_t *)q + QUICK_PX;
+        size_t half = (size_t)w * h * 2;
+        Touch t[2] = {{px, half}, {px + half, half}};
+        for (int i = 0; i < 2; i++)
+            tt[i] = CreateThread(NULL, 0, quick_touch, &t[i], 0, NULL);
+        ok = shot_take(&sh, NULL, NULL);
+        if (ok) { /* the screen as it is now, should it have changed meanwhile: whatever no monitor covers stays black */
+            OffsetRect(&r, -sh.vx, -sh.vy);
+            shot_copy(&sh, r, (uint32_t *)px, w);
+            shot_free(&sh);
+        } else {
+            q->w = 0; /* the helper writes nothing */
+        }
+        for (int i = 0; i < 2; i++)
+            if (tt[i]) {
+                WaitForSingleObject(tt[i], INFINITE); /* done long ago as a rule; the view is theirs until then */
+                CloseHandle(tt[i]);
+            }
         SetEvent(give[1]);
     }
-    shot_free(&sh);
     if (q)
         UnmapViewOfFile(q);
     if (th) {
@@ -1282,7 +1316,7 @@ static void quick_capture(void)
         CloseHandle(th);
     }
     quick_close(give);
-    if (!started)
+    if (!started || !ok)
         MessageBeep(MB_ICONWARNING);
 }
 
@@ -1346,7 +1380,7 @@ static int quick_save(const WCHAR *arg)
         return EXIT_USAGE;
     HANDLE map = (HANDLE)(INT_PTR)v[0], ready = (HANDLE)(INT_PTR)v[1];
     const Quick *q = WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0 ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
-    if (!q)
+    if (!q || q->w <= 0) /* no pixels: the capture failed, and said so */
         return EXIT_FAIL;
     WCHAR dir[MAX_PATH], path[MAX_PATH + 80] = L"";
     lstrcpynW(dir, q->dir, MAX_PATH);
