@@ -511,6 +511,11 @@ FUNC show_overlay
 .Lso_visible:
         call now_ms
         movsd qword ptr OV(OV_T_VISIBLE), xmm0
+        cmp byte ptr OV(OV_PIXELS), 0
+        jne 2f
+        lea rcx, OV(OV_SHOT)
+        call shot_stage                 /* the GPU reads the frames back while the focus is taken */
+2:
         mov rcx, qword ptr OV(OV_HWND)
         call force_foreground
         mov rcx, qword ptr OV(OV_CUR)

@@ -42,6 +42,7 @@ typedef struct {
 } ShotShow;
 typedef void (*ShotFrameFn)(void *ctx, int tile, void *dev, void *tex);
 bool shot_take_gpu(Shot *sh, const ShotShow *show, ShotFrameFn frame, void *ctx);
+void shot_stage(Shot *sh); /* the read-back of the held frames queued: shot_map waits less */
 void shot_map(Shot *sh); /* afterwards every tile has bits, or none (black) */
 
 /* The picker's small capture: one tile the size of a capture region, filled by

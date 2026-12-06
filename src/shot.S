@@ -1723,6 +1723,47 @@ SFUNC gpu_trim
         ret
 ENDF
 
+/* void shot_stage(Shot *sh): the read-back of the frames held by shot_take_gpu queued
+ * (staging copies, flush), so that the GPU does it while the caller goes on; shot_map
+ * waits for it. Nothing to do when no frame is held. */
+FUNC shot_stage
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        ALLOC 32
+        ENDPROLOG
+        mov rbx, rcx
+        cmp byte ptr [rip + g_shot + H_ON], 0
+        je .Lss_ret
+        mov byte ptr [rip + g_shot + H_ON], 0
+        lea rdx, [rip + g_shot + H_DX]
+        mov r8d, dword ptr [rip + g_shot + H_N]
+        call stage_frames
+        mov esi, dword ptr [rip + g_shot + H_N]
+        lea rdi, [rip + g_shot + H_DX]
+.Lss_gap:
+        dec esi
+        js .Lss_adopt
+        cmp qword ptr [rdi + DUP_RES], 0
+        je 1f
+        cmp qword ptr [rdi + DUP_STAGE], 0
+        jne 1f
+        mov byte ptr [rbx + SHOT_GAPS], 1       /* no staging texture: this monitor stays black */
+1:      add rdi, DUP_BYTES
+        jmp .Lss_gap
+.Lss_adopt:
+        mov rcx, rbx
+        lea rdx, [rip + g_shot + H_DX]
+        mov r8d, dword ptr [rip + g_shot + H_N]
+        call adopt_frames
+.Lss_ret:
+        add rsp, 32
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
 /* void shot_map(Shot *sh): afterwards every tile has bits, or none (black) */
 #define SM_MP 48                        /* D3D11_MAPPED_SUBRESOURCE */
 #define SM_HR 64
@@ -1733,30 +1774,7 @@ FUNC shot_map
         ALLOC 80
         ENDPROLOG
         mov rbx, rcx
-        cmp byte ptr [rip + g_shot + H_ON], 0
-        je .Lsm_map
-        mov byte ptr [rip + g_shot + H_ON], 0
-        lea rdx, [rip + g_shot + H_DX]
-        mov r8d, dword ptr [rip + g_shot + H_N]
-        call stage_frames
-        mov esi, dword ptr [rip + g_shot + H_N]
-        lea rdi, [rip + g_shot + H_DX]
-.Lsm_gap:
-        dec esi
-        js .Lsm_adopt
-        cmp qword ptr [rdi + DUP_RES], 0
-        je 1f
-        cmp qword ptr [rdi + DUP_STAGE], 0
-        jne 1f
-        mov byte ptr [rbx + SHOT_GAPS], 1       /* no staging texture: this monitor stays black */
-1:      add rdi, DUP_BYTES
-        jmp .Lsm_gap
-.Lsm_adopt:
-        mov rcx, rbx
-        lea rdx, [rip + g_shot + H_DX]
-        mov r8d, dword ptr [rip + g_shot + H_N]
-        call adopt_frames
-.Lsm_map:
+        call shot_stage                 /* unless shot_stage queued it already */
         xor esi, esi
         lea rdi, [rbx + SHOT_TILE]
 .Lsm_tile:
