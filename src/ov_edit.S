@@ -2434,6 +2434,140 @@ FUNC text_key
         ret
 ENDF
 
+/* void text_sel_paint(const Surf *s, HDC dc): the selected characters of the text being typed, line by
+ * line, in the system's highlight colors over the text text_draw drew (s and dc: the same pixels) */
+#define SP_BOX 56                       /* RECT */
+#define SP_PT 72
+#define SP_LH 80
+#define SP_HL 84                        /* the colors, 0xRRGGBB */
+#define SP_HT 88
+#define SP_SZ 96                        /* SIZE */
+#define SP_RC 104                       /* RECT */
+#define SP_OLD 120
+#define SP_A 128                        /* the line's part: [SP_A, SP_B) */
+#define SP_B 132
+FUNC text_sel_paint
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG rbp
+        PUSHREG r12
+        PUSHREG r13
+        PUSHREG r14
+        PUSHREG r15
+        ALLOC 136
+        ENDPROLOG
+        mov rbx, rcx
+        mov rbp, rdx
+        movzx r12d, word ptr OV(OV_TE_CARET)
+        movzx r13d, word ptr OV(OV_TE_ANCHOR)
+        cmp r12d, r13d
+        jbe 1f
+        xchg r12d, r13d                 /* [r12, r13): the selection */
+1:      lea rcx, [rsp + SP_BOX]
+        mov r8d, dword ptr OV(OV_TE_LEN)
+        TEXTBOX_N SP_PT, SP_LH
+        mov ecx, 13                     /* COLOR_HIGHLIGHT */
+        API GetSysColor
+        bswap eax
+        shr eax, 8
+        mov dword ptr [rsp + SP_HL], eax
+        mov ecx, 14                     /* COLOR_HIGHLIGHTTEXT */
+        API GetSysColor
+        bswap eax
+        shr eax, 8
+        mov dword ptr [rsp + SP_HT], eax
+        mov ecx, dword ptr OV(OV_TE_PX)
+        xor edx, edx
+        call get_font
+        mov rcx, qword ptr OV(OV_MDC)
+        mov rdx, rax
+        API SelectObject
+        mov qword ptr [rsp + SP_OLD], rax
+        mov rsi, qword ptr OV(OV_TE_BUF)
+        xor r14d, r14d                  /* the line's start */
+        mov r15d, dword ptr OV(OV_TE_POS + PT_Y)
+.Lsp_line:
+        mov edi, r14d                   /* its end */
+1:      cmp edi, dword ptr OV(OV_TE_LEN)
+        jae 2f
+        cmp word ptr [rsi + rdi*2], 10
+        je 2f
+        inc edi
+        jmp 1b
+2:      mov eax, r12d
+        cmp eax, r14d
+        cmovb eax, r14d
+        mov ecx, r13d
+        cmp ecx, edi
+        cmova ecx, edi
+        cmp eax, ecx
+        jae .Lsp_next
+        mov dword ptr [rsp + SP_A], eax
+        mov dword ptr [rsp + SP_B], ecx
+        mov rcx, qword ptr OV(OV_MDC)
+        lea rdx, [rsi + r14*2]
+        mov r8d, eax
+        sub r8d, r14d
+        lea r9, [rsp + SP_SZ]
+        API GetTextExtentPoint32W
+        mov eax, dword ptr [rsp + SP_SZ]
+        add eax, dword ptr OV(OV_TE_POS + PT_X)
+        mov dword ptr [rsp + SP_RC + RC_L], eax
+        mov rcx, qword ptr OV(OV_MDC)
+        lea rdx, [rsi + r14*2]
+        mov r8d, dword ptr [rsp + SP_B]
+        sub r8d, r14d
+        lea r9, [rsp + SP_SZ]
+        API GetTextExtentPoint32W
+        mov eax, dword ptr [rsp + SP_SZ]
+        add eax, dword ptr OV(OV_TE_POS + PT_X)
+        mov dword ptr [rsp + SP_RC + RC_R], eax
+        mov dword ptr [rsp + SP_RC + RC_T], r15d
+        mov eax, r15d
+        add eax, dword ptr [rsp + SP_LH]
+        mov dword ptr [rsp + SP_RC + RC_B], eax
+        mov rcx, rbx
+        lea rdx, [rsp + SP_RC]
+        mov r8d, dword ptr [rsp + SP_HL]
+        call d_fill
+        mov eax, dword ptr OV(OV_TE_PX)
+        mov dword ptr [rsp + 32], eax
+        mov eax, dword ptr [rsp + SP_HT]
+        mov dword ptr [rsp + 40], eax
+        mov r9, r15
+        shl r9, 32
+        mov eax, dword ptr [rsp + SP_RC + RC_L]
+        or r9, rax
+        mov eax, dword ptr [rsp + SP_A]
+        mov r8d, dword ptr [rsp + SP_B]
+        sub r8d, eax
+        lea rdx, [rsi + rax*2]
+        mov rcx, rbp
+        call text_draw
+.Lsp_next:
+        cmp edi, r13d
+        jae .Lsp_done
+        lea r14d, [rdi + 1]
+        add r15d, dword ptr [rsp + SP_LH]
+        jmp .Lsp_line
+.Lsp_done:
+        mov rcx, qword ptr OV(OV_MDC)
+        mov rdx, qword ptr [rsp + SP_OLD]
+        API SelectObject
+        API GdiFlush
+        add rsp, 136
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
 /* void text_paste(void): the clipboard's text up to its terminator */
 FUNC text_paste
         PUSHREG rbx

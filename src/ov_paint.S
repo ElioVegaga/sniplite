@@ -5069,7 +5069,13 @@ SFUNC paint_rect
         mov dword ptr [rsp + 40], eax
         call text_draw
         API GdiFlush
-        lea rcx, [rsp + PB_TMP]
+        movzx eax, word ptr Ov(OV_TE_CARET)
+        cmp ax, word ptr Ov(OV_TE_ANCHOR)
+        je 8f
+        lea rcx, [rsp + PB_SC]                  /* the selected characters highlighted */
+        mov rdx, qword ptr Ov(OV_BAND + IMG_DC)
+        call text_sel_paint
+8:      lea rcx, [rsp + PB_TMP]
         mov rdx, qword ptr Ov(OV_TE_BUF)
         mov r8d, dword ptr Ov(OV_TE_LEN)
         mov r9, qword ptr Ov(OV_TE_POS)
