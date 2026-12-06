@@ -76,6 +76,8 @@ Un clic sur l'étiquette de taille au-dessus d'une sélection ouvre la même fen
 
 Sans outil choisi, tout ce qui est dessiné sur une capture se fait glisser ailleurs ; avec l'outil Texte, un clic sur un texte le modifie et un glisser le déplace.
 
+Pendant la saisie d'un texte, les flèches, Début, Fin et un clic déplacent le curseur ; Maj ou un glisser sélectionne, et la frappe remplace la sélection.
+
 « Capturer et copier » n'a pas de touche tant que vous ne lui en donnez pas une dans l'onglet Raccourcis des préférences : avec elle, la sélection est copiée dès que la souris la relâche, sans barre d'outils. La pipette n'a pas non plus de touche tant que vous ne lui en donnez pas une ; elle est aussi dans le menu de la zone de notification, et `sniplite pick` l'ouvre. Un clic copie la couleur sous le curseur en #RRGGBB, Maj bascule vers R, G, B, et Échap ou un clic droit la ferme.
 
 ## Questions fréquentes

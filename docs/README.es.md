@@ -76,6 +76,8 @@ Un clic en la etiqueta de tamaño sobre una selección abre la misma ventana: po
 
 Sin ninguna herramienta elegida, todo lo dibujado sobre una captura se puede arrastrar a otro sitio; con la herramienta Texto, un clic en un texto lo edita y arrastrarlo lo mueve.
 
+Mientras escribes un texto, las flechas, Inicio, Fin y un clic mueven el cursor; Mayús o arrastrar selecciona, y lo que escribes sustituye a la selección.
+
 «Capturar y copiar» no tiene tecla hasta que le pongas una en la pestaña Atajos de los ajustes: con ella, la selección se copia en cuanto sueltas el ratón, sin pasar por la barra de herramientas. El cuentagotas tampoco tiene tecla hasta que le pongas una allí; también está en el menú de la bandeja, y `sniplite pick` lo abre. Un clic copia el color bajo el cursor como #RRGGBB, Mayús cambia a R, G, B, y Esc o un clic derecho lo cierra.
 
 ## Preguntas frecuentes
