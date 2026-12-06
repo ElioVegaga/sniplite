@@ -26,8 +26,7 @@
 #define WM_APP_SETTINGS_DONE (WM_APP + 3)
 #define WM_APP_ALSO_FAILED (WM_APP + 6)
 #define EXIT_PENDING (IPC_PENDING - IPC_BASE) /* cmd_run: the answer comes when the capture is over */
-#define WM_APP_REC_DONE (WM_APP + 7)   /* lParam = RecDone* */
-#define WM_APP_REC_FAILED (WM_APP + 9) /* the helper could not be started */
+#define WM_APP_REC_DONE (WM_APP + 7) /* wParam 1: the helper could not be started; else lParam = RecDone* */
 #define TIMER_MENU_CAPTURE 1
 #define TIMER_UPDATE 2
 #define TIMER_THEME 3 /* a theme that changed during a capture waits for its end */
@@ -1651,15 +1650,15 @@ static DWORD WINAPI rec_start_thread(void *arg)
                 d->code = (int)code;
                 d->at = rs->at;
                 lstrcpynW(d->path, path, COUNTOF(d->path));
-                if (!PostMessageW(D.hwnd, WM_APP_REC_DONE, 0, (LPARAM)d))
-                    mem_free(d);
             }
+            if (!PostMessageW(D.hwnd, WM_APP_REC_DONE, 0, (LPARAM)d) && d) /* without d too: the recording is over */
+                mem_free(d);
             mem_free(rs);
             return 0;
         }
     }
     mem_free(rs);
-    PostMessageW(D.hwnd, WM_APP_REC_FAILED, 0, 0);
+    PostMessageW(D.hwnd, WM_APP_REC_DONE, 1, 0);
     return 0;
 }
 
@@ -1986,6 +1985,29 @@ static void tray_menu(POINT at)
     }
 }
 
+/* WM_APP_REC_DONE: a recording is over (its file and where to say so in d), or it could not start (failed). */
+static __attribute__((noinline)) void rec_message(WPARAM failed, LPARAM lp)
+{
+    RecDone *d = (RecDone *)lp;
+    if (failed) {
+        POINT at = {0, 0};
+        GetCursorPos(&at);
+        notice_corner(T(REC_FAILED), L"", at, 4000);
+    } else if (d) {
+        if (d->code == 0) {
+            notice_corner(T(REC_SAVED), d->path, d->at, 3000);
+        } else {
+            DeleteFileW(d->path); /* a helper that crashed can leave it half written */
+            notice_corner(T(REC_FAILED), L"", d->at, 4000);
+        }
+        mem_free(d);
+    }
+    if (D.once && (failed || d)) /* a once process: the notice is seen before the process goes */
+        notice_wait();
+    InterlockedExchange(&g_rec_busy, 0);
+    once_check();
+}
+
 static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == D.wm_taskbar && m) { /* Explorer restarted: the icon is gone */
@@ -2048,33 +2070,6 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (D.once && !once_busy()) /* a once process: nothing is left */
             SendMessageW(h, WM_CLOSE, 0, 0);
         return 0;
-    case WM_APP_REC_DONE: {
-        RecDone *d = (RecDone *)lp;
-        if (d) {
-            if (d->code == 0) {
-                notice_corner(T(REC_SAVED), d->path, d->at, 3000);
-            } else {
-                DeleteFileW(d->path); /* a helper that crashed can leave it half written */
-                notice_corner(T(REC_FAILED), L"", d->at, 4000);
-            }
-            mem_free(d);
-            if (D.once) /* a once process: the notice is seen before the process goes */
-                notice_wait();
-        }
-        InterlockedExchange(&g_rec_busy, 0);
-        once_check();
-        return 0;
-    }
-    case WM_APP_REC_FAILED: {
-        POINT at = {0, 0};
-        GetCursorPos(&at);
-        notice_corner(T(REC_FAILED), L"", at, 4000);
-        if (D.once)
-            notice_wait();
-        InterlockedExchange(&g_rec_busy, 0);
-        once_check();
-        return 0;
-    }
     case WM_HOTKEY:
         if (wp == HK_CAPTURE) {
             if (!ov_active())
@@ -2133,6 +2128,11 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
+        return 0;
+    }
+    /* not a case of the switch: more cases there change the order of its tests, and put some before the capture key */
+    if (m == WM_APP_REC_DONE) {
+        rec_message(wp, lp);
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
