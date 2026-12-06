@@ -748,7 +748,7 @@ static void capture_end(int how, const uint32_t *px, int w, int h);
 static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, bool json, Str *out)
 {
     Shot sh;
-    if (!shot_take(&sh, NULL, NULL)) {
+    if (!shot_take_in(&sh, &sr)) { /* only the monitors that meet sr */
         str_add(out, T(CAP_FAILED));
         return EXIT_FAIL;
     }
@@ -1318,7 +1318,7 @@ static void quick_capture(void)
         Touch t[2] = {{px, half}, {px + half, half}};
         for (int i = 0; i < 2; i++)
             tt[i] = CreateThread(NULL, 0, quick_touch, &t[i], 0, NULL);
-        ok = shot_take(&sh, NULL, NULL);
+        ok = shot_take_in(&sh, &r); /* only this monitor */
         if (ok) { /* the screen as it is now, should it have changed meanwhile: whatever no monitor covers stays black */
             OffsetRect(&r, -sh.vx, -sh.vy);
             shot_copy(&sh, r, (uint32_t *)px, w);

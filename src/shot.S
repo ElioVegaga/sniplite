@@ -1198,6 +1198,7 @@ FUNC shot_take
         ENDPROLOG
         mov rbx, rcx
         mov qword ptr [rsp + 32], r8
+        mov qword ptr [rsp + 40], 0     /* every monitor */
         xor r8d, r8d
         xor r9d, r9d
         call take
@@ -1212,20 +1213,46 @@ FUNC shot_take
         ret
 ENDF
 
+/* bool shot_take_in(Shot *sh, const RECT *want): shot_take of the monitors that meet
+ * want (screen coordinates) only; the others stay without pixels, as gaps. */
+FUNC shot_take_in
+        PUSHREG rbx
+        ALLOC 48
+        ENDPROLOG
+        mov rbx, rcx
+        mov qword ptr [rsp + 32], 0
+        mov qword ptr [rsp + 40], rdx
+        xor edx, edx
+        xor r8d, r8d
+        xor r9d, r9d
+        call take
+        test al, al
+        jz .Lsti_ret
+        mov rcx, rbx
+        call shot_map
+        mov eax, 1
+.Lsti_ret:
+        add rsp, 48
+        pop rbx
+        ret
+ENDF
+
 /* bool shot_take_gpu(Shot *sh, const ShotShow *show, ShotFrameFn frame, void *ctx) */
 FUNC shot_take_gpu
-        ALLOC 40
+        ALLOC 56
         ENDPROLOG
         mov qword ptr [rsp + 32], r9
+        mov qword ptr [rsp + 40], 0     /* every monitor */
         mov r9, r8
         mov r8, rdx
         xor edx, edx
         call take
-        add rsp, 40
+        add rsp, 56
         ret
 ENDF
 
-/* bool take(Shot *sh, void (*idle)(void *), const ShotShow *show, ShotFrameFn frame, void *ctx) */
+/* bool take(Shot *sh, void (*idle)(void *), const ShotShow *show, ShotFrameFn frame, void *ctx,
+ *           const RECT *want): want NULL, every monitor */
 #define TK_T0 64                        /* double */
 #define TK_DEADLINE 72                  /* double */
 #define TK_FI 80                        /* DXGI_OUTDUPL_FRAME_INFO */
@@ -1236,10 +1263,12 @@ ENDF
 #define TK_ANY 153
 #define TK_NUDGED 154
 #define TK_HELD 155
+#define TK_SKIP 156                     /* bit per monitor: not wanted */
 #define TK_ML 160                       /* MonList */
 #define TK_DX 1576                      /* Dup[16] */
 #define TK_FRAME 2216
 #define TK_CTX (TK_FRAME + 64 + 40)     /* 5th argument */
+#define TK_WANT (TK_CTX + 8)
 SFUNC take
         PUSHREG rbp
         PUSHREG rbx
@@ -1284,7 +1313,7 @@ SFUNC take
         xor eax, eax
         mov ecx, ML_BYTES + 640         /* MonList and Dup[16] (adjacent) */
         rep stosb
-        mov dword ptr [rsp + TK_REBUILD], 0     /* rebuild, any, nudged, held */
+        mov qword ptr [rsp + TK_REBUILD], 0     /* rebuild, any, nudged, held, skip */
         xor ecx, ecx
         xor edx, edx
         lea r8, [rip + mon_cb]
@@ -1345,8 +1374,37 @@ SFUNC take
         imul rax, rcx
         cmp qword ptr [rsp + TK_COVERED], rax
         setl byte ptr [rbx + SHOT_GAPS]
+        mov rax, qword ptr [rsp + TK_WANT]
+        test rax, rax
+        jz .Ltk_dups
+        xor edi, edi                    /* the monitors that do not meet want are skipped */
+        xor r8d, r8d
+.Ltk_want:
+        cmp edi, dword ptr [rsp + TK_ML + ML_N]
+        jge .Ltk_wanted
+        mov ecx, edi
+        shl ecx, 4
+        lea rcx, [rsp + rcx + TK_ML + ML_RC]
+        mov edx, dword ptr [rcx + RC_L]
+        cmp edx, dword ptr [rax + RC_R]
+        jge 1f
+        mov edx, dword ptr [rcx + RC_R]
+        cmp edx, dword ptr [rax + RC_L]
+        jle 1f
+        mov edx, dword ptr [rcx + RC_T]
+        cmp edx, dword ptr [rax + RC_B]
+        jge 1f
+        mov edx, dword ptr [rcx + RC_B]
+        cmp edx, dword ptr [rax + RC_T]
+        jg 2f
+1:      bts r8d, edi
+2:      inc edi
+        jmp .Ltk_want
+.Ltk_wanted:
+        mov dword ptr [rsp + TK_SKIP], r8d
 
         /* 1. Duplicate every usable output. */
+.Ltk_dups:
         xor edi, edi
         lea rsi, [rsp + TK_DX]
 .Ltk_dup:
@@ -1354,6 +1412,8 @@ SFUNC take
         jge .Ltk_dups_done
         cmp qword ptr [rsp + rdi*8 + TK_ML + ML_H], 0
         je .Ltk_dup_next
+        bt dword ptr [rsp + TK_SKIP], edi
+        jc .Ltk_dup_next
         mov ecx, edi
         shl ecx, 6
         lea rcx, [rsp + rcx + TK_ML + ML_NAME]
@@ -1523,6 +1583,8 @@ SFUNC take
         jne 3f
         cmp qword ptr [rsi + DUP_TEX], 0
         jne 3f
+        bt dword ptr [rsp + TK_SKIP], edi
+        jc 3f
         mov rcx, rbp
         lea rdx, [rsp + TK_SCR]
         mov r8d, edi
