@@ -41,6 +41,7 @@
 #define DR_BUTTON                    4
 #define DR_AMOVE                     5
 #define DR_AGRAB                     6
+#define DR_TSEL                      7 /* selecting in the text being typed */
 #define EDGE_L                       1
 #define EDGE_T                       2
 #define EDGE_R                       4
@@ -210,6 +211,8 @@
 #define OV_TE                        2184
 #define OV_TE_ON                     2184
 #define OV_TE_POS                    2188
+#define OV_TE_CARET                  2196 /* WORD: the caret, in WCHARs of buf */
+#define OV_TE_ANCHOR                 2198 /* WORD: the selection's other end (= caret: none) */
 #define OV_TE_BUF                    2200
 #define OV_TE_LEN                    2208
 #define OV_TE_CAP                    2212

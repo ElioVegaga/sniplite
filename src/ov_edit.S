@@ -240,10 +240,9 @@
         addss \d, \t
 .endm
 
-/* text_box(rcx, te.buf, te.len, te.pos, te.px, rsp + c, rsp + lh) */
-.macro TEXTBOX_TE c, lh
+/* text_box(rcx, te.buf, r8d, te.pos, te.px, rsp + c, rsp + lh) */
+.macro TEXTBOX_N c, lh
         mov rdx, qword ptr OV(OV_TE_BUF)
-        mov r8d, dword ptr OV(OV_TE_LEN)
         mov r9, qword ptr OV(OV_TE_POS)
         mov eax, dword ptr OV(OV_TE_PX)
         mov dword ptr [rsp + 32], eax
@@ -252,6 +251,61 @@
         lea rax, [rsp + \lh]
         mov qword ptr [rsp + 48], rax
         call text_box
+.endm
+
+/* the same for the characters before the caret: [rsp + c] is the caret's point */
+.macro TEXTBOX_TE c, lh
+        movzx r8d, word ptr OV(OV_TE_CARET)
+        TEXTBOX_N \c, \lh
+.endm
+
+/* r (64-bit, > 0) = the boundary before r in te.buf, a surrogate pair as one; clobbers t (32-bit), r11 */
+.macro TPREV r, t
+        mov r11, qword ptr OV(OV_TE_BUF)
+        dec \r
+        jz 97f
+        movzx \t, word ptr [r11 + \r*2]
+        and \t, 0xFC00
+        cmp \t, 0xDC00                  /* IS_LOW_SURROGATE */
+        jne 97f
+        movzx \t, word ptr [r11 + \r*2 - 2]
+        and \t, 0xFC00
+        cmp \t, 0xD800                  /* IS_HIGH_SURROGATE */
+        jne 97f
+        dec \r
+97:
+.endm
+
+/* r (64-bit, < n) = the boundary after r in te.buf, not beyond n (64-bit); clobbers t (32-bit), r11 */
+.macro TNEXT r, t, n
+        mov r11, qword ptr OV(OV_TE_BUF)
+        movzx \t, word ptr [r11 + \r*2]
+        inc \r
+        and \t, 0xFC00
+        cmp \t, 0xD800
+        jne 96f
+        cmp \r, \n
+        jae 96f
+        movzx \t, word ptr [r11 + \r*2]
+        and \t, 0xFC00
+        cmp \t, 0xDC00
+        jne 96f
+        inc \r
+96:
+.endm
+
+/* the WCHARs in [p, q) reversed; p and q are changed; clobbers eax, edx */
+.macro WREV p, q
+94:     sub \q, 2
+        cmp \p, \q
+        jae 95f
+        movzx eax, word ptr [\p]
+        movzx edx, word ptr [\q]
+        mov word ptr [\p], dx
+        mov word ptr [\q], ax
+        add \p, 2
+        jmp 94b
+95:
 .endm
 
 /* ---- the annotation list and its undo history ------------------------------------ */
@@ -1593,6 +1647,7 @@ FUNC text_begin
         xor eax, eax
         mov dword ptr OV(OV_TE_EDIT1), eax
         mov dword ptr OV(OV_TE_LEN), eax
+        mov dword ptr OV(OV_TE_CARET), eax      /* the caret and the anchor */
         movsxd rax, dword ptr OV(OV_SIZE_IDX)
         lea rdx, [rip + kFont]
         TOOLPX ecx, [rdx+rax*4], xmm0, xmm1     /* tool_px(T_TEXT, size_idx) */
@@ -1686,6 +1741,10 @@ FUNC text_edit
         mov dword ptr OV(OV_TE_EDIT1), edx
         movsxd rcx, dword ptr [rax + AN_NTEXT]
         mov dword ptr OV(OV_TE_LEN), ecx
+        mov edx, ecx
+        shl edx, 16
+        or edx, ecx
+        mov dword ptr OV(OV_TE_CARET), edx      /* the caret at the end, nothing selected */
         mov rsi, qword ptr [rax + AN_TEXT]
         mov rdi, qword ptr OV(OV_TE_BUF)
         add rcx, rcx
@@ -1897,14 +1956,19 @@ FUNC text_insert
         PUSHREG r12
         PUSHREG r13
         PUSHREG r14
-        ALLOC 40
+        PUSHREG r15
+        ALLOC 48                        /* [32]: the new capacity */
         ENDPROLOG
         mov rsi, rcx
         movsxd rax, edx
-        mov ebx, dword ptr OV(OV_TE_LEN)
-        test eax, eax
-        jle .Lti_store
         lea r12, [rcx + rax*2]          /* end */
+        test eax, eax
+        jle 1f
+        call text_sel_cut               /* the new characters replace the selection */
+1:      mov ebx, dword ptr OV(OV_TE_LEN)
+        mov r15d, ebx                   /* appended from here, then moved to the caret */
+        cmp rsi, r12
+        jae .Lti_store
         mov rdi, qword ptr OV(OV_TE_BUF)
         mov r13d, dword ptr OV(OV_TE_CAP)
 .Lti_loop:
@@ -1949,8 +2013,28 @@ FUNC text_insert
         jb .Lti_loop
 .Lti_store:
         mov dword ptr OV(OV_TE_LEN), ebx
+        movzx ecx, word ptr OV(OV_TE_CARET)
+        cmp ecx, r15d
+        je 2f
+        mov r8, qword ptr OV(OV_TE_BUF) /* [caret, old end) and the new ones swapped: three reversals */
+        lea r9, [r8 + rcx*2]
+        lea r10, [r8 + r15*2]
+        WREV r9, r10
+        lea r9, [r8 + r15*2]
+        lea r10, [r8 + rbx*2]
+        WREV r9, r10
+        lea r9, [r8 + rcx*2]
+        lea r10, [r8 + rbx*2]
+        WREV r9, r10
+2:      add ecx, ebx
+        sub ecx, r15d
+        mov eax, ecx
+        shl eax, 16
+        or eax, ecx
+        mov dword ptr OV(OV_TE_CARET), eax      /* after them, nothing selected */
         inc dword ptr OV(OV_ACT_VER)
-        add rsp, 40
+        add rsp, 48
+        pop r15
         pop r14
         pop r13
         pop r12
@@ -1960,29 +2044,393 @@ FUNC text_insert
         jmp text_caret_update
 ENDF
 
-/* void text_backspace(void): a surrogate pair goes as one */
+/* void text_backspace(void): the selection, else the character before the caret (a surrogate
+ * pair as one) */
 FUNC text_backspace
+        ALLOC 40
         ENDPROLOG
-        mov eax, dword ptr OV(OV_TE_LEN)
+        movzx eax, word ptr OV(OV_TE_CARET)
+        cmp ax, word ptr OV(OV_TE_ANCHOR)
+        jne 1f
         test eax, eax
-        jle .Ltb_ret
-        dec eax
-        jz .Ltb_set
-        mov rcx, qword ptr OV(OV_TE_BUF)
-        movzx edx, word ptr [rcx + rax*2]
-        and edx, 0xFC00
-        cmp edx, 0xDC00                 /* IS_LOW_SURROGATE */
-        jne .Ltb_set
-        movzx edx, word ptr [rcx + rax*2 - 2]
-        and edx, 0xFC00
-        cmp edx, 0xD800                 /* IS_HIGH_SURROGATE */
-        jne .Ltb_set
-        dec eax
-.Ltb_set:
-        mov dword ptr OV(OV_TE_LEN), eax
-        inc dword ptr OV(OV_ACT_VER)
+        jz 2f
+        TPREV rax, ecx
+        mov word ptr OV(OV_TE_ANCHOR), ax
+1:      call text_sel_cut
+        add rsp, 40
         jmp text_caret_update
-.Ltb_ret:
+2:      add rsp, 40
+        ret
+ENDF
+
+/* void text_sel_cut(void): the selected characters taken out; the caret and the anchor where they were */
+FUNC text_sel_cut
+        PUSHREG rsi
+        PUSHREG rdi
+        ENDPROLOG
+        movzx ecx, word ptr OV(OV_TE_CARET)
+        movzx edx, word ptr OV(OV_TE_ANCHOR)
+        cmp ecx, edx
+        je 2f
+        jb 1f
+        xchg ecx, edx
+1:      mov eax, ecx
+        shl eax, 16
+        or eax, ecx
+        mov dword ptr OV(OV_TE_CARET), eax
+        mov r8, qword ptr OV(OV_TE_BUF)
+        lea rdi, [r8 + rcx*2]
+        lea rsi, [r8 + rdx*2]
+        mov eax, dword ptr OV(OV_TE_LEN)
+        sub eax, edx                    /* the characters after it */
+        sub edx, ecx
+        sub dword ptr OV(OV_TE_LEN), edx
+        lea ecx, [rax + rax]
+        rep movsb
+        inc dword ptr OV(OV_ACT_VER)
+2:      pop rdi
+        pop rsi
+        ret
+ENDF
+
+/* int text_index_at(POINT p): the character boundary of the text being typed nearest to p, on the line
+ * at p's height (the first or the last one above or below the text), never inside a surrogate pair;
+ * measured with the font and the lines text_box and text_draw use */
+#define IA_BOX 56                       /* RECT */
+#define IA_PT 72
+#define IA_LH 80
+#define IA_FIT 84
+#define IA_SZ 88                        /* SIZE */
+#define IA_OLD 96
+FUNC text_index_at
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG r12
+        PUSHREG r13
+        PUSHREG r14
+        ALLOC 104
+        ENDPROLOG
+        mov rbx, rcx
+        lea rcx, [rsp + IA_BOX]
+        mov r8d, dword ptr OV(OV_TE_LEN)
+        TEXTBOX_N IA_PT, IA_LH
+        mov rsi, qword ptr OV(OV_TE_BUF)
+        mov edi, dword ptr OV(OV_TE_LEN)
+        mov rax, rbx
+        sar rax, 32
+        sub eax, dword ptr OV(OV_TE_POS + PT_Y)
+        xor ecx, ecx
+        test eax, eax
+        cmovs eax, ecx
+        mov ecx, dword ptr [rsp + IA_LH]
+        cmp ecx, 1
+        adc ecx, 0
+        cdq
+        idiv ecx                        /* the line, from 0 */
+        xor r12d, r12d                  /* its start */
+        xor r13d, r13d                  /* its end */
+1:      cmp r13d, edi
+        jae 3f
+        cmp word ptr [rsi + r13*2], 10
+        je 2f
+        inc r13d
+        jmp 1b
+2:      test eax, eax
+        jz 3f
+        dec eax
+        inc r13d
+        mov r12d, r13d
+        jmp 1b
+3:      mov r14d, ebx                   /* x from the line's start */
+        sub r14d, dword ptr OV(OV_TE_POS + PT_X)
+        xor ecx, ecx
+        test r14d, r14d
+        cmovs r14d, ecx
+        mov ecx, dword ptr OV(OV_TE_PX)
+        xor edx, edx
+        call get_font
+        mov rcx, qword ptr OV(OV_MDC)
+        mov rdx, rax
+        API SelectObject
+        mov qword ptr [rsp + IA_OLD], rax
+        mov dword ptr [rsp + IA_FIT], 0
+        mov rcx, qword ptr OV(OV_MDC)   /* the characters left of x */
+        lea rdx, [rsi + r12*2]
+        mov r8d, r13d
+        sub r8d, r12d
+        mov r9d, r14d
+        lea rax, [rsp + IA_FIT]
+        mov qword ptr [rsp + 32], rax
+        mov qword ptr [rsp + 40], 0
+        lea rax, [rsp + IA_SZ]
+        mov qword ptr [rsp + 48], rax
+        API GetTextExtentExPointW
+        mov ebx, dword ptr [rsp + IA_FIT]
+        add ebx, r12d
+        cmp ebx, r13d
+        cmova ebx, r13d
+        cmp ebx, r12d
+        jbe 4f
+        movzx eax, word ptr [rsi + rbx*2]
+        and eax, 0xFC00
+        cmp eax, 0xDC00                 /* inside a pair: before it */
+        jne 4f
+        dec ebx
+4:      cmp ebx, r13d
+        jae .Lia_done
+        mov edi, ebx                    /* the boundary after it, and the nearer of the two */
+        TNEXT rdi, eax, r13
+        mov rcx, qword ptr OV(OV_MDC)
+        lea rdx, [rsi + r12*2]
+        mov r8d, ebx
+        sub r8d, r12d
+        lea r9, [rsp + IA_SZ]
+        API GetTextExtentPoint32W
+        mov eax, dword ptr [rsp + IA_SZ]
+        mov dword ptr [rsp + IA_FIT], eax
+        mov rcx, qword ptr OV(OV_MDC)
+        lea rdx, [rsi + r12*2]
+        mov r8d, edi
+        sub r8d, r12d
+        lea r9, [rsp + IA_SZ]
+        API GetTextExtentPoint32W
+        mov eax, r14d
+        sub eax, dword ptr [rsp + IA_FIT]
+        mov ecx, dword ptr [rsp + IA_SZ]
+        sub ecx, r14d
+        cmp eax, ecx
+        cmovg ebx, edi
+.Lia_done:
+        mov rcx, qword ptr OV(OV_MDC)
+        mov rdx, qword ptr [rsp + IA_OLD]
+        API SelectObject
+        mov eax, ebx
+        add rsp, 104
+        pop r14
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
+/* void text_caret_at(POINT p, bool extend): the caret to the boundary nearest to p; the selection
+ * collapsed there, or from the anchor to it (extend: a Shift+press, a drag) */
+FUNC text_caret_at
+        PUSHREG rbx
+        ALLOC 32
+        ENDPROLOG
+        mov ebx, edx
+        call text_index_at
+        test ebx, ebx
+        jz 1f
+        cmp ax, word ptr OV(OV_TE_CARET)
+        jne 2f
+        add rsp, 32                     /* a drag that reached no other boundary */
+        pop rbx
+        ret
+1:      mov word ptr OV(OV_TE_ANCHOR), ax
+2:      mov word ptr OV(OV_TE_CARET), ax
+        inc dword ptr OV(OV_ACT_VER)
+        add rsp, 32
+        pop rbx
+        jmp text_caret_update
+ENDF
+
+/* bool text_press(POINT p): a press while typing. Inside the text (its box and the margin of the frame
+ * drawn around it) the caret goes there (with Shift the selection from the anchor to it) and a drag
+ * selects (DR_TSEL): true. Elsewhere false. */
+FUNC text_press
+        PUSHREG rbx
+        ALLOC 96
+        ENDPROLOG
+        mov rbx, rcx
+        lea rcx, [rsp + 56]
+        mov r8d, dword ptr OV(OV_TE_LEN)
+        TEXTBOX_N 72, 80
+        SCALE r8d, .Lk4, xmm0, xmm1
+        mov ecx, dword ptr [rsp + 56 + RC_L]
+        sub ecx, r8d
+        cmp ebx, ecx
+        jl 1f
+        mov ecx, dword ptr [rsp + 56 + RC_R]
+        add ecx, r8d
+        cmp ebx, ecx
+        jge 1f
+        mov rax, rbx
+        sar rax, 32
+        mov ecx, dword ptr [rsp + 56 + RC_T]
+        sub ecx, r8d
+        cmp eax, ecx
+        jl 1f
+        mov ecx, dword ptr [rsp + 56 + RC_B]
+        add ecx, r8d
+        cmp eax, ecx
+        jge 1f
+        mov ecx, 0x10                   /* VK_SHIFT */
+        API GetKeyState
+        movzx edx, ax
+        shr edx, 15
+        mov rcx, rbx
+        call text_caret_at
+        mov dword ptr OV(OV_DRAG), DR_TSEL
+        mov eax, 1
+        jmp 2f
+1:      xor eax, eax
+2:      add rsp, 96
+        pop rbx
+        ret
+ENDF
+
+/* bool text_key(UINT vk, bool ctrl, bool shift): a key while typing. The arrows, Home and End move the
+ * caret (Ctrl+Home / Ctrl+End to the text's start / end; Up / Down to the line above / below at the
+ * caret's x, from the first / last line to the start / end); Shift extends the selection from the
+ * anchor, without it a selection collapses (Left / Right: to its start / end). Delete takes the
+ * selection or the character after the caret; Ctrl+A selects everything. false: none of these. */
+FUNC text_key
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG r12
+        ALLOC 88
+        ENDPROLOG
+        mov ebx, ecx
+        mov esi, edx
+        mov edi, r8d
+        movzx r12d, word ptr OV(OV_TE_CARET)    /* the new caret */
+        mov r8, qword ptr OV(OV_TE_BUF)
+        mov r9d, dword ptr OV(OV_TE_LEN)
+        cmp ebx, 0x41                   /* A */
+        je .Lk_all
+        cmp ebx, 0x2E                   /* VK_DELETE */
+        je .Lk_del
+        cmp ebx, 0x24                   /* VK_HOME */
+        je .Lk_home
+        cmp ebx, 0x23                   /* VK_END */
+        je .Lk_end
+        cmp ebx, 0x25                   /* VK_LEFT */
+        je .Lk_left
+        cmp ebx, 0x27                   /* VK_RIGHT */
+        je .Lk_right
+        cmp ebx, 0x26                   /* VK_UP */
+        je .Lk_up
+        cmp ebx, 0x28                   /* VK_DOWN */
+        je .Lk_down
+.Lk_no:
+        xor eax, eax
+        jmp .Lk_ret
+.Lk_all:
+        test esi, esi
+        jz .Lk_no
+        mov word ptr OV(OV_TE_ANCHOR), 0
+        mov r12d, r9d
+        mov edi, 1                      /* the anchor stays */
+        jmp .Lk_set
+.Lk_del:
+        cmp r12w, word ptr OV(OV_TE_ANCHOR)
+        jne 1f
+        cmp r12d, r9d
+        jae .Lk_yes
+        TNEXT r12, eax, r9
+        mov word ptr OV(OV_TE_ANCHOR), r12w
+1:      call text_sel_cut
+        jmp .Lk_moved
+.Lk_left:
+        test edi, edi
+        jnz 1f
+        movzx eax, word ptr OV(OV_TE_ANCHOR)
+        cmp eax, r12d
+        je 1f
+        cmovb r12d, eax
+        jmp .Lk_set
+1:      test r12d, r12d
+        jz .Lk_set
+        TPREV r12, eax
+        jmp .Lk_set
+.Lk_right:
+        test edi, edi
+        jnz 1f
+        movzx eax, word ptr OV(OV_TE_ANCHOR)
+        cmp eax, r12d
+        je 1f
+        cmova r12d, eax
+        jmp .Lk_set
+1:      cmp r12d, r9d
+        jae .Lk_set
+        TNEXT r12, eax, r9
+        jmp .Lk_set
+.Lk_home:
+        test esi, esi
+        jnz .Lk_first
+1:      test r12d, r12d
+        jz .Lk_set
+        cmp word ptr [r8 + r12*2 - 2], 10
+        je .Lk_set
+        dec r12d
+        jmp 1b
+.Lk_end:
+        test esi, esi
+        jnz .Lk_last
+1:      cmp r12d, r9d
+        jae .Lk_set
+        cmp word ptr [r8 + r12*2], 10
+        je .Lk_set
+        inc r12d
+        jmp 1b
+.Lk_up:
+        mov eax, r12d
+1:      test eax, eax
+        jz .Lk_first
+        dec eax
+        cmp word ptr [r8 + rax*2], 10
+        jne 1b
+        mov ebx, -1                     /* the line above: the caret's y - 1 */
+        jmp .Lk_vert
+.Lk_first:
+        xor r12d, r12d
+        jmp .Lk_set
+.Lk_down:
+        mov eax, r12d
+1:      cmp eax, r9d
+        jae .Lk_last
+        cmp word ptr [r8 + rax*2], 10
+        je 2f
+        inc eax
+        jmp 1b
+.Lk_last:
+        mov r12d, r9d
+        jmp .Lk_set
+2:      xor ebx, ebx                    /* the line below: the caret's y + the line height */
+.Lk_vert:
+        lea rcx, [rsp + 56]
+        TEXTBOX_TE 72, 80
+        mov eax, dword ptr [rsp + 76]
+        test ebx, ebx
+        cmovz ebx, dword ptr [rsp + 80]
+        add eax, ebx
+        shl rax, 32
+        mov ecx, dword ptr [rsp + 72]
+        or rcx, rax
+        call text_index_at
+        mov r12d, eax
+.Lk_set:
+        mov word ptr OV(OV_TE_CARET), r12w
+        test edi, edi
+        jnz .Lk_moved
+        mov word ptr OV(OV_TE_ANCHOR), r12w
+.Lk_moved:
+        inc dword ptr OV(OV_ACT_VER)
+        call text_caret_update
+.Lk_yes:
+        mov eax, 1
+.Lk_ret:
+        add rsp, 88
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
         ret
 ENDF
 

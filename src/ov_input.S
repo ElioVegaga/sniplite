@@ -258,7 +258,7 @@ HFUNC on_mouse_move, 32
         cmp eax, DR_AMOVE
         je .Lmm_grab
         cmp eax, DR_AGRAB
-        jne .Lmm_hover
+        jne .Lmm_tsel
 .Lmm_grab:                              /* the picked annotation or one of its handles */
         cmp dword ptr [rip + O + OV_PICK], 0
         jl .Lmm_refresh
@@ -293,6 +293,14 @@ HFUNC on_mouse_move, 32
         mov r8d, 450
         xor r9d, r9d
         API SetTimer
+        jmp .Lmm_refresh
+
+.Lmm_tsel:                              /* selecting in the text being typed: the caret follows */
+        cmp eax, DR_TSEL
+        jne .Lmm_hover
+        mov rcx, rbx
+        mov edx, 1
+        call text_caret_at
         jmp .Lmm_refresh
 
 .Lmm_button:                            /* pressed on a button: lit while over it */
@@ -528,6 +536,10 @@ FUNC on_lbutton_down
         mov dword ptr [rip + O + OV_TIP], 0
         cmp byte ptr [rip + O + OV_TE_ON], 0
         je .Lld_grab
+        mov rcx, rbx                    /* typing: inside the text the press moves the caret */
+        call text_press
+        test eax, eax
+        jnz .Lld_refresh
         mov eax, dword ptr [rip + O + OV_NANN]
         mov dword ptr [rsp + LD_A + 4], eax
         mov ecx, dword ptr [rip + O + OV_TE_EDIT1]
@@ -736,6 +748,11 @@ FUNC on_lbutton_up
         test ecx, ecx
         js .Llu_refresh
         call text_edit
+        cmp byte ptr [rip + O + OV_TE_ON], 0
+        je .Llu_refresh
+        mov rcx, qword ptr [rip + O + OV_DOWN]  /* the caret where it was clicked */
+        xor edx, edx
+        call text_caret_at
         jmp .Llu_refresh
 .Llu_button:                            /* released on the button pressed: its action */
         mov rcx, rbx
@@ -1173,16 +1190,23 @@ FUNC on_key
         jne .Lky_picker
         cmp byte ptr [rip + O + OV_TE_ON], 0
         je .Lky_keys
-        cmp ebx, W_VK_ESCAPE            /* typing: Esc ends the text, Ctrl+V pastes */
+        cmp ebx, W_VK_ESCAPE            /* typing: Esc ends the text, Ctrl+V pastes, the caret keys */
         jne 1f
         mov ecx, 1
         call text_end
         jmp .Lky_refresh
 1:      test edi, edi
-        jz .Lky_ret
+        jz 2f
         cmp ebx, K_V
-        jne .Lky_ret
+        jne 2f
         call text_paste
+        jmp .Lky_refresh
+2:      mov ecx, ebx
+        mov edx, edi
+        mov r8d, r12d
+        call text_key
+        test eax, eax
+        jz .Lky_ret
         jmp .Lky_refresh
 .Lky_keys:
         cmp ebx, W_VK_ESCAPE
