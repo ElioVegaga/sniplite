@@ -48,8 +48,6 @@ typedef struct {
     int backend; /* 0 keep, 1 dxgi, 2 gdi */
 } StartOpts;
 
-typedef BOOL(WINAPI *PFN_ShellNotify)(DWORD, PNOTIFYICONDATAW);
-
 static struct {
     HINSTANCE inst;
     HWND hwnd;
@@ -59,7 +57,6 @@ static struct {
     NOTIFYICONDATAW nid;
     HICON icon;
     UINT wm_taskbar;     /* "TaskbarCreated": Explorer restarted */
-    PFN_ShellNotify notify;
     HANDLE settings;     /* the preferences helper process while it is open */
     bool update_timer;   /* the daily update check is scheduled */
     WCHAR update_tag[32]; /* newer release already announced in a balloon */
@@ -389,7 +386,7 @@ static bool out_path(const WCHAR *cwd, const WCHAR *file, WCHAR *out, int cap, b
 static const WCHAR *kHkOpts[HK_COUNT + 1] = {NULL,           L"--hotkey",        L"--copy-hotkey",
                                              L"--quick-hotkey", L"--pin-hotkey",    L"--toggle-hotkey",
                                              L"--pick-hotkey",  L"--record-hotkey", L"--ocr-hotkey",
-                                             L"--ocr-copy-hotkey", L"--window-hotkey"};
+                                             L"--ocr-copy-hotkey", L"--window-hotkey", L"--long-hotkey"};
 
 static bool start_opts_parse(int argc, WCHAR **argv, StartOpts *so, Str *err)
 {
@@ -437,7 +434,7 @@ static void status_text(Str *out)
         [HK_CAPTURE] = S_ST_HK_CAPTURE, [HK_COPY] = S_ST_HK_COPY, [HK_QUICK] = S_ST_HK_QUICK,
         [HK_PIN] = S_ST_HK_PIN, [HK_TOGGLE] = S_ST_HK_TOGGLE, [HK_PICK] = S_ST_HK_PICK,
         [HK_RECORD] = S_ST_HK_RECORD, [HK_OCR] = S_ST_HK_OCR, [HK_OCRCOPY] = S_ST_HK_OCRCOPY,
-        [HK_WINDOW] = S_H_WINDOW};
+        [HK_WINDOW] = S_H_WINDOW, [HK_LONG] = S_H_LONG};
     str_addf(out, T(ST_RUNNING), SNIPLITE_VERSION, GetCurrentProcessId());
     for (int id = 1; id < HK_COUNT; id++) {
         const Hotkey *k = &D.hk[id];
@@ -465,7 +462,7 @@ static void status_text(Str *out)
 static void status_json(Str *out)
 {
     static const WCHAR *keys[HK_COUNT] = {NULL,      L"capture",     L"copy",   L"quick", L"pin",
-                                          L"toggle_pins", L"picker", L"record", L"ocr", L"ocr_copy", L"window"};
+                                          L"toggle_pins", L"picker", L"record", L"ocr", L"ocr_copy", L"window", L"long"};
     str_addf(out, L"{\"running\":true,\"version\":\"%s\",\"pid\":%lu,\"backend\":\"%s\",\"capturing\":%s,\"pins\":%d,",
              SNIPLITE_VERSION, GetCurrentProcessId(), shot_backend(), ov_active() ? L"true" : L"false", pin_count());
     str_add(out, L"\"hotkeys\":{");
@@ -514,12 +511,6 @@ static void tray_add(void)
 {
     if (D.tray_on)
         return;
-    if (!D.notify) { /* shell32 only gets loaded when the icon is wanted */
-        HMODULE h = LoadLibraryW(L"shell32.dll");
-        D.notify = h ? (PFN_ShellNotify)(void *)GetProcAddress(h, "Shell_NotifyIconW") : NULL;
-        if (!D.notify)
-            return;
-    }
     if (!D.icon) {
         int sz = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
         D.icon = LoadImageW(D.inst, MAKEINTRESOURCEW(1), IMAGE_ICON, sz, sz, 0);
@@ -533,9 +524,9 @@ static void tray_add(void)
     n->uCallbackMessage = WM_APP_TRAY;
     n->hIcon = D.icon;
     tray_tip(n->szTip, COUNTOF(n->szTip));
-    if (D.notify(NIM_ADD, n)) {
+    if (Shell_NotifyIconW(NIM_ADD, n)) {
         n->uVersion = NOTIFYICON_VERSION_4;
-        D.notify(NIM_SETVERSION, n);
+        Shell_NotifyIconW(NIM_SETVERSION, n);
         D.tray_on = true;
     }
 }
@@ -543,7 +534,7 @@ static void tray_add(void)
 static void tray_remove(void)
 {
     if (D.tray_on) {
-        D.notify(NIM_DELETE, &D.nid);
+        Shell_NotifyIconW(NIM_DELETE, &D.nid);
         D.tray_on = false;
     }
 }
@@ -554,7 +545,7 @@ static void tray_refresh_tip(void)
         return;
     tray_tip(D.nid.szTip, COUNTOF(D.nid.szTip));
     D.nid.uFlags = NIF_TIP | NIF_SHOWTIP;
-    D.notify(NIM_MODIFY, &D.nid);
+    Shell_NotifyIconW(NIM_MODIFY, &D.nid);
 }
 
 /* A hotkey that did not register (another program held it, as Snipaste and PixPin do F1) is tried
@@ -690,7 +681,7 @@ static void apply_config(const Config *in)
         tray_remove();
     /* the result is shown as a tray balloon: without the icon there is no point checking,
      * nor in a portable copy, which the installer does not update */
-    bool check = c->auto_update && c->tray && update_installed_copy();
+    bool check = !SNIPLITE_PORTABLE && c->auto_update && c->tray;
     if (check && !D.update_timer) {
         D.update_timer = SetTimer(D.hwnd, TIMER_UPDATE, UPDATE_FIRST_MS, NULL) != 0;
     } else if (!check && D.update_timer) {
@@ -743,7 +734,7 @@ static void update_notify(const WCHAR *tag)
     n.dwInfoFlags = NIIF_INFO;
     lstrcpynW(n.szInfoTitle, T(UPD_BALLOON_TITLE), COUNTOF(n.szInfoTitle));
     wsprintfW(n.szInfo, T(UPD_BALLOON_TEXT), tag);
-    D.notify(NIM_MODIFY, &n);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 
 static void apply_start(const StartOpts *so)
@@ -842,6 +833,7 @@ static void reload(void)
     lang_init(NULL);
     Config c;
     config_load(&c);
+    ov_palette_load(c.palette);
     ocr_refresh(); /* the module may have been installed or removed there: its buttons and hotkeys follow */
     D.hk_recording = false;
     apply_config(&c);
@@ -1280,27 +1272,9 @@ static int file_name(WCHAR *out, POINT at)
     return name_format(D.cfg.name, &now, D.cfg.app_name ? app_at(at, path, D.cfg.app_title ? title : NULL) : NULL, out);
 }
 
-/* Load this only for actions that need a user folder. Quick save and recording
- * helpers can ask from different threads. */
-typedef HRESULT(WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
-static PFN_SHGetFolderPathW get_shell_folder;
-
-static BOOL CALLBACK init_shell_folder(PINIT_ONCE once, void *parameter, void **context)
-{
-    (void)once;
-    (void)parameter;
-    (void)context;
-    HMODULE sh = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (sh)
-        get_shell_folder = (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW");
-    return TRUE;
-}
-
 static bool shell_folder(int csidl, WCHAR *dir)
 {
-    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
-    InitOnceExecuteOnce(&init, init_shell_folder, NULL, NULL);
-    return get_shell_folder && SUCCEEDED(get_shell_folder(NULL, csidl, NULL, 0, dir));
+    return SUCCEEDED(SHGetFolderPathW(NULL, csidl, NULL, 0, dir));
 }
 
 /* ---- the save dialog, in a process of its own (image.S) ---- */
@@ -2307,6 +2281,32 @@ void refresh(void);
 #include "annotation_size.inc"
 #include "mosaic.inc"
 
+int marker_opacity_menu(int alpha)
+{
+    static const int percent[] = {25, 50, 75, 90, 100};
+    ToolbarItem items[BAR_ITEM_CAP];
+    int count = tb_items(O + OV_VIS, items);
+    for (int i = 0; i < count; ++i) {
+        if (items[i].id != B_OPACITY) continue;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return 0;
+        for (int j = 0; j < COUNTOF(percent); ++j) {
+            int value = (percent[j]*255 + 50)/100;
+            WCHAR text[8];
+            wsprintfW(text, L"&%d%%", percent[j]);
+            AppendMenuW(menu, MF_STRING | (alpha == value ? MF_CHECKED : 0), value, text);
+        }
+        HWND window = *(HWND *)(O + OV_HWND);
+        TPMPARAMS anchor = {sizeof anchor, items[i].rect};
+        MapWindowPoints(window, NULL, (POINT *)&anchor.rcExclude, 2);
+        int value = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_VERTICAL,
+                                     anchor.rcExclude.left, anchor.rcExclude.bottom, window, &anchor);
+        DestroyMenu(menu);
+        return value;
+    }
+    return 0;
+}
+
 HCURSOR picker_cursor(void)
 {
     UINT dpi = GetDpiForWindow(*(HWND *)(O + OV_HWND));
@@ -2406,6 +2406,8 @@ int capture_bar_hit(int x, int y)
 
 static bool toolbar_enabled(int id)
 {
+    if (id == B_FINE && size_tool() == T_LENS && lens_slider_max() <= 0)
+        return false;
     uint64_t key = *(const uint64_t *)(O + OV_VIS + VIS_TB_KEY);
     return (id != B_REC || !g_rec_busy) &&
            ((id != B_UNDO && id != B_REDO && id != B_FRONT && id != B_BACK) || (key & (UINT64_C(1) << (id + 4))));
@@ -2532,8 +2534,9 @@ bool overlay_toolbar_key(UINT key, bool backward, bool repeated)
     if (id == B_FINE) {
         if (key == VK_LEFT || key == VK_RIGHT || key == VK_HOME || key == VK_END) {
             int tool = size_tool();
+            int step = tool == T_LENS ? LENS_STEP : 1;
             int value = key == VK_HOME ? size_min(tool) : key == VK_END ? size_max(tool)
-                                                                        : size_value() + (key == VK_RIGHT ? 1 : -1);
+                                                                        : size_value() + (key == VK_RIGHT ? step : -step);
             adjust_size(value, -1);
             refresh();
         }
@@ -2927,6 +2930,9 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         } else if (wp == HK_PICK) {
             if (!ov_active())
                 ov_begin_pick();
+        } else if (wp == HK_LONG) {
+            if (!ov_active())
+                ov_begin_long();
         } else if (wp == HK_RECORD) {
             if (!ov_active() && !g_rec_busy)
                 ov_begin_record();
@@ -3027,7 +3033,7 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, in
             if (SetCurrentDirectoryW(exe_dir)) {
                 /* left by an update that had to move running files aside */
                 WIN32_FIND_DATAW fd;
-                HANDLE fh = FindFirstFileW(L"sniplite.*.old", &fd);
+                HANDLE fh = FindFirstFileW(L"sniplite*.old", &fd);
                 if (fh != INVALID_HANDLE_VALUE) {
                     do
                         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && old_install_image(fd.cFileName))
@@ -3070,6 +3076,7 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, in
     }
     Config c;
     config_load(&c);
+    ov_palette_load(c.palette);
     for (int id = 1; id < HK_COUNT; id++)
         if (so.set[id]) {
             c.mod[id] = so.mod[id];
@@ -3098,7 +3105,7 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, in
             MessageBoxW(NULL, out.p, L"sniplite", MB_OK | MB_ICONWARNING);
         str_free(&out);
     }
-    if (!from_cli) /* sniplite.com's command is on its way */
+    if (!from_cli) /* the command-line client sends its request after startup */
         once_check();
 
     MSG msg;
@@ -3119,6 +3126,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     if (!argv)
         return EXIT_FAIL;
     lang_init(NULL); /* every mode below talks to the user */
+    bool forwarded = argc > 1 && arg_eq(argv[1], L"--cli");
+    if (forwarded) {
+        argv++;
+        argc--;
+    }
     if (argc > 1 && arg_eq(argv[1], L"--save-dialog"))
         return save_dialog_helper(argc, argv);
     if (argc > 1 && arg_eq(argv[1], L"--settings"))
@@ -3126,7 +3138,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     if (argc > 1 && arg_eq(argv[1], L"--shortcuts"))
         return shortcuts_main(inst);
     if (argc > 1 && arg_eq(argv[1], L"--update-check"))
-        return update_check_main();
+        return SNIPLITE_PORTABLE ? EXIT_NOTHING : update_check_main();
     if (argc > 1 && (arg_eq(argv[1], L"--ocr") || arg_eq(argv[1], L"--ocr-file")))
         return ocr_helper(argc, argv);
     if (argc > 2 && arg_eq(argv[1], L"--quick-save"))
@@ -3135,8 +3147,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         return rec_main(argc, argv);
     if (argc > 1 && arg_eq(argv[1], L"--record-test"))
         return rec_test_main(argc, argv);
-    if (argc > 1 && arg_eq(argv[1], L"--uninstall"))
+    if (argc > 1 && arg_eq(argv[1], L"--uninstall-prepare"))
+        return SNIPLITE_PORTABLE ? EXIT_USAGE : uninstall_prepare(argc > 2 ? argv[2] : NULL);
+    if (argc > 1 && arg_eq(argv[1], L"--uninstall")) {
+        if (SNIPLITE_PORTABLE)
+            return EXIT_USAGE;
         return uninstall_main(argc > 2 && (arg_eq(argv[2], L"/S") || arg_eq(argv[2], L"-S")));
+    }
+
+    if (forwarded || (argc > 1 && !arg_eq(argv[1], L"--daemon") && !arg_eq(argv[1], L"--once")))
+        return cli_main(argc, argv);
 
     bool from_cli = false, once = false;
     WCHAR *av[64];

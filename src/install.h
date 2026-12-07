@@ -1,8 +1,9 @@
-/* Where the installer puts things, shared by the installer and the uninstaller.
- * Per-user, no admin rights, no registry: the Start menu shortcut is the only record of
- * where sniplite was installed, and the installer reads it to find an installation. */
+/* Shared by the native installer and the installed application. */
 #pragma once
 #include "lang.h"
+
+#define UNINSTALL_EXE L"sniplite-uninstall.exe"
+#define SNIPLITE_INSTALL_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SnipLite"
 
 #define INSTALL_DIR L"%LOCALAPPDATA%\\Programs\\sniplite" /* unless another folder is chosen */
 #define MENU_FOLDER L"sniplite"                  /* under the user's Start menu Programs */
@@ -17,7 +18,7 @@ static inline HANDLE install_lock(void)
 {
     HANDLE mutex = CreateMutexW(NULL, FALSE, INSTALL_MUTEX);
     if (mutex) {
-        DWORD wait = WaitForSingleObject(mutex, 0);
+        DWORD wait = WaitForSingleObject(mutex, 30000);
         if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED)
             return mutex;
         CloseHandle(mutex);
@@ -34,11 +35,19 @@ static inline void install_unlock(HANDLE mutex)
 /* Original and numbered installer backups. Other .old files belong to the user. */
 static inline bool old_install_image(const WCHAR *name)
 {
-    WCHAR prefix[13];
-    lstrcpynW(prefix, name, COUNTOF(prefix));
-    if (lstrcmpiW(prefix, L"sniplite.exe") && lstrcmpiW(prefix, L"sniplite.com"))
+    const WCHAR *const owned[] = {L"sniplite.exe", L"sniplite.com", UNINSTALL_EXE};
+    const WCHAR *suffix = NULL;
+    for (int i = 0; i < COUNTOF(owned); ++i) {
+        WCHAR prefix[COUNTOF(UNINSTALL_EXE)];
+        int len = lstrlenW(owned[i]);
+        lstrcpynW(prefix, name, len + 1);
+        if (!lstrcmpiW(prefix, owned[i])) {
+            suffix = name + len;
+            break;
+        }
+    }
+    if (!suffix)
         return false;
-    const WCHAR *suffix = name + 12;
     if (*suffix++ != L'.')
         return false;
     const WCHAR *digits = suffix;
@@ -58,3 +67,4 @@ static inline void uninstall_lnk(int lang, WCHAR *out)
 }
 
 int uninstall_main(bool silent); /* `sniplite.exe --uninstall [/S]` */
+int uninstall_prepare(const WCHAR *caller);

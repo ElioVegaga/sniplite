@@ -406,6 +406,7 @@ static void bar_draw(void)
     RECT rc = {0, 0, L.barimg.w, L.barimg.h};
     Surf s = surf_img(&L.barimg, 0, 0);
     d_fill(&s, rc, ui_pal[P_BG]);
+    d_frame(&s, rc, px(1), ui_pal[P_ICON_OFF]);
     if (L.target && L.hover == BT_AUTO)
         d_fill(&s, rect_inflate(L.status, -px(2)), ui_pal[L.down == BT_AUTO ? P_DOWN : P_HOVER]);
     for (int i = 0; i < BT_COUNT; i++) {

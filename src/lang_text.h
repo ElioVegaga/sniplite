@@ -2,10 +2,10 @@
  *   X(name, 简体中文, 繁體中文, English, 日本語, 한국어, Français, Deutsch, Español)
  * Included several times with different X (lang.h: the numbers S_<name>; lang.c: the
  * texts; lang.inc: the numbers for the assembly). Each program has its own rows:
- * sniplite.com (CONSOLE), the installer (SETUP), sniplite.exe (neither).
+ * the installer (SETUP) and the application, including its commands.
  * A row's texts take the same % arguments in the same order. */
 
-#if defined(CONSOLE)
+#if !defined(SETUP)
 
 X(HELP,
   "：又快又轻的截图工具\n"
@@ -200,15 +200,6 @@ X(HELP,
   "\n"
   "Códigos de salida: 0 correcto, 1 error, 2 argumentos incorrectos, 3 no iniciado, 4 nada que fijar, 5 atajo en uso, 6 cancelada\n")
 
-X(NO_EXE,
-  "找不到 sniplite.exe，它必须和 sniplite.com 放在同一个文件夹里\n",
-  "找不到 sniplite.exe，它必須和 sniplite.com 放在同一個資料夾裡\n",
-  "sniplite.exe not found. It must be in the same folder as sniplite.com\n",
-  "sniplite.exe が見つかりません。sniplite.com と同じフォルダーに置いてください\n",
-  "sniplite.exe를 찾을 수 없습니다. sniplite.com과 같은 폴더에 있어야 합니다\n",
-  "sniplite.exe introuvable. Il doit être dans le même dossier que sniplite.com\n",
-  "sniplite.exe nicht gefunden. Es muss im selben Ordner wie sniplite.com liegen\n",
-  "No se encuentra sniplite.exe. Debe estar en la misma carpeta que sniplite.com\n")
 X(CANNOT_START,
   "无法启动 sniplite.exe\n", "無法啟動 sniplite.exe\n", "Cannot start sniplite.exe\n",
   "sniplite.exe を起動できません\n", "sniplite.exe를 시작할 수 없습니다\n",
@@ -276,7 +267,9 @@ X(NO_CONNECT,
   "Der Hintergrundprozess von sniplite ist nicht erreichbar\n",
   "No se puede conectar con el proceso en segundo plano de sniplite\n")
 
-#elif defined(SETUP)
+#endif
+
+#if defined(SETUP)
 
 X(FONT, "Microsoft YaHei UI", "Microsoft JhengHei UI", "Segoe UI", "Yu Gothic UI", "Malgun Gothic", "Segoe UI",
   "Segoe UI", "Segoe UI")
@@ -711,14 +704,15 @@ X(H_RECORD, "录屏:", "螢幕錄影:", "Screen recording:", "画面録画:", "�
   "Bildschirmaufnahme:", "Grabar pantalla:")
 X(H_WINDOW, "快存当前窗口", "快存目前視窗", "Save active window", "現在の窓を保存", "활성 창 저장",
   "Sauver la fenêtre", "Aktives Fenster", "Guardar ventana")
+X(H_LONG, "长截图", "長截圖", "Scrolling capture", "スクロールキャプチャ", "스크롤 캡처", "Capture défilante", "Scrollaufnahme", "Captura con desplazamiento")
 X(H_HINT,
-  "点击或按 Enter 录入，Esc 取消，Backspace 清除。", "點選或按 Enter 輸入，Esc 取消，Backspace 清除。",
-  "Click or press Enter to record. Esc cancels, Backspace clears.",
-  "クリックか Enter で入力。Esc で取消、Backspace で解除。",
-  "클릭 또는 Enter로 입력, Esc로 취소, Backspace로 지우기.",
-  "Clic ou Entrée pour saisir. Échap annule, Retour arrière efface.",
-  "Klick oder Eingabe zum Erfassen. Esc bricht ab, Rücktaste löscht.",
-  "Clic o Intro para grabar. Esc cancela, Retroceso borra.")
+  "点击或按 Enter 录入，Esc 或 Backspace 清除。", "點選或按 Enter 輸入，Esc 或 Backspace 清除。",
+  "Click or press Enter to record. Esc or Backspace clears the shortcut.",
+  "クリックか Enter で入力。Esc または Backspace で解除。",
+  "클릭 또는 Enter로 입력, Esc 또는 Backspace로 해제.",
+  "Clic ou Entrée pour saisir. Échap ou Retour arrière efface le raccourci.",
+  "Klick oder Eingabe zum Erfassen. Esc oder Rücktaste löscht die Belegung.",
+  "Clic o Intro para grabar. Esc o Retroceso borra el atajo.")
 X(H_FULLSCREEN,
   "全屏程序（如游戏）在前台时让出快捷键", "全螢幕程式（如遊戲）在前景時讓出快速鍵", "Leave the hotkeys to full-screen apps (like games)",
   "全画面のアプリ（ゲームなど）にホットキーを譲る", "전체 화면 앱(게임 등)에 단축키 양보",
@@ -1006,22 +1000,20 @@ X(TIP_SIZE2, "粗  (滚轮调节)", "粗  (滾輪調整)", "Thick  (wheel to cha
   "굵게  (휠로 조절)", "Épais  (molette pour changer)", "Dick  (Mausrad zum Ändern)",
   "Grueso  (rueda para cambiar)")
 /* the magnifier's three sizes: its factors, the same in every language */
-X(TIP_ZOOM2, "×2", "×2", "×2", "×2", "×2", "×2", "×2", "×2")
-X(TIP_ZOOM3, "×3", "×3", "×3", "×3", "×3", "×3", "×3", "×3")
-X(TIP_ZOOM4, "×4", "×4", "×4", "×4", "×4", "×4", "×4", "×4")
-/* the eight colors in the order of the swatches */
-X(COLOR_RED, "红色", "紅色", "Red", "赤", "빨강", "Rouge", "Rot", "Rojo")
-X(COLOR_ORANGE, "橙色", "橙色", "Orange", "オレンジ", "주황", "Orange", "Orange", "Naranja")
-X(COLOR_YELLOW, "黄色", "黃色", "Yellow", "黄", "노랑", "Jaune", "Gelb", "Amarillo")
-X(COLOR_GREEN, "绿色", "綠色", "Green", "緑", "초록", "Vert", "Grün", "Verde")
-X(COLOR_BLUE, "蓝色", "藍色", "Blue", "青", "파랑", "Bleu", "Blau", "Azul")
-X(COLOR_PURPLE, "紫色", "紫色", "Purple", "紫", "보라", "Violet", "Violett", "Morado")
-X(COLOR_BLACK, "黑色", "黑色", "Black", "黒", "검정", "Noir", "Schwarz", "Negro")
-X(COLOR_WHITE, "白色", "白色", "White", "白", "흰색", "Blanc", "Weiß", "Blanco")
-X(COLOR_CUSTOM, "自定义颜色…", "自訂顏色…", "Custom color…", "色を選択…", "사용자 지정 색…", "Couleur personnalisée…", "Eigene Farbe…", "Color personalizado…")
-X(COLOR_SAMPLE, "屏幕取色（Esc 或右键取消）", "螢幕取色（Esc 或右鍵取消）", "Pick screen color (Esc or right click to cancel)", "画面から色を取得（Esc または右クリックで取消）", "화면 색 선택 (Esc 또는 오른쪽 클릭으로 취소)", "Prélever une couleur (Échap ou clic droit pour annuler)", "Bildschirmfarbe wählen (Esc oder Rechtsklick: abbrechen)", "Elegir color de pantalla (Esc o clic derecho para cancelar)")
+X(LENS_SPACE_SHORT, "空间不足", "空間不足", "No room", "空きなし", "공간 부족", "Pas de place", "Kein Platz", "Sin espacio")
+X(LENS_SPACE, "放大图空间不足", "放大圖空間不足", "No room for magnified view", "拡大表示のスペースが足りません", "확대할 공간이 부족합니다", "Pas de place pour la loupe", "Kein Platz für die Lupe", "Sin espacio para la lupa")
+X(COLOR_SLOT_TIP, "#%06X  右键改色", "#%06X  右鍵改色", "#%06X  Right-click to edit", "#%06X  右クリックで色を変更", "#%06X  우클릭으로 색 변경", "#%06X  Clic droit pour modifier", "#%06X  Rechtsklick zum Ändern", "#%06X  Clic derecho para editar")
+X(COLOR_SAMPLE_NEEDS_SLOT, "先选择一个色格", "先選擇一個色格", "Select a swatch first", "先に色を選択してください", "먼저 색칸을 선택하세요", "Sélectionnez d’abord une case", "Zuerst ein Farbfeld wählen", "Selecciona primero una casilla")
+X(COLOR_SAMPLE, "取色到当前色格（Esc 或右键取消）", "取色到目前色格（Esc 或右鍵取消）", "Pick for selected swatch (Esc or right-click to cancel)", "選択中の色に採取（Esc または右クリックで取消）", "선택한 색칸에 담기 (Esc 또는 우클릭으로 취소)", "Prélever pour la case choisie (Échap ou clic droit pour annuler)", "Farbe für gewähltes Feld aufnehmen (Esc oder Rechtsklick zum Abbrechen)", "Tomar color para la casilla elegida (Esc o clic derecho para cancelar)")
 X(SHAPE_OUTLINE, "空心", "空心", "Outline", "枠線", "윤곽선", "Contour", "Umriss", "Contorno")
 X(SHAPE_FILL, "实心填充", "實心填滿", "Solid fill", "塗りつぶし", "단색 채우기", "Remplissage uni", "Vollfüllung", "Relleno sólido")
+X(SHAPE_BORDERED, "描边填充（选择描边颜色）", "外框填滿（選擇外框色彩）", "Fill with border (choose border color)", "枠線付き塗りつぶし（枠線の色を選択）", "테두리와 채우기 (테두리 색 선택)", "Remplissage avec contour (choisir sa couleur)", "Füllung mit Rand (Randfarbe wählen)", "Relleno con borde (elegir color del borde)")
+X(MARKER_OPACITY, "荧光笔不透明度", "螢光筆不透明度", "Highlighter opacity", "蛍光ペンの不透明度", "형광펜 불투명도", "Opacité du surligneur", "Deckkraft des Textmarkers", "Opacidad del resaltador")
+X(ARROW_TAPER, "渐细箭头", "漸細箭頭", "Tapered arrow", "先細りの矢印", "꼬리가 가늘어지는 화살표", "Flèche effilée", "Pfeil mit verjüngtem Schaft", "Flecha de grosor variable")
+X(ARROW_EVEN, "等宽箭头", "等寬箭頭", "Uniform-width arrow", "軸が等幅の矢印", "일정한 굵기의 화살표", "Flèche à tige uniforme", "Pfeil mit gleichmäßigem Schaft", "Flecha de grosor uniforme")
+X(STROKE_SOLID, "实线", "實線", "Solid line", "実線", "실선", "Trait continu", "Durchgezogene Linie", "Línea continua")
+X(STROKE_DASH, "虚线", "虛線", "Dashed line", "破線", "파선", "Tirets", "Gestrichelte Linie", "Línea discontinua")
+X(STROKE_DOT, "点线", "點線", "Dotted line", "点線", "점선", "Pointillés", "Gepunktete Linie", "Línea de puntos")
 X(OV_SAVE_FAILED,
   "保存失败，请检查路径和权限。", "儲存失敗，請檢查路徑和權限。", "Save failed. Check the path and permissions.",
   "保存に失敗しました。パスと権限を確認してください。", "저장 실패. 경로와 권한을 확인하세요.",

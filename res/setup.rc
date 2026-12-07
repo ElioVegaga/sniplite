@@ -5,9 +5,9 @@
 1 RT_MANIFEST "sniplite.manifest"
 IDI_APP ICON "sniplite.ico"
 
-/* the program itself, built first by build.bat */
 IDR_APP_EXE RCDATA "sniplite.exe"
 IDR_APP_COM RCDATA "sniplite.com"
+IDR_UNINSTALL_EXE RCDATA "uninstall.exe"
 
 /* Places and sizes only: the texts come from src/lang_text.h and the font is replaced
  * by the one of the language in use (src/lang.c). */

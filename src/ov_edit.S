@@ -927,6 +927,14 @@ FUNC ove_hit
         lea eax, [rcx + 1]
         jmp .Lh_ret
 
+.Lh_lens:
+        mov rcx, rbx
+        mov rdx, qword ptr [rsi + CX_PX]
+        mov r8d, dword ptr [rsi + CX_S2]
+        call ov_lens_hit
+        movzx eax, al
+        jmp .Lh_ret
+
 .Lh_mosaic:                                     /* in the rectangle inflated by S(2) */
         CORNERS
         MDIST
@@ -1196,7 +1204,7 @@ ENDF
         .long .Lh_text - .Lh_tab
         .long .Lh_number - .Lh_tab
         .long .Lh_spot - .Lh_tab
-        .long .Lh_mosaic - .Lh_tab              /* T_LENS */
+        .long .Lh_lens - .Lh_tab
 
 /* bool anno_hit(const Anno *a, POINT p): is p on the visible part of a? Outlines
  * (rectangle, ellipse) only count near the stroke, a spotlight near its edge. */
@@ -1468,7 +1476,14 @@ FUNC pick_body_has
         jl .Lpb_ret
         cmp r9d, dword ptr OV(OV_SEL + RC_B)
         jge .Lpb_ret
-        lea rcx, [rsp + 32]
+        cmp dword ptr [r8 + AN_TOOL], T_LENS
+        jne 1f
+        mov rcx, r8
+        mov rdx, rbx
+        xor r8d, r8d
+        call ov_lens_hit
+        jmp .Lpb_ret
+1:      lea rcx, [rsp + 32]
         mov rdx, r8
         call anno_bounds
         xor eax, eax
@@ -2802,7 +2817,7 @@ FUNC nearest_size_preset
         mov ecx, T_TEXT
         mov r8d, dword ptr OV(OV_TE_PX)
 .Lpz_find:
-        lea eax, [r8 - LENS_Z0]         /* the magnifier's size is its factor: 2, 3 or 4 */
+        mov eax, 3                      /* the lens has no size presets */
         cmp ecx, T_LENS
         je .Lpz_ret
         TOOLTAB rdx, ecx, r9
@@ -2843,6 +2858,12 @@ ENDF
 /* int prop_color_idx(void): -1 if not one of the eight */
 FUNC prop_color_idx
         ENDPROLOG
+        movzx eax, byte ptr OV(OV_STYLE_PICK)
+        test eax, eax
+        jz .Lpo_current_color
+        dec eax                         /* the swatch locked when sampling began */
+        ret
+.Lpo_current_color:
         cmp byte ptr OV(OV_TE_ON), 0
         jne .Lpo_te
         movsxd rax, dword ptr OV(OV_PICK)
@@ -2855,12 +2876,15 @@ FUNC prop_color_idx
         mov ecx, dword ptr OV(OV_TE_COLOR)
 .Lpo_find:
         lea rdx, [rip + kColors]
+        mov eax, dword ptr OV(OV_COLOR_IDX) /* retain the chosen slot when colors coincide */
+        cmp dword ptr [rdx + rax*4], ecx
+        je .Lpo_ret
         xor eax, eax
 .Lpo_loop:
         cmp dword ptr [rdx + rax*4], ecx
         je .Lpo_ret
         inc eax
-        cmp eax, 9
+        cmp eax, 8
         jb .Lpo_loop
         mov eax, -1
 .Lpo_ret:
@@ -2883,12 +2907,11 @@ FUNC pick_style
         ANNP rbx, rax
         mov r8d, dword ptr [rbx + AN_TOOL]
         mov esi, dword ptr [rbx + AN_SIZE]
+        cmp r8d, T_LENS
+        je .Lst_color                   /* the continuous slider owns its ratio */
         test ecx, ecx
         js .Lst_color
         movsxd rcx, ecx
-        lea esi, [rcx + LENS_Z0]        /* the magnifier: its factor */
-        cmp r8d, T_LENS
-        je .Lst_color
         TOOLTAB r9, r8d, r10
         TOOLPX esi, [r9+rcx*4], xmm0, xmm1
 .Lst_color:

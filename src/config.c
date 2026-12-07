@@ -1,6 +1,7 @@
 /* Settings file and hotkey names. Without sniplite.ini everything uses the defaults. */
 #include "config.h"
 #include "ini.h"
+#include "ov_layout.inc"
 #include "lang.h"
 
 static const struct {
@@ -158,9 +159,17 @@ bool rec_parse_kbps(const WCHAR *text, int *value)
     return true;
 }
 
+static const uint32_t default_palette[] = {OV_DEFAULT_COLORS};
+static const WCHAR *const swatch_keys[] = {
+    L"swatch_1", L"swatch_2", L"swatch_3", L"swatch_4", L"swatch_5", L"swatch_6", L"swatch_7", L"swatch_8"
+};
+_Static_assert(COUNTOF(swatch_keys) == COUNTOF(default_palette) &&
+               sizeof default_palette == sizeof(((Config *)0)->palette), "palette size");
+
 void config_defaults(Config *c)
 {
     memset(c, 0, sizeof *c);
+    memcpy(c->palette, default_palette, sizeof default_palette);
     hotkey_parse(L"F1", &c->mod[HK_CAPTURE], &c->vk[HK_CAPTURE]);
     hotkey_parse(L"Shift+F1", &c->mod[HK_QUICK], &c->vk[HK_QUICK]);
     hotkey_parse(L"F3", &c->mod[HK_PIN], &c->vk[HK_PIN]);
@@ -182,7 +191,7 @@ void config_path(WCHAR *out, int cap) { ini_path(out, cap); }
 
 static const WCHAR *kHkKeys[HK_COUNT] = {NULL,           L"hotkey",        L"copy_hotkey",   L"quick_hotkey",
                                          L"pin_hotkey",   L"toggle_hotkey", L"pick_hotkey",   L"record_hotkey",
-                                         L"ocr_hotkey",   L"ocr_copy_hotkey", L"window_hotkey"};
+                                         L"ocr_hotkey",   L"ocr_copy_hotkey", L"window_hotkey", L"long_hotkey"};
 static const WCHAR *kThemes[] = {L"auto", L"light", L"dark"}; /* by THEME_* */
 static const WCHAR *kDetects[] = {L"controls", L"windows", L"elements"}; /* by DETECT_* */
 /* the file names: two or more of y M d H m s in a row stand for that part of the time */
@@ -361,6 +370,29 @@ static void read_setting(Config *c, const ConfigKey *key, const IniEntry *entry)
     }
 }
 
+/* Custom slots are optional in older or hand-edited files. A malformed color
+ * falls back for that slot alone. White and black are both valid values. */
+static void read_swatch(const IniEntry *entry, uint32_t *color)
+{
+    const WCHAR *digits = entry->value;
+    int len = entry->value_length;
+    if (len == 7 && *digits == L'#')
+        ++digits, --len;
+    if (len != 6)
+        return;
+    uint32_t rgb = 0;
+    for (int i = 0; i < 6; ++i) {
+        WCHAR c = digits[i];
+        if (c >= L'0' && c <= L'9')
+            rgb = (rgb << 4) | (c - L'0');
+        else if ((c | 32) >= L'a' && (c | 32) <= L'f')
+            rgb = (rgb << 4) | ((c | 32) - L'a' + 10);
+        else
+            return;
+    }
+    *color = rgb;
+}
+
 bool config_load(Config *c)
 {
     config_defaults(c);
@@ -372,9 +404,19 @@ bool config_load(Config *c)
     IniCursor cursor = ini_section(&ini);
     IniEntry entry, quick = {0};
     unsigned seen_keys = 0, seen_settings = 0;
-    unsigned seen_builtin = 0;
+    unsigned seen_builtin = 0, seen_swatches = 0;
     bool save_dir_found = false;
     while (ini_next(&cursor, &entry)) {
+        if (entry.key_length == COUNTOF(L"swatch_1") - 1) {
+            unsigned slot = (unsigned)(entry.key[entry.key_length - 1] - L'1');
+            if (slot < COUNTOF(swatch_keys) && ini_key_is(&entry, swatch_keys[slot])) {
+                if (!(seen_swatches & (1u << slot))) {
+                    read_swatch(&entry, &c->palette[slot]);
+                    seen_swatches |= 1u << slot;
+                }
+                continue;
+            }
+        }
         for (int i = 0; i < BK_COUNT; i++) {
             unsigned bit = 1u << i;
             if ((seen_builtin & bit) || !ini_key_is(&entry, builtin_keys[i]))
@@ -518,5 +560,14 @@ static bool save_one(const WCHAR *key, const WCHAR *value)
 
 bool config_set_pin_top(bool on) { return save_one(L"pin_top", on ? L"1" : L"0"); }
 bool config_set_exit_ask(bool on) { return save_one(L"exit_ask", on ? L"1" : L"0"); }
+bool config_set_swatch(int slot, uint32_t rgb)
+{
+    if ((unsigned)slot >= COUNTOF(swatch_keys) || rgb > 0xffffff)
+        return false;
+    WCHAR value[7];
+    wsprintfW(value, L"%06X", (unsigned)rgb);
+    return save_one(swatch_keys[slot], value);
+}
+
 bool config_set_color_hex(bool on) { return save_one(L"color_hex", on ? L"1" : L"0"); }
 bool config_set_last_dir(const WCHAR *dir) { return wcslen(dir) < MAX_PATH && save_one(L"last_dir", dir); }

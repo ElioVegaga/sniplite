@@ -43,9 +43,6 @@ bool update_launch(const WCHAR *setup, PROCESS_INFORMATION *process);
 bool http_fetch(const WCHAR *host, const WCHAR *path, const WCHAR *headers, DWORD *status,
                 bool (*sink)(const void *data, DWORD n, void *ctx), void *ctx);
 
-/* An installed copy has sniplite.com beside sniplite.exe, in whatever folder was chosen:
- * the installer always writes both. The portable program is sniplite.exe by itself. */
-bool update_installed_copy(void);
 /* The command that has the downloaded installer replace this copy, where it is:
  * "<setup>" /update "/D=<this program's folder>" */
 void update_setup_cmd(Str *cmd, const WCHAR *setup);

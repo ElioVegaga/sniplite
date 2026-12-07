@@ -13,7 +13,7 @@ _Static_assert(P_GLOBAL_LABEL + HK_COUNT < P_SAVE_LABEL, "global shortcut label 
 static const int global_labels[HK_COUNT] = {
     [HK_CAPTURE] = S_H_CAPTURE, [HK_COPY] = S_H_COPY,    [HK_QUICK] = S_H_QUICK,   [HK_PIN] = S_H_PIN,
     [HK_TOGGLE] = S_H_TOGGLE,   [HK_PICK] = S_H_PICK,    [HK_RECORD] = S_H_RECORD, [HK_OCR] = S_H_OCR,
-    [HK_OCRCOPY] = S_H_OCRCOPY, [HK_WINDOW] = S_H_WINDOW};
+    [HK_OCRCOPY] = S_H_OCRCOPY, [HK_WINDOW] = S_H_WINDOW, [HK_LONG] = S_H_LONG};
 static const int builtin_labels[] = {
 #define B(action, key, mod, vk, label) S_##label,
 #include "bindings.def"
@@ -343,8 +343,8 @@ static int compose_page(int which, int width, bool create)
         }
         break;
     case PG_OCR:
-        full_help(f, IDC_O_STATE, ROW_TEXT, S.ocr_state, 28, S.portable ? S_P_OCR_PORTABLE : S_O_HINT);
-        if (S.portable) {
+        full_help(f, IDC_O_STATE, ROW_TEXT, S.ocr_state, 28, SNIPLITE_PORTABLE ? S_P_OCR_PORTABLE : S_O_HINT);
+        if (SNIPLITE_PORTABLE) {
             break;
         }
         action_pair(f, IDC_O_INSTALL, T(O_INSTALL_BTN), IDC_O_REMOVE, T(O_REMOVE_BTN));
@@ -354,8 +354,8 @@ static int compose_page(int which, int width, bool create)
     case PG_UPDATE: {
         WCHAR version[128];
         wsprintfW(version, T(U_VERSION), SNIPLITE_VERSION);
-        full_help(f, IDC_U_VERSION, ROW_TEXT, version, 28, S.portable ? S_P_UPDATE_PORTABLE : S_U_HINT);
-        if (S.portable) {
+        full_help(f, IDC_U_VERSION, ROW_TEXT, version, 28, SNIPLITE_PORTABLE ? S_P_UPDATE_PORTABLE : S_U_HINT);
+        if (SNIPLITE_PORTABLE) {
             break;
         }
         action_pair(f, IDC_U_CHECK, T(U_CHECK_BTN), IDC_U_INSTALL, T(U_INSTALL_BTN));
@@ -370,7 +370,7 @@ static int compose_page(int which, int width, bool create)
         full(f, IDC_PROJECT, ROW_ACTION, T(P_GITHUB), 32);
         break;
     }
-    if (which != PG_ABOUT && which != PG_OCR && !(which == PG_UPDATE && S.portable)) {
+    if (which != PG_ABOUT && which != PG_OCR && !(which == PG_UPDATE && SNIPLITE_PORTABLE)) {
         f->y += dip(p, 18);
         full(f, IDC_DEFAULTS, ROW_ACTION, T(DEFAULTS), 30);
     }

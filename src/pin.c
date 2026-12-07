@@ -130,14 +130,14 @@ static void set_zoom(Pin *p, float z, POINT anchor)
     int nw = MAXI(8, (int)lroundf((float)p->img.w * z)), nh = MAXI(8, (int)lroundf((float)p->img.h * z));
     int nx = anchor.x - (int)lroundf(fx * (float)nw), ny = anchor.y - (int)lroundf(fy * (float)nh);
     p->zoom = z;
-    SetWindowPos(p->hwnd, NULL, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
-    if (nw != wr.right - wr.left || nh != wr.bottom - wr.top) {
-        p->rough = nw < p->img.w && SetTimer(p->hwnd, TIMER_REST, 120, NULL);
-        InvalidateRect(p->hwnd, NULL, FALSE);
-    }
     WCHAR t[16];
     wsprintfW(t, L"%d%%", (int)lroundf(z * 100.f));
-    flash_label(p, t);
+    flash_label(p, t); /* the first paint at the new size already has the new badge */
+    if (nw != wr.right - wr.left || nh != wr.bottom - wr.top) {
+        p->rough = nw < p->img.w && SetTimer(p->hwnd, TIMER_REST, 120, NULL);
+        SetWindowPos(p->hwnd, NULL, nx, ny, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        RedrawWindow(p->hwnd, NULL, NULL, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+    }
 }
 
 static void set_alpha(Pin *p, int pct)
@@ -327,13 +327,18 @@ static void paint(Pin *p)
     RECT rc, label;
     GetClientRect(p->hwnd, &rc);
     bool shown = IntersectRect(&label, &p->label_rc, &rc) != FALSE;
-    if (!shown || ps.rcPaint.right > label.right || ps.rcPaint.bottom > label.bottom) {
-        paint_picture(p, dc, &rc);
-        paint_outline(p, dc, &rc);
-    }
+    /* The badge is opaque. Never overwrite it with the picture, even for a
+     * full repaint during a resize. Each visible region is presented once. */
     RECT overlap;
-    if (shown && IntersectRect(&overlap, &ps.rcPaint, &label))
+    if (shown && IntersectRect(&overlap, &ps.rcPaint, &label)) {
         paint_label(p, dc, label);
+        ExcludeClipRect(dc, label.left, label.top, label.right, label.bottom);
+    }
+    if (RectVisible(dc, &rc)) {
+        paint_outline(p, dc, &rc);
+        if (IntersectClipRect(dc, 1, 1, rc.right - 1, rc.bottom - 1) != NULLREGION)
+            paint_picture(p, dc, &rc);
+    }
     EndPaint(p->hwnd, &ps);
 }
 

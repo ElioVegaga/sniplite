@@ -579,6 +579,8 @@ static int get(const WCHAR *path, uint32_t bytes, bool runtime, volatile LONG *c
 
 int ocr_get(volatile LONG *cancel, void (*progress)(int percent, void *ctx), void *ctx)
 {
+    if (SNIPLITE_PORTABLE)
+        return OCR_GET_NET;
     return get(MODULE_PATH, MODULE_BYTES, false, cancel, progress, ctx);
 }
 
@@ -681,7 +683,7 @@ bool ocr_mend(void)
         return false; /* no module to complete, or something else keeps it from loading */
     if (ocr_packed())
         return ocr_unpack();
-    return update_installed_copy() && get(RUNTIME_PATH, RUNTIME_BYTES, true, &never, NULL, NULL) == OCR_GET_OK;
+    return !SNIPLITE_PORTABLE && get(RUNTIME_PATH, RUNTIME_BYTES, true, &never, NULL, NULL) == OCR_GET_OK;
 }
 
 /* ---- removed ---- */

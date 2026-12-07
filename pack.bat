@@ -22,7 +22,7 @@ rem
 rem A changed module is published under a new tag, with its hashes in src\ocr_get.c.
 setlocal
 cd /d "%~dp0"
-if not exist build\sniplite.exe (echo build\sniplite.exe is missing: run build.bat first & exit /b 1)
+if not exist build\portable\sniplite.exe (echo build\portable\sniplite.exe is missing: run build.bat first & exit /b 1)
 if not exist build\sniplite_win_setup_amd64.exe (echo the installer is missing: run build.bat first & exit /b 1)
 set V=
 for /f "tokens=3" %%v in ('findstr /C:"#define SNIPLITE_VERSION" src\common.h') do set V=%%v
@@ -71,9 +71,9 @@ set RUNTIME_ZIP=sniplite_ocr_runtime.zip
 call :sized %STAGE%\%ZIP% MODULE_BYTES || goto :fail
 call :sized %STAGE%\%RUNTIME_ZIP% RUNTIME_BYTES || goto :fail
 copy /y build\%INSTALLER% %STAGE%\%INSTALLER% >nul || goto :fail
-copy /y build\sniplite.exe %STAGE%\%PORTABLE% >nul || goto :fail
-"%TAR%" -a -c -f %STAGE%\%PAYLOAD% -C build sniplite.exe %MODULE% ocr/NOTICE.txt %LICENSES% || goto :fail
-copy /b /y build\sniplite.exe+%STAGE%\%PAYLOAD% %STAGE%\%OCR_EXE% >nul || goto :fail
+copy /y build\portable\sniplite.exe %STAGE%\%PORTABLE% >nul || goto :fail
+"%TAR%" -a -c -f %STAGE%\%PAYLOAD% -C build\portable sniplite.exe -C "%CD%\build" %MODULE% ocr/NOTICE.txt %LICENSES% || goto :fail
+copy /b /y build\portable\sniplite.exe+%STAGE%\%PAYLOAD% %STAGE%\%OCR_EXE% >nul || goto :fail
 del /q %STAGE%\%PAYLOAD% || goto :fail
 
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command ^

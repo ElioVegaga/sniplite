@@ -11,20 +11,30 @@ typedef struct {
     POINT *pt;
     int npt, cap;
     WCHAR *text;
-    int ntext;
-    union { int num, fill; };
+    union { int ntext, lens_x; }; /* lens_x stores the manually placed left edge plus one */
+    union { int num, fill, lens_y; };
 } OvAnno;
 
 _Static_assert(sizeof(OvAnno) == AN_BYTES, "annotation layout");
 _Static_assert(offsetof(OvAnno, pt) == AN_PT, "annotation points");
+_Static_assert(offsetof(OvAnno, lens_x) == AN_NTEXT, "lens position");
 _Static_assert(offsetof(OvAnno, fill) == AN_FILL, "annotation fill");
 
 void ov_style_begin(OvAnno *a);
 bool ov_style_command(int id);
 void ov_style_sample(POINT p);
+void ov_style_edit_swatch(int slot);
 uint16_t ov_style_key(void);
 bool ov_style_active(int id);
 bool ov_style_button(const Surf *s, int id, const RECT *r);
+void ov_styled_line(const Surf *s, float x0, float y0, float x1, float y1, float width, uint32_t ink, int style);
 const WCHAR *ov_style_tip(int id);
+void ov_style_bordered_rect(const OvAnno *a, const Surf *s, RECT r);
 void ov_style_ellipse(const OvAnno *a, const Surf *s);
+bool ov_lens_cache_changed(void);
+int ov_lens_limit(const OvAnno *a);
+void ov_lens_move(OvAnno *a, const OvAnno *origin, POINT down, POINT current);
+RECT ov_lens_bounds(const OvAnno *a);
+bool ov_lens_hit(const OvAnno *a, POINT point, int margin);
+void ov_lens_draw(const OvAnno *a, const Surf *dst, const Surf *src, int border);
 bool ov_style_hit(const OvAnno *a, POINT p, int margin);

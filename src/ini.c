@@ -454,7 +454,7 @@ static bool still_current(const WCHAR *path, HANDLE snapshot)
     return same;
 }
 
-static bool publish(const WCHAR *path, HANDLE *snapshot, const BYTE *bytes, DWORD size)
+static bool publish(const WCHAR *path, HANDLE *snapshot, const BYTE *bytes, DWORD size, bool *busy)
 {
     /* CREATE_NEW avoids touching a file left by another writer. Renaming beside the original
      * keeps the commit on the same filesystem. Keep the name no longer than sniplite.ini. */
@@ -487,13 +487,18 @@ static bool publish(const WCHAR *path, HANDLE *snapshot, const BYTE *bytes, DWOR
         CloseHandle(*snapshot);
         *snapshot = INVALID_HANDLE_VALUE;
     }
-    ok = ok && MoveFileExW(temp, path, MOVEFILE_WRITE_THROUGH | (exists ? MOVEFILE_REPLACE_EXISTING : 0));
+    if (ok && !MoveFileExW(temp, path, MOVEFILE_WRITE_THROUGH | (exists ? MOVEFILE_REPLACE_EXISTING : 0))) {
+        DWORD error = GetLastError();
+        if (busy)
+            *busy = error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED;
+        ok = false;
+    }
     if (!ok)
         DeleteFileW(temp);
     return ok;
 }
 
-static bool update_locked(const WCHAR *path, const WCHAR *header, const IniEdit *edits, int count, bool create_only)
+static bool update_once(const WCHAR *path, const WCHAR *header, const IniEdit *edits, int count, bool create_only, bool *busy)
 {
     if (count < 1 || count > INI_MAX_EDITS || lstrlenW(path) >= MAX_PATH)
         return false;
@@ -508,7 +513,7 @@ static bool update_locked(const WCHAR *path, const WCHAR *header, const IniEdit 
             if (!ok) {
                 DWORD size;
                 BYTE *bytes = encode(&out, ini.encoding, &size);
-                ok = bytes && publish(path, &snapshot, bytes, size);
+                ok = bytes && publish(path, &snapshot, bytes, size, busy);
                 mem_free(bytes);
             }
         }
@@ -518,6 +523,20 @@ static bool update_locked(const WCHAR *path, const WCHAR *header, const IniEdit 
         CloseHandle(snapshot);
     ini_free(&ini);
     return ok;
+}
+
+/* Even a reader that shares deletion can briefly block replacement on Windows.
+ * Merge again on a rename collision so a concurrent external edit is preserved. */
+static bool update_locked(const WCHAR *path, const WCHAR *header, const IniEdit *edits, int count, bool create_only)
+{
+    for (unsigned attempt = 0; ; ++attempt) {
+        bool busy = false;
+        if (update_once(path, header, edits, count, create_only, &busy))
+            return true;
+        if (!busy || attempt == 3)
+            return false;
+        Sleep(10);
+    }
 }
 
 static void unlock(HANDLE h)
@@ -574,7 +593,7 @@ static bool prepare_location(const WCHAR *source, const WCHAR *dest)
     status = read_document(source, &ini, &snapshot);
     if (status == ERROR_FILE_NOT_FOUND) {
         static const BYTE empty[] = "[sniplite]\r\n";
-        return publish(dest, &absent, empty, sizeof empty - 1);
+        return publish(dest, &absent, empty, sizeof empty - 1, NULL);
     }
     if (status != ERROR_SUCCESS)
         return false;
@@ -584,7 +603,7 @@ static bool prepare_location(const WCHAR *source, const WCHAR *dest)
     BYTE *raw = GetFileSizeEx(snapshot, &size) && size.QuadPart <= INI_MAX_BYTES ? mem_alloc((size_t)size.QuadPart + 1) : NULL;
     bool ok = raw && SetFilePointerEx(snapshot, zero, NULL, FILE_BEGIN) &&
               ReadFile(snapshot, raw, size.LowPart, &got, NULL) && got == size.LowPart &&
-              publish(dest, &absent, raw, got);
+              publish(dest, &absent, raw, got, NULL);
     mem_free(raw);
     CloseHandle(snapshot);
     return ok;
@@ -616,7 +635,7 @@ bool ini_use_dir(const WCHAR *dir)
             HANDLE old = CreateFileW(file, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE,
                                      NULL, OPEN_EXISTING, 0, NULL);
             ok = (old != INVALID_HANDLE_VALUE || GetLastError() == ERROR_FILE_NOT_FOUND) &&
-                 publish(file, &old, (const BYTE *)dir, (DWORD)n * sizeof(WCHAR));
+                 publish(file, &old, (const BYTE *)dir, (DWORD)n * sizeof(WCHAR), NULL);
             if (old != INVALID_HANDLE_VALUE)
                 CloseHandle(old);
         }

@@ -80,7 +80,7 @@ A click on the size label above a selection opens the same box: the position and
 
 With no tool chosen, anything drawn on a capture can be dragged to another place; with the text tool, a click on a text types into it and a drag moves it.
 
-Rectangle and ellipse have **Outline** and **Solid fill** buttons at the right of the property bar. Choose a style before drawing, or select a shape to change it; color and fill changes can be undone. The **+ color swatch** opens a custom color dialog. The **eyedropper** beside it picks a color from the captured screen: click a pixel to use it for the selected annotation and the next drawing, or press Esc / right click to cancel without losing the capture.
+Rectangle and ellipse have **Outline** and **Solid fill** buttons at the right of the property bar. Choose a style before drawing, or select a shape to change it; color and fill changes can be undone. Right-click any of the eight swatches to change its color. To sample from the screenshot, select a swatch, click the eyedropper on the right and click a pixel. Esc or a right-click cancels sampling. The magnifier uses the selected color for its border. You can drag its source and enlarged view separately.
 
 While typing a text, the arrow keys, Home, End and a click move the caret; Shift or a drag selects, and what you type replaces the selection.
 
@@ -151,7 +151,7 @@ Tick "Capture on opening, quit when done" on the General page of Settings. Then 
 
 **What does it leave on my computer?**
 
-It needs no administrator rights and does not touch the registry. Changing a setting, or saving through the save dialog (it remembers the folder), creates one settings file; delete it to get the defaults back.
+SnipLite installs for the current user. The installed edition appears in the Windows Settings app list. Preferences are stored in `sniplite.ini`. Delete this file to restore the defaults.
 
 **How do I change the language?**
 
@@ -163,11 +163,11 @@ Once a day sniplite asks GitHub whether there is a newer version. If there is, a
 
 **How do I uninstall it?**
 
-Click "Uninstall sniplite" in the sniplite folder of the Start menu. The program, its settings and its shortcuts are removed.
+Choose Uninstall sniplite from the Start menu, or uninstall SnipLite from Windows Settings. This removes the program, its shortcuts and its settings file in the installation folder. Other files you placed there are kept.
 
 **Is there a command line?**
 
-Yes. Run `sniplite help` to see it.
+Run `sniplite.exe help` to see the commands. The portable EXE supports them on its own. Installed copies also include `sniplite.com` for interactive terminals.
 
 ## Settings
 
@@ -175,7 +175,7 @@ Yes. Run `sniplite help` to see it.
 
 ## Build it yourself
 
-Install [w64devkit](https://github.com/skeeto/w64devkit) (or another MinGW-w64), add its `bin` folder to PATH and run `build.bat`; the programs appear in the `build` folder. The source is in `src`: the fast parts are assembly files (`.S`), assembled by gcc with the GNU assembler, the rest is C (`.c`). No C runtime is linked, only the system libraries that come with Windows.
+Install [w64devkit](https://github.com/skeeto/w64devkit) (or another MinGW-w64), add its `bin` folder and the [NSIS 3 Unicode](https://nsis.sourceforge.io/) compiler to PATH and run `build.bat`; the programs appear in the `build` folder. The source is in `src`: the fast parts are assembly files (`.S`), assembled by gcc with the GNU assembler, the rest is C (`.c`). No C runtime is linked, only the system libraries that come with Windows.
 
 ## License
 

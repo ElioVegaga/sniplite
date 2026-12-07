@@ -868,7 +868,7 @@ ENDF
  * composition transparent (nothing committed yet), and its appearance is what
  * makes DWM present the frame; with GDI cloaked (cloaked windows are not
  * composed). The window enumeration runs on a thread meanwhile. mode 1 is the
- * picker, which stays open without a selection. In mode 2 the picked area is recorded at once. */
+ * picker, which stays open without a selection. ACT_RECORD and ACT_LONG act on the picked area immediately. */
 #define BG_CLOAK 56
 #define BG_SHOW 64                      /* ShotShow */
 #define BG_T0 96
@@ -891,8 +891,10 @@ FUNC ov_begin_ex
         mov byte ptr OV(OV_STARTING), 1
         cmp ecx, 1
         sete byte ptr OV(OV_PICKER)
-        cmp ecx, 2
-        sete byte ptr OV(OV_RECORD)
+        xor eax, eax
+        cmp ecx, ACT_LONG
+        cmovae eax, ecx
+        mov byte ptr OV(OV_SELECT_ACTION), al
         mov byte ptr [rip+picker_feedback],0
         mov byte ptr OV(OV_PICK_SKIP), 0
         call now_ms
@@ -1137,6 +1139,8 @@ FUNC ov_begin_ex
         mov byte ptr OV(OV_STYLE_PICK), 0
         mov byte ptr OV(OV_STYLE_SKIP), 0
         mov dword ptr OV(OV_FILL), 0
+        mov dword ptr OV(OV_MARKER_ALPHA), 0
+        mov qword ptr OV(OV_LINE_STYLE), 0 /* solid line and tapered arrow */
         mov qword ptr OV(OV_HOVER), 0   /* hover, tip */
         mov dword ptr OV(OV_KEY_FOCUS), 0
         mov dword ptr OV(OV_LEVEL), 0
@@ -1244,7 +1248,13 @@ ENDF
 /* bool ov_begin_record(void): choose an area, then record it. */
 FUNC ov_begin_record
         ENDPROLOG
-        mov ecx, 2
+        mov ecx, ACT_RECORD
+        jmp ov_begin_ex
+ENDF
+
+FUNC ov_begin_long
+        ENDPROLOG
+        mov ecx, ACT_LONG
         jmp ov_begin_ex
 ENDF
 
@@ -1800,14 +1810,14 @@ FUNC enter_edit
         call take_sel
         test al, al
         jz .Lee_ret
-        cmp byte ptr OV(OV_RECORD), 0
-        jne .Lee_record
+        movzx ecx, byte ptr OV(OV_SELECT_ACTION)
+        test ecx, ecx
+        jnz .Lee_finish
         call update_scale
         add rsp, 40
         jmp refresh
-.Lee_record:
+.Lee_finish:
         add rsp, 40
-        mov ecx, ACT_RECORD
         jmp finish
 .Lee_ret:
         add rsp, 40
@@ -1840,13 +1850,21 @@ HFUNC sel_changed, 16
         ALLOC 56
         ENDPROLOG
         cmp dword ptr OV(OV_NANN), 0
-        jne 1f
+        jne .Lsc_check_lens
         cmp byte ptr OV(OV_CANVAS_OK), 0
-        je 1f
+        je .Lsc_spot
         cmp byte ptr OV(OV_HAS_ACT), 0
-        jne 1f
+        jne .Lsc_spot
         call canvas_free                /* only the mosaic tool's copy of the old selection */
-1:      call spot_top
+        jmp .Lsc_spot
+.Lsc_check_lens:
+        cmp byte ptr OV(OV_CANVAS_OK), 0
+        je .Lsc_spot
+        call ov_lens_cache_changed       /* shrinking the crop can move the enlarged result */
+        test al, al
+        jnz .Lsc_build
+.Lsc_spot:
+        call spot_top
         test eax, eax
         js 2f
         mov ecx, 2                      /* a dim layer: the canvas reaches past the selection */
@@ -2176,6 +2194,18 @@ FUNC grab_target
         ALLOC 80
         ENDPROLOG
         mov rbx, rcx
+        cmp dword ptr OV(OV_TOOL), T_LENS
+        jne .Lgt_other_tool
+        call anno_at                    /* the lens tool can reselect either of its rectangles */
+        test eax, eax
+        js .Lgt_tool
+        movsxd rdx, eax
+        imul rdx, rdx, AN_BYTES
+        add rdx, qword ptr OV(OV_ANN)
+        cmp dword ptr [rdx + AN_TOOL], T_LENS
+        je .Lgt_ret
+        jmp .Lgt_tool
+.Lgt_other_tool:
         cmp dword ptr OV(OV_TOOL), T_NONE
         jne .Lgt_tool
         call anno_at
@@ -2218,6 +2248,13 @@ FUNC grab_target
         mov dword ptr [rcx + AN_FILL], 0
         jmp 1f
 .Lgt_solid:
+        cmp eax, T_LENS
+        jne 2f
+        mov rdx, rbx
+        xor r8d, r8d
+        call ov_lens_hit
+        jmp .Lgt_pick
+2:
         MOSAIC_OR_LENS eax
         jne 1f
         movups xmm0, xmmword ptr [rcx]          /* solid: held by its frame, like a */
@@ -2264,7 +2301,7 @@ HFUNC cursor_for, 48
         cmp eax, DR_AGRAB
         je .Lcf_agrab
         cmp eax, DR_DRAW
-        je .Lcf_cross
+        je .Lcf_draw_cursor
         cmp eax, DR_BAR
         je .Lcf_move
         cmp eax, DR_BUTTON
@@ -2329,19 +2366,24 @@ HFUNC cursor_for, 48
         jmp .Lcf_ret
 .Lcf_tool:                              /* with a tool only the pick can be taken; */
         cmp dword ptr OV(OV_PICK), 0    /* typing, a press only ends the text */
-        jl .Lcf_cross
+        jl .Lcf_draw_cursor
         cmp byte ptr OV(OV_TE_ON), 0
         jne .Lcf_cross
         mov rcx, rbx
         call grab_target
         test eax, eax
-        js .Lcf_cross
+        js .Lcf_draw_cursor
 .Lcf_move:
         mov rax, qword ptr OV(OV_C_MOVE)
         jmp .Lcf_ret
 .Lcf_picker:
         call picker_cursor
         jmp .Lcf_ret
+.Lcf_draw_cursor:
+        cmp dword ptr OV(OV_TOOL), T_MARKER
+        jne .Lcf_cross
+        call marker_cursor
+        jmp .Lcf_in
 .Lcf_cross:
         mov rax, qword ptr OV(OV_C_CROSS)
         jmp .Lcf_ret
@@ -2695,6 +2737,17 @@ FUNC grab_update
         cmp byte ptr OV(OV_LDOWN), 0    /* a text pressed with the text tool: a click until it moved S(3) */
         jne .Lgu_click
 .Lgu_follow:
+        cmp dword ptr [rbx + AN_TOOL], T_LENS
+        jne .Lgu_delta
+        cmp dword ptr OV(OV_DRAG), DR_AMOVE
+        jne .Lgu_delta
+        mov r9, rcx
+        mov r8, qword ptr OV(OV_DRAG0)
+        lea rdx, OV(OV_ORIG)
+        mov rcx, rbx
+        call ov_lens_move
+        jmp .Lgu_done
+.Lgu_delta:
         mov eax, ecx
         sub eax, dword ptr OV(OV_DRAG0 + PT_X)  /* dx */
         shr rcx, 32
@@ -2942,7 +2995,7 @@ FUNC on_button
         test ebx, ebx
         jz .Lob_refresh
 .Lob_text:
-        cmp ebx, B_CUSTOM
+        cmp ebx, B_SAMPLE
         jb .Lob_mosaic
         mov ecx, ebx
         call ov_style_command

@@ -2,8 +2,7 @@
  * jumps here, the program's main function runs, and its result is the process
  * exit code.
  *   default:    wWinMain(module, NULL, NULL, SW_SHOWDEFAULT)   (sniplite.exe, setup)
- *   -DCONSOLE:  wmain(argc, argv), argv split from GetCommandLineW by the same
- *               rules as the C runtime (cmdline_split, util.c)  (sniplite.com) */
+ *   -DCONSOLE:  console_forward() (sniplite.com) */
 #include "asm.inc"
 
 #ifndef CONSOLE
@@ -23,20 +22,11 @@ FUNC start
 ENDF
 #else
 FUNC start
-        ALLOC 56                        /* argc at [rsp+40] */
+        ALLOC 40
         ENDPROLOG
-        API GetCommandLineW
-        mov rcx, rax
-        lea rdx, [rsp + 40]
-        call cmdline_split
-        mov ecx, 1                      /* out of memory: exit code 1 */
-        test rax, rax
-        jz 1f
-        mov rdx, rax
-        mov ecx, dword ptr [rsp + 40]
-        call wmain
+        call console_forward
         mov ecx, eax
-1:      API ExitProcess
+        API ExitProcess
         int3
 ENDF
 #endif

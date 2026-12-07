@@ -3423,9 +3423,9 @@ FUNC d_convex
         ret
 ENDF
 
-/* ---- void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c)
- * rcx = s, xmm1 = x0, xmm2 = y0, xmm3 = x1, then y1, w, c on the stack.
- * Tapered arrow: a thin-tailed shaft trapezoid unioned with a triangular head. */
+/* ---- void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c, bool uniform)
+ * rcx = s, xmm1 = x0, xmm2 = y0, xmm3 = x1, then y1, w, c, uniform on the stack.
+ * A tapered or constant-width shaft unioned with a triangular head. */
 
 #define AR_N 0x198
 #define AR_ARG(o) (AR_N + 64 + (o))
@@ -3527,6 +3527,13 @@ FUNC d_arrow
         mulss xmm8, dword ptr [rip + .Lv_half]
         movaps xmm14, xmm13
         maxss xmm14, xmm8                       /* t1 */
+        cmp byte ptr [rsp + AR_ARG(64)], 0      /* uniform shaft */
+        je 2f
+        movaps xmm8, xmm11                      /* keep a visible head on short, thick arrows */
+        mulss xmm8, dword ptr [rip + .Lv_half]
+        minss xmm14, xmm8
+        movaps xmm13, xmm14                     /* same half-width at both ends */
+2:
         /* ex = x1 - ux * head * 0.6, ey likewise */
         movaps xmm8, xmm4
         mulss xmm8, xmm7

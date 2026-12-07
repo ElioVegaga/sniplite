@@ -1168,6 +1168,7 @@ static DWORD WINAPI pipe_thread(void *arg)
 /* sniplite.exe --ocr-file <picture> [--tab]: the text on standard output */
 static int ocr_file(int argc, WCHAR **argv)
 {
+    cli_attach_console();
     Img img;
     OcrOut out;
     if (argc < 3 || !image_load(argv[2], &img))
@@ -1185,12 +1186,7 @@ static int ocr_file(int argc, WCHAR **argv)
     if (good) {
         int before = text.n;
         str_addn(&text, L"\r\n", 2);
-        int n = text.n - before == 2 ? WideCharToMultiByte(CP_UTF8, 0, text.p, text.n, NULL, 0, NULL, NULL) : 0;
-        char *u = n > 0 ? mem_alloc((size_t)n) : NULL;
-        DWORD wrote = 0;
-        good = u && WideCharToMultiByte(CP_UTF8, 0, text.p, text.n, u, n, NULL, NULL) == n &&
-               WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), u, (DWORD)n, &wrote, NULL) && wrote == (DWORD)n;
-        mem_free(u);
+        good = text.n - before == 2 && cli_print(text.p, false);
     }
     str_free(&text);
     return !good ? EXIT_FAIL : lines ? EXIT_OK : EXIT_NOTHING;

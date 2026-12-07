@@ -34,7 +34,7 @@ void d_polyline(const Surf *s, const float *xy, int n, float w, uint32_t c, int 
 void d_ellipse(const Surf *s, float cx, float cy, float rx, float ry, float w, uint32_t c, int a);
 void d_disc(const Surf *s, float cx, float cy, float r, uint32_t c, int a);
 void d_convex(const Surf *s, const float *xy, int n, uint32_t c, int a);
-void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c);
+void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c, bool uniform);
 
 /* Pixelate r on dst; block averages are read from src (may equal dst). */
 void d_mosaic(const Surf *dst, const Surf *src, RECT r, int block);

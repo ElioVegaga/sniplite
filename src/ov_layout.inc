@@ -3,6 +3,9 @@
  * Offsets and sizes in bytes; <PREFIX>_BYTES is a structure's size. When a
  * structure changes, change it here and in every part that uses it. */
 
+/* Eight editable annotation colors, in the original toolbar order. */
+#define OV_DEFAULT_COLORS 0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA, 0x000000, 0xFFFFFF
+
 /* constants */
 #define BAND_H                       64
 #define MAG_COLS                     25
@@ -35,7 +38,6 @@
 #define T_LAST                       T_LENS /* the tools are T_RECT .. T_LAST */
 #define T_COUNT                      12
 #define MORE_TOOLS                   ((1 << T_ELLIPSE) | (1 << T_LINE) | (1 << T_MARKER) | (1 << T_NUMBER) | (1 << T_SPOT) | (1 << T_LENS))
-#define LENS_Z0                      2     /* the magnifier's factor at size 0 */
 #define DR_NONE                      0
 #define DR_MOVE                      1
 #define DR_RESIZE                    2
@@ -76,11 +78,17 @@
 #define B_FINE                       58
 #define B_RANDOM_MOSAIC              59
 #define SLIDER_UNITS                 3
-#define BAR_ITEM_CAP                 (TB_ITEMS + 18)
+#define LENS_SLIDER_UNITS            8
+#define LENS_ONE                     1000  /* fixed-point optical zoom */
+#define LENS_STEP                    (LENS_ONE / 10)
+#define LENS_DEFAULT                 (3 * LENS_ONE)
+#define LENS_NO_ROOM                 (-1)  /* a committed sample with no space for a 1x copy */
+#define BAR_ITEM_CAP                 (TB_ITEMS + 19)
 #define B_COLOR                      50
-#define B_CUSTOM                     60 /* custom color swatch and color dialog */
 #define B_SAMPLE                     61 /* pick an annotation color from the screenshot */
-#define B_FILL                       62 /* outline, solid fill */
+#define B_FILL                       62 /* outline, solid fill, fill with a separate stroke */
+#define B_OPACITY                    65 /* highlighter opacity */
+#define B_STROKE_STYLE               66 /* line or arrow style, according to the active tool */
 #define ACT_COPY                     0
 #define ACT_SAVE                     1
 #define ACT_PIN                      2
@@ -270,16 +278,19 @@
 #define OV_C_NWSE                    2736
 #define OV_C_NESW                    2744
 #define OV_PICK_MON                  2752 /* the picker's monitor, client coordinates */
-#define OV_RECORD                    2768 /* byte: the selection starts a screen recording */
+#define OV_SELECT_ACTION             2768 /* byte: ACT_LONG / ACT_RECORD after selecting, otherwise edit */
 #define OV_FINISHING                 2769 /* byte: an output action is in progress */
 #define OV_STARTING                  2770 /* byte: the overlay is preparing the first frame */
 #define OV_PRESENT_LOST              2771 /* byte: a GDI recovery has been queued */
 #define OV_SESSION                   2772 /* dword: changes when a new overlay becomes active */
 #define OV_KEY_FOCUS                 2776 /* toolbar item id or zero */
-#define OV_STYLE_PICK                2780 /* byte: waiting for a drawing color */
+#define OV_STYLE_PICK                2780 /* byte: sampling target slot + 1, zero when idle */
 #define OV_STYLE_SKIP                2781 /* byte: consume the sampler double-click */
 #define OV_FILL                      2784 /* default shape fill */
-#define OV_BYTES                     2792
+#define OV_MARKER_ALPHA              2788 /* default highlighter opacity, zero uses 90% */
+#define OV_LINE_STYLE                2792
+#define OV_ARROW_STYLE               2796
+#define OV_BYTES                     2800
 
 /* element sizes */
 #define OV_FONTS_BYTES               16

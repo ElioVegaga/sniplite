@@ -3,7 +3,7 @@
 #include "common.h"
 
 /* The two OCR shortcuts are registered only while the text recognition module is there. */
-enum { HK_CAPTURE = 1, HK_COPY, HK_QUICK, HK_PIN, HK_TOGGLE, HK_PICK, HK_RECORD, HK_OCR, HK_OCRCOPY, HK_WINDOW, HK_COUNT };
+enum { HK_CAPTURE = 1, HK_COPY, HK_QUICK, HK_PIN, HK_TOGGLE, HK_PICK, HK_RECORD, HK_OCR, HK_OCRCOPY, HK_WINDOW, HK_LONG, HK_COUNT };
 enum { REC_FORMAT_MP4, REC_FORMAT_WMV, REC_FORMAT_COUNT };
 enum { REC_QUALITY_AUTO, REC_QUALITY_SMALL, REC_QUALITY_HIGH, REC_QUALITY_CUSTOM, REC_QUALITY_COUNT };
 enum { REC_MIN_KBPS = 500, REC_MAX_KBPS = 100000 };
@@ -58,6 +58,7 @@ typedef struct {
     WCHAR rec_dir[MAX_PATH];          /* where recordings go; empty: save_dir, then the desktop */
     WCHAR last_dir[MAX_PATH];         /* the folder of the file last saved through the save dialog */
     WCHAR block_apps[256];            /* no hotkeys while a program of these is in front: file names, | between them */
+    uint32_t palette[8];                  /* annotation swatches, in toolbar order (0xRRGGBB) */
 } Config;
 
 void config_defaults(Config *c);             /* Snipaste-compatible: F1 / F3 / Shift+F3; Shift+F1 quick; for text F4 / Shift+F4 */
@@ -70,6 +71,7 @@ bool config_set_pin_top(bool on);            /* from a pin's menu */
 bool config_set_exit_ask(bool on);           /* from the confirmation itself */
 bool config_set_last_dir(const WCHAR *dir);  /* after the save dialog closes */
 bool config_set_color_hex(bool on);          /* from the color picker */
+bool config_set_swatch(int slot, uint32_t rgb);
 void config_path(WCHAR *out, int cap);
 /* The name of a file made at that time, without its ending. app: a program's file name or a window's title to put in
  * front of it with a "_", or NULL; as name_app makes it. out: NAME_CAP characters; returns its length. */

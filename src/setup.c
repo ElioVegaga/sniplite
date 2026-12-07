@@ -1,10 +1,10 @@
 /* sniplite_win_setup_amd64.exe: the installer.
  *
- * Per-user (no admin, no UAC), no registry. Copies the two program files that are
+ * Per-user installation. Copies the app, CLI and standard uninstaller that are
  * embedded as resources into the install folder, adds a Start menu folder (sniplite and
  * its uninstaller), optionally the Startup shortcut, then starts sniplite. The new files
- * are written first (*.new); only then is a running sniplite closed and both files
- * swapped in, or neither. An interrupted swap is rolled back before the next install.
+ * are written first (*.new); only then is a running sniplite closed and all files
+ * swapped together. An interrupted swap is rolled back before the next install.
  * Replaced files still in use are kept as *.old for sniplite's next start to clean up.
  *
  * The install folder: the one given with /D=, else where sniplite is installed already
@@ -32,8 +32,9 @@
 enum { WARN_LINKS = 1, WARN_START = 2 };
 
 static struct {
-    WCHAR dir[MAX_PATH], exe[MAX_PATH];
+    WCHAR dir[MAX_PATH], exe[MAX_PATH], uninstaller[MAX_PATH];
     HFONT title_font;
+    WCHAR instance[39];
     unsigned warnings;
     bool done;
 } I;
@@ -54,13 +55,13 @@ static bool special(int csidl, const WCHAR *name, WCHAR *out)
     return SUCCEEDED(SHGetFolderPathW(NULL, csidl, NULL, 0, base)) && join(out, base, name);
 }
 
-static bool make_link(const WCHAR *lnk, const WCHAR *args)
+static bool make_link(const WCHAR *lnk, const WCHAR *target, const WCHAR *args)
 {
     IShellLinkW *sl = NULL;
     IPersistFile *pf = NULL;
     bool ok = false;
     if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl))) {
-        if (SUCCEEDED(IShellLinkW_SetPath(sl, I.exe)) && (!args || SUCCEEDED(IShellLinkW_SetArguments(sl, args))) &&
+        if (SUCCEEDED(IShellLinkW_SetPath(sl, target)) && (!args || SUCCEEDED(IShellLinkW_SetArguments(sl, args))) &&
             SUCCEEDED(IShellLinkW_SetWorkingDirectory(sl, I.dir)) && SUCCEEDED(IShellLinkW_SetIconLocation(sl, I.exe, 0)) &&
             SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {
             ok = SUCCEEDED(IPersistFile_Save(pf, lnk, TRUE));
@@ -90,7 +91,7 @@ static bool set_dir(const WCHAR *dir)
         return false;
     while (n > 0 && full[n - 1] == L'\\')
         full[--n] = 0;
-    if (!join(I.exe, full, L"sniplite.exe"))
+    if (!join(I.exe, full, L"sniplite.exe") || !join(I.uninstaller, full, UNINSTALL_EXE))
         return false;
     lstrcpyW(I.dir, full);
     return true;
@@ -189,11 +190,11 @@ static bool stop_running(void)
     return exited;
 }
 
-/* The two program files, embedded as resources. */
+/* Keep the first two indices compatible with the original two-file journal. */
 static const struct {
     int id;
     const WCHAR *name;
-} kFiles[] = {{IDR_APP_EXE, L"sniplite.exe"}, {IDR_APP_COM, L"sniplite.com"}};
+} kFiles[] = {{IDR_APP_EXE, L"sniplite.exe"}, {IDR_APP_COM, L"sniplite.com"}, {IDR_UNINSTALL_EXE, UNINSTALL_EXE}};
 static bool paths(int i, WCHAR *path, WCHAR *tmp, WCHAR *old)
 {
     if (!join(path, I.dir, kFiles[i].name) || lstrlenW(path) + COUNTOF(L".rollback") > MAX_PATH)
@@ -267,12 +268,56 @@ static bool swap(int i, BYTE had)
            move_retry(tmp, path, MOVEFILE_WRITE_THROUGH);
 }
 
+/* Use the single per-user Apps entry for discovery and uninstall, including
+ * when the user has deleted a Start menu shortcut or the main executable. */
+static LSTATUS registered_dir(WCHAR *dir)
+{
+    HKEY key;
+    LSTATUS rc = RegOpenKeyExW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key);
+    if (rc != ERROR_SUCCESS)
+        return rc;
+    DWORD bytes = MAX_PATH * sizeof(WCHAR);
+    rc = RegGetValueW(key, NULL, L"InstallLocation", RRF_RT_REG_SZ, NULL, dir, &bytes);
+    RegCloseKey(key);
+    return rc == ERROR_FILE_NOT_FOUND || (rc == ERROR_SUCCESS && !*dir) ? ERROR_INVALID_DATA : rc;
+}
+
+static bool set_string(HKEY key, const WCHAR *name, const WCHAR *text)
+{
+    return RegSetValueExW(key, name, 0, REG_SZ, (const BYTE *)text,
+                          (lstrlenW(text) + 1) * sizeof(WCHAR)) == ERROR_SUCCESS;
+}
+
+static bool register_uninstaller(const WCHAR *instance)
+{
+    HKEY key;
+    DWORD disposition;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                        NULL, &key, &disposition) != ERROR_SUCCESS)
+        return false;
+    WCHAR cmd[MAX_PATH + 64];
+    wsprintfW(cmd, L"\"%s\" /INSTANCE=%s", I.uninstaller, instance);
+    bool ok = set_string(key, L"InstallLocation", I.dir) && set_string(key, L"Instance", instance) &&
+              set_string(key, L"UninstallString", cmd);
+    lstrcatW(cmd, L" /S");
+    DWORD one = 1;
+    ok = ok && set_string(key, L"QuietUninstallString", cmd) && set_string(key, L"DisplayIcon", I.exe) &&
+         set_string(key, L"Publisher", L"MrTangLuyao") &&
+         RegSetValueExW(key, L"NoModify", 0, REG_DWORD, (BYTE *)&one, sizeof one) == ERROR_SUCCESS &&
+         RegSetValueExW(key, L"NoRepair", 0, REG_DWORD, (BYTE *)&one, sizeof one) == ERROR_SUCCESS &&
+         set_string(key, L"DisplayName", L"SnipLite");
+    RegCloseKey(key);
+    if (!ok && disposition == REG_CREATED_NEW_KEY)
+        RegDeleteKeyExW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, KEY_WOW64_64KEY, 0);
+    return ok;
+}
+
 /* Roll back every file independently. Keep the journal when a scanner or an
  * open file prevents recovery so a retry still knows which originals to keep. */
-static bool rollback(const WCHAR *journal, BYTE had)
+static bool rollback(const WCHAR *journal, BYTE had, int count, const GUID *previous)
 {
     bool ok = true;
-    for (int i = COUNTOF(kFiles); i-- > 0;) {
+    for (int i = count; i-- > 0;) {
         WCHAR path[MAX_PATH], tmp[MAX_PATH], old[MAX_PATH];
         if (!paths(i, path, tmp, old)) {
             ok = false;
@@ -289,6 +334,16 @@ static bool rollback(const WCHAR *journal, BYTE had)
             ok &= remove_file(path);
         }
     }
+    if (ok && previous && !IsEqualGUID(previous, &GUID_NULL)) {
+        WCHAR old[39];
+        ok = StringFromGUID2(previous, old, COUNTOF(old)) && register_uninstaller(old);
+    } else if (ok && previous) {
+        WCHAR dir[MAX_PATH];
+        LSTATUS result = registered_dir(dir);
+        if (result == ERROR_SUCCESS && !lstrcmpiW(dir, I.dir))
+            result = RegDeleteKeyExW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, KEY_WOW64_64KEY, 0);
+        ok = result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+    }
     return ok && remove_file(journal);
 }
 
@@ -297,15 +352,22 @@ static bool recover(const WCHAR *journal)
     HANDLE f = CreateFileW(journal, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE)
         return GetLastError() == ERROR_FILE_NOT_FOUND;
-    BYTE marker[3];
+    BYTE marker[2 + sizeof(GUID) + 1];
     DWORD got;
-    bool valid = ReadFile(f, marker, sizeof marker, &got, NULL) && got == 2 && marker[0] == 'S' &&
-                 marker[1] < (1u << COUNTOF(kFiles));
+    bool read = ReadFile(f, marker, sizeof marker, &got, NULL);
     CloseHandle(f);
-    return valid && rollback(journal, marker[1]);
+    if (!read)
+        return false;
+    if (got == 2 && marker[0] == 'S' && marker[1] < 4)
+        return rollback(journal, marker[1], 2, NULL);
+    if (got != 2 + sizeof(GUID) || marker[0] != 'U' || marker[1] >= (1u << COUNTOF(kFiles)))
+        return false;
+    GUID previous;
+    CopyMemory(&previous, marker + 2, sizeof previous);
+    return rollback(journal, marker[1], COUNTOF(kFiles), &previous);
 }
 
-static bool begin_swap(const WCHAR *journal, BYTE *had)
+static bool begin_swap(const WCHAR *journal, BYTE *had, const GUID *previous)
 {
     *had = 0;
     for (int i = 0; i < COUNTOF(kFiles); i++) {
@@ -328,7 +390,8 @@ static bool begin_swap(const WCHAR *journal, BYTE *had)
     HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE)
         return false;
-    BYTE marker[] = {'S', *had};
+    BYTE marker[2 + sizeof(GUID)] = {'U', *had};
+    CopyMemory(marker + 2, previous, sizeof *previous);
     DWORD wrote;
     bool ok = WriteFile(f, marker, sizeof marker, &wrote, NULL) && wrote == sizeof marker && FlushFileBuffers(f);
     if (CloseHandle(f) && ok && MoveFileExW(tmp, journal, MOVEFILE_WRITE_THROUGH))
@@ -376,9 +439,11 @@ static bool prepare_links(InstallLinks *links, int autostart)
         (autostart >= 0 && !special(CSIDL_STARTUP, STARTUP_LNK, links->path[2])))
         return false;
     WCHAR tmp[MAX_PATH];
-    return link_temp(links->path[0], tmp) && make_link(tmp, NULL) &&
-           link_temp(links->path[1], tmp) && make_link(tmp, L"--uninstall") &&
-           (autostart <= 0 || (link_temp(links->path[2], tmp) && make_link(tmp, NULL)));
+    WCHAR args[56];
+    wsprintfW(args, L"/INSTANCE=%s", I.instance);
+    return link_temp(links->path[0], tmp) && make_link(tmp, I.exe, NULL) &&
+           link_temp(links->path[1], tmp) && make_link(tmp, I.uninstaller, args) &&
+           (autostart <= 0 || (link_temp(links->path[2], tmp) && make_link(tmp, I.exe, NULL)));
 }
 
 static bool install_links(const InstallLinks *links, int autostart)
@@ -405,6 +470,23 @@ static bool install_locked(int autostart, bool ocr)
     WCHAR journal[MAX_PATH];
     if (!join(journal, I.dir, SETUP_TXN) || !recover(journal))
         return false;
+    WCHAR registered[MAX_PATH];
+    LSTATUS rc = registered_dir(registered);
+    GUID previous = {0}, next;
+    if (rc == ERROR_FILE_NOT_FOUND) {
+        if (exists(I.uninstaller)) /* A pre-existing foreign file must survive first install. */
+            return false;
+    } else {
+        WCHAR instance[39];
+        DWORD bytes = sizeof instance;
+        if (rc != ERROR_SUCCESS || lstrcmpiW(registered, I.dir) ||
+            RegGetValueW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, L"Instance", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                         NULL, instance, &bytes) != ERROR_SUCCESS || lstrlenW(instance) != 38 || instance[0] != L'{' ||
+            FAILED(CLSIDFromString(instance, &previous)) || IsEqualGUID(&previous, &GUID_NULL))
+            return false;
+    }
+    if (FAILED(CoCreateGuid(&next)) || !StringFromGUID2(&next, I.instance, COUNTOF(I.instance)))
+        return false;
     for (int i = 0; i < COUNTOF(kFiles); i++)
         if (!write_new(i)) { /* e.g. disk full: sniplite keeps running untouched */
             delete_new();
@@ -417,9 +499,10 @@ static bool install_locked(int autostart, bool ocr)
         return false;
     }
     BYTE had;
-    bool begun = begin_swap(journal, &had);
-    bool committed = begun && swap(1, had) && swap(0, had) && remove_file(journal);
-    bool recoverable = committed || !begun || rollback(journal, had);
+    bool begun = begin_swap(journal, &had, &previous);
+    bool committed = begun && swap(2, had) && swap(1, had) && swap(0, had) &&
+                     register_uninstaller(I.instance) && remove_file(journal);
+    bool recoverable = committed || !begun || rollback(journal, had, COUNTOF(kFiles), &previous);
     delete_new();
     if (!recoverable) {
         discard_links(&links);
@@ -431,7 +514,15 @@ static bool install_locked(int autostart, bool ocr)
             if (paths(i, path, tmp, old))
                 retire_backup(path, old);
         }
-    /* The file pair is committed. A failed shortcut replacement keeps its existing link
+    /* DisplayVersion is advisory. Only advertise it after the transaction commits. */
+    if (committed) {
+        HKEY key;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS) {
+            set_string(key, L"DisplayVersion", SNIPLITE_VERSION);
+            RegCloseKey(key);
+        }
+    }
+    /* The files are committed. A failed shortcut replacement keeps its existing link
      * and must not make a completed upgrade look as though it was rolled back. */
     if (committed && !install_links(&links, autostart))
         I.warnings |= WARN_LINKS;
@@ -646,7 +737,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
     if (given) { /* a folder that cannot be one is an error, not a reason to install somewhere else */
         if (!set_dir(given))
             return 1;
-    } else if (!installed_dir(dir) || !set_dir(dir)) {
+    } else if ((registered_dir(dir) != ERROR_SUCCESS && !installed_dir(dir)) || !set_dir(dir)) {
         if (!ExpandEnvironmentStringsW(INSTALL_DIR, dir, MAX_PATH) || dir[0] == L'%' || !set_dir(dir))
             return 1;
     }

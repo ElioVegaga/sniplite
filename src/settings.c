@@ -11,14 +11,13 @@
 #include "update.h"
 #include "ov_layout.inc"
 #include <commctrl.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <windowsx.h>
 #include <dwmapi.h>
 
 typedef BOOL(WINAPI *PFN_InitCommonControlsEx)(const INITCOMMONCONTROLSEX *);
-typedef HRESULT(WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
-typedef HINSTANCE(WINAPI *PFN_ShellExecuteW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
 typedef BOOL(WINAPI *PFN_SetWindowSubclass)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR);
 typedef LRESULT(WINAPI *PFN_DefSubclassProc)(HWND, UINT, WPARAM, LPARAM);
 
@@ -55,8 +54,6 @@ static struct {
     UINT natural_dpi;
     int scroll[2], wheel[2]; /* SB_HORZ, SB_VERT */
     int state[HK_COUNT]; /* 0 failed, 1 registered or stepping aside, 2 no hotkey */
-    PFN_SHGetFolderPathW folder;
-    PFN_ShellExecuteW shell_exec;
     PFN_SetWindowSubclass subclass;
     PFN_DefSubclassProc subclass_default;
     int start_page, active_page;
@@ -67,7 +64,6 @@ static struct {
     WCHAR ocr_state[160];
     bool ocr_busy;   /* the text recognition module is being downloaded */
     bool ocr_auto;   /* opened to download it: begin at once */
-    bool portable;   /* the program by itself, not installed */
     volatile LONG ocr_cancel;
 } S;
 static HWND pref_tip, tip_anchor;
@@ -125,20 +121,9 @@ static bool apply(void) { return apply_language(CONFIG_KEEP_LANGUAGE); }
 
 /* ---- startup shortcut ------------------------------------------------------------- */
 
-static void shell_services(void)
-{
-    if (S.folder)
-        return;
-    HMODULE sh = LoadLibraryW(L"shell32.dll");
-    if (sh) {
-        S.folder = (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW");
-        S.shell_exec = (PFN_ShellExecuteW)(void *)GetProcAddress(sh, "ShellExecuteW");
-    }
-}
 static bool startup_link(WCHAR *path)
 {
-    shell_services();
-    if (!S.folder || FAILED(S.folder(NULL, CSIDL_STARTUP, NULL, 0, path)))
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_STARTUP, NULL, 0, path)))
         return false;
     lstrcatW(path, L"\\sniplite.lnk");
     return true;
@@ -183,11 +168,11 @@ static bool autostart_on(void)
 /* ---- hotkey field ------------------------------------------------------------------
  * A flat field showing the key combination. Click (or Space) to record; while
  * recording it shows the modifiers being held and takes the next real key.
- * Esc cancels, Backspace clears. */
+ * Esc or Backspace clears the binding. */
 
 typedef struct {
     UINT mod, vk;
-    bool rec;
+    bool rec, clearing_escape;
     HFONT font;
 } HkField;
 
@@ -297,7 +282,7 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_GETFONT:
         return (LRESULT)f->font;
     case WM_GETDLGCODE:
-        if (f->rec)
+        if (f->rec || (f->clearing_escape && wp == VK_ESCAPE))
             return DLGC_WANTALLKEYS;
         return wp == VK_RETURN || wp == VK_SPACE ? DLGC_WANTMESSAGE : DLGC_WANTCHARS;
     case WM_GETTEXT:
@@ -323,12 +308,15 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_KILLFOCUS:
+        f->clearing_escape = false;
         hk_record(h, f, false); /* clicking elsewhere cancels */
         InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         UINT vk = (UINT)wp, mods = held_mods();
+        if (vk == VK_ESCAPE && f->clearing_escape)
+            return 0;
         if (!f->rec) {
             if (vk == VK_SPACE || vk == VK_RETURN) {
                 RECT r;
@@ -343,11 +331,8 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             InvalidateRect(h, NULL, FALSE);
             return 0;
         }
-        if (!mods && vk == VK_ESCAPE) {
-            hk_record(h, f, false);
-            return 0;
-        }
-        if (!mods && vk == VK_BACK) {
+        if (!mods && (vk == VK_ESCAPE || vk == VK_BACK)) {
+            f->clearing_escape = vk == VK_ESCAPE; /* repeats belong to this edit until key-up */
             f->mod = f->vk = 0;
             hk_record(h, f, false);
             return 0;
@@ -370,6 +355,10 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_KEYUP:
     case WM_SYSKEYUP:
+        if (wp == VK_ESCAPE && f->clearing_escape) {
+            f->clearing_escape = false;
+            return 0;
+        }
         if (!f->rec)
             break;
         if (wp == VK_SNAPSHOT) { /* Print Screen only ever arrives as key-up */
@@ -409,9 +398,7 @@ static void show_save_dir(void)
 {
     lstrcpynW(S.shared_path, S.cfg.save_dir, MAX_PATH);
     if (!*S.shared_path)
-        shell_services();
-    if (!*S.shared_path && S.folder)
-        S.folder(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, S.shared_path);
+        SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, S.shared_path);
     SetDlgItemTextW(S.page[PG_CAPTURE], IDC_SAVE_DIR, S.shared_path);
     SetDlgItemTextW(S.page[PG_RECORD], IDC_SAVE_LABEL, S.shared_path);
 }
@@ -588,7 +575,7 @@ static DWORD WINAPI check_thread(void *p)
 
 static void upd_check(void)
 {
-    if (S.busy || S.portable)
+    if (S.busy || SNIPLITE_PORTABLE)
         return;
     upd_buttons(false, false);
     upd_status(T(U_CHECKING));
@@ -672,7 +659,7 @@ static int daemon_pins(void)
 
 static void upd_install(void)
 {
-    if (S.busy || !S.tag[0])
+    if (SNIPLITE_PORTABLE || S.busy || !S.tag[0])
         return;
     if (daemon_pins() > 0 && !S.confirm_update) {
         S.confirm_update = true;
@@ -692,6 +679,8 @@ static void upd_install(void)
 
 static void upd_fetched(bool ok)
 {
+    if (SNIPLITE_PORTABLE)
+        return;
     if (!ok) {
         S.busy = false;
         upd_status(T(U_DOWNLOAD_FAILED));
@@ -752,7 +741,7 @@ static void ocr_show(void)
             layout_pages();
     }
     SetDlgItemTextW(o, IDC_O_INSTALL, S.ocr_busy ? T(O_CANCEL_BTN) : T(O_INSTALL_BTN));
-    bool install = !S.portable && (S.ocr_busy ? !S.ocr_cancel : !there), remove = !S.portable && !S.ocr_busy && there && !packed;
+    bool install = !SNIPLITE_PORTABLE && (S.ocr_busy ? !S.ocr_cancel : !there), remove = !SNIPLITE_PORTABLE && !S.ocr_busy && there && !packed;
     if (f && ((!install && f == GetDlgItem(o, IDC_O_INSTALL)) || (!remove && f == GetDlgItem(o, IDC_O_REMOVE))))
         SendMessageW(S.dlg, WM_NEXTDLGCTL, (WPARAM)S.nav[S.active_page], TRUE); /* keep Esc/Tab working */
     EnableWindow(GetDlgItem(o, IDC_O_INSTALL), install);
@@ -781,7 +770,7 @@ static void ocr_install(void)
         ocr_show();
         return;
     }
-    if (S.portable || ocr_installed())
+    if (SNIPLITE_PORTABLE || ocr_installed())
         return;
     S.ocr_cancel = 0;
     HANDLE t = CreateThread(NULL, 0, ocr_thread, NULL, 0, NULL);
@@ -1051,9 +1040,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         apply();
         break;
     case IDC_OPEN_INI:
-        shell_services();
-        if (S.shell_exec && ensure_ini(path))
-            S.shell_exec(S.dlg, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+        if (ensure_ini(path))
+            ShellExecuteW(S.dlg, L"open", path, NULL, NULL, SW_SHOWNORMAL);
         break;
     case PREF_CONFIG_DIR:
         if (pick_path(S.dlg, path, COUNTOF(path), false) && !S.busy && !S.ocr_busy) {
@@ -1073,20 +1061,17 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         }
         break;
     case IDC_OPEN_DIR: { /* Explorer by its full path: by name alone the current folder, the program's, comes first */
-        shell_services();
         WCHAR explorer[MAX_PATH + 16];
         UINT n = GetSystemWindowsDirectoryW(explorer, MAX_PATH);
-        if (S.shell_exec && n && n < MAX_PATH && ensure_ini(path)) {
+        if (n && n < MAX_PATH && ensure_ini(path)) {
             wsprintfW(arg, L"/select,\"%s\"", path);
             lstrcatW(explorer, L"\\explorer.exe");
-            S.shell_exec(S.dlg, NULL, explorer, arg, NULL, SW_SHOWNORMAL);
+            ShellExecuteW(S.dlg, NULL, explorer, arg, NULL, SW_SHOWNORMAL);
         }
         break;
     }
     case IDC_PROJECT:
-        shell_services();
-        if (S.shell_exec)
-            S.shell_exec(S.dlg, L"open", L"https://" UPDATE_HOST UPDATE_REPO, NULL, NULL, SW_SHOWNORMAL);
+        ShellExecuteW(S.dlg, L"open", L"https://" UPDATE_HOST UPDATE_REPO, NULL, NULL, SW_SHOWNORMAL);
         break;
     case IDC_U_CHECK:
         upd_check();
@@ -1148,7 +1133,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             pref_palette();
             RedrawWindow(S.dlg, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
             SendDlgItemMessageW(page, IDC_THEME, CB_SETCURSEL, (WPARAM)d.theme, 0);
-            if (!S.portable && (autostart_on() || autostart_set(true))) /* on by default */
+            if (!SNIPLITE_PORTABLE && (autostart_on() || autostart_set(true))) /* on by default */
                 CheckDlgButton(page, IDC_AUTOSTART, BST_CHECKED);
             if (lang_choice() != LG_AUTO && !S.busy && !S.ocr_busy) { /* as for the list of languages */
                 set_language(LG_AUTO);
@@ -1204,7 +1189,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             S.cfg.block_fullscreen = d.block_fullscreen;
             CheckDlgButton(page, IDC_HK_FULLSCREEN, d.block_fullscreen ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.block_apps[0] = 0;
-        } else if (page == S.page[PG_UPDATE] && !S.portable) {
+        } else if (page == S.page[PG_UPDATE] && !SNIPLITE_PORTABLE) {
             S.cfg.auto_update = d.auto_update;
             CheckDlgButton(page, IDC_U_AUTO, d.auto_update ? BST_CHECKED : BST_UNCHECKED);
         }
@@ -1666,7 +1651,7 @@ static void populate_page(int i)
         SendDlgItemMessageW(p, IDC_LANG, CB_SETCURSEL, lang_choice() + 1, 0);
         SendDlgItemMessageW(p, IDC_THEME, CB_SETCURSEL, S.cfg.theme, 0);
         CheckDlgButton(p, IDC_AUTOSTART, autostart_on());
-        EnableWindow(GetDlgItem(p, IDC_AUTOSTART), !S.portable);
+        EnableWindow(GetDlgItem(p, IDC_AUTOSTART), !SNIPLITE_PORTABLE);
         CheckDlgButton(p, IDC_TRAY, S.cfg.tray);
         CheckDlgButton(p, IDC_OPEN_CAPTURE, S.cfg.open_capture);
         break;
@@ -1722,9 +1707,9 @@ static void populate_page(int i)
         SetDlgItemTextW(p, PREF_APPS_EDIT, S.cfg.block_apps);
         break;
     case PG_UPDATE:
-        CheckDlgButton(p, IDC_U_AUTO, S.cfg.auto_update && !S.portable);
-        EnableWindow(GetDlgItem(p, IDC_U_AUTO), !S.portable);
-        EnableWindow(GetDlgItem(p, IDC_U_CHECK), !S.portable);
+        CheckDlgButton(p, IDC_U_AUTO, S.cfg.auto_update && !SNIPLITE_PORTABLE);
+        EnableWindow(GetDlgItem(p, IDC_U_AUTO), !SNIPLITE_PORTABLE);
+        EnableWindow(GetDlgItem(p, IDC_U_CHECK), !SNIPLITE_PORTABLE);
         ShowWindow(GetDlgItem(p, IDC_U_INSTALL), SW_HIDE);
         break;
     case PG_OCR:
@@ -1733,7 +1718,7 @@ static void populate_page(int i)
         break;
     case PG_ABOUT:
         SetDlgItemTextW(p, IDC_VERSION,
-                        S.portable ? L"SnipLite " SNIPLITE_VERSION L" portable" : L"SnipLite " SNIPLITE_VERSION);
+                        SNIPLITE_PORTABLE ? L"SnipLite " SNIPLITE_VERSION L" portable" : L"SnipLite " SNIPLITE_VERSION);
         break;
     }
 }
@@ -1760,7 +1745,6 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         SetPropW(h, SETTINGS_MARK, (HANDLE)1);
         SetWindowTextW(h, T(SETTINGS_TITLE));
         SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)LoadIconW(S.inst, MAKEINTRESOURCEW(IDI_APP)));
-        S.portable = !update_installed_copy();
         S.custom = *S.cfg.rec_dir != 0;
         config_path(S.ini_path, COUNTOF(S.ini_path));
         for (int i = 0; i < PG_COUNT; i++) {

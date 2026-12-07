@@ -880,7 +880,7 @@ FUNC on_dblclick
         ret
 ENDF
 
-/* void on_rbutton_up(void) */
+/* void on_rbutton_up(POINT p) */
 FUNC on_rbutton_up
         ALLOC 40
         ENDPROLOG
@@ -921,7 +921,12 @@ FUNC on_rbutton_up
         je .Lru_drag
         cmp eax, DR_AGRAB
         je .Lru_drag
-        jmp .Lru_cancel
+        call tb_hit
+        lea ecx, [rax - B_COLOR]
+        cmp ecx, 7
+        ja .Lru_cancel
+        call ov_style_edit_swatch
+        jmp .Lru_refresh
 .Lru_selection:
         movups xmm0, xmmword ptr [rip + O + OV_SEL0]
         movups xmmword ptr [rip + O + OV_SEL], xmm0
@@ -973,7 +978,15 @@ FUNC on_wheel
         mov esi, ecx
         call size_wheel
         cmp eax, 2
-        je .Lwh_refresh
+        jne 90f
+        cmp dword ptr [rip + O + OV_TOOL], T_MARKER
+        jne .Lwh_refresh
+        mov rcx, qword ptr [rip + O + OV_CUR]
+        call cursor_for
+        mov rcx, rax
+        API SetCursor
+        jmp .Lwh_refresh
+90:
         test eax, eax
         jnz .Lwh_ret
         mov ecx, esi
@@ -1774,6 +1787,7 @@ HFUNC ov_proc, 16
         jne .Lp_recover
         jmp .Lp_zero
 .Lp_rup:
+        LPARAM_POINT
         call on_rbutton_up
         jmp .Lp_zero
 .Lp_mup:                                /* the middle button pins, like Ctrl+T: no reach for the keyboard */

@@ -1,27 +1,29 @@
-/* sniplite.com: console front end. Starts the background process when needed,
+/* Command-line entry in the GUI executable. Starts the background process when needed,
  * forwards the command, prints the reply and returns its exit code. */
 #include "common.h"
 #include "lang.h"
 #include "update.h"
 
-static void print(const WCHAR *s, bool err)
+bool cli_print(const WCHAR *s, bool err)
 {
     HANDLE h = GetStdHandle(err ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
     int n = lstrlenW(s);
     DWORD mode, w;
-    if (!n || !h || h == INVALID_HANDLE_VALUE)
-        return;
+    if (!n)
+        return true;
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return false;
     if (GetConsoleMode(h, &mode)) { /* a real console: UTF-16 straight through, any code page */
-        WriteConsoleW(h, s, (DWORD)n, &w, NULL);
-        return;
+        return WriteConsoleW(h, s, (DWORD)n, &w, NULL) && w == (DWORD)n;
     }
     int bn = WideCharToMultiByte(CP_UTF8, 0, s, n, NULL, 0, NULL, NULL); /* pipes and files get UTF-8 */
     char *b = bn > 0 ? mem_alloc((size_t)bn) : NULL;
     if (!b)
-        return;
-    WideCharToMultiByte(CP_UTF8, 0, s, n, b, bn, NULL, NULL);
-    WriteFile(h, b, (DWORD)bn, &w, NULL);
+        return false;
+    bool ok = WideCharToMultiByte(CP_UTF8, 0, s, n, b, bn, NULL, NULL) == bn &&
+              WriteFile(h, b, (DWORD)bn, &w, NULL) && w == (DWORD)bn;
     mem_free(b);
+    return ok;
 }
 
 static bool has_opt(int argc, WCHAR **argv, const WCHAR *name)
@@ -39,12 +41,8 @@ static HWND spawn_daemon(int argc, WCHAR **argv, bool is_start, bool once)
 {
     WCHAR exe[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    WCHAR *dot = n ? wcsrchr(exe, L'.') : NULL;
-    if (!dot || dot - exe + 4 >= MAX_PATH)
-        return NULL;
-    lstrcpyW(dot, L".exe");
-    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) {
-        print(T(NO_EXE), true);
+    if (!n || n >= COUNTOF(exe)) {
+        cli_print(T(CANNOT_START), true);
         return NULL;
     }
     Str cmd = {0};
@@ -63,7 +61,7 @@ static HWND spawn_daemon(int argc, WCHAR **argv, bool is_start, bool once)
         ok = CreateProcessW(exe, cmd.p, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
     str_free(&cmd);
     if (!ok) {
-        print(T(CANNOT_START), true);
+        cli_print(T(CANNOT_START), true);
         return NULL;
     }
     HWND d = NULL;
@@ -78,7 +76,7 @@ static HWND spawn_daemon(int argc, WCHAR **argv, bool is_start, bool once)
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     if (!d)
-        print(T(START_FAILED), true);
+        cli_print(T(START_FAILED), true);
     return d;
 }
 
@@ -90,9 +88,18 @@ static int cmd_update(int ac, WCHAR **av, bool json)
         if (arg_eq(av[i], L"--install")) {
             install = true;
         } else if (!arg_eq(av[i], L"--json")) {
-            print(T(UPD_USAGE), true);
+            cli_print(T(UPD_USAGE), true);
             return EXIT_USAGE;
         }
+    }
+    if (SNIPLITE_PORTABLE) {
+        if (json)
+            cli_print(install ? L"{\"state\":\"portable\",\"installed\":false}\n" : L"{\"state\":\"portable\"}\n", false);
+        else {
+            cli_print(T(P_UPDATE_PORTABLE), install);
+            cli_print(L"\n", install);
+        }
+        return install ? EXIT_USAGE : EXIT_OK;
     }
     static const WCHAR *kState[] = {L"error", L"none", L"latest", L"newer"};
     UpdateResult r;
@@ -102,7 +109,7 @@ static int cmd_update(int ac, WCHAR **av, bool json)
     if (install && r.state == UPD_NEWER) {
         WCHAR setup[MAX_PATH];
         if (!json)
-            print(T(DOWNLOADING), false);
+            cli_print(T(DOWNLOADING), false);
         code = EXIT_FAIL;
         if (update_download(r.tag, setup, MAX_PATH, NULL, NULL)) {
             PROCESS_INFORMATION pi;
@@ -138,14 +145,28 @@ static int cmd_update(int ac, WCHAR **av, bool json)
         str_addf(&out, T(LATEST), SNIPLITE_VERSION);
     }
     if (out.p)
-        print(out.p, code != EXIT_OK && !json);
+        cli_print(out.p, code != EXIT_OK && !json);
     str_free(&out);
     return code;
 }
 
-int wmain(int argc, WCHAR **argv)
+void cli_attach_console(void)
 {
-    lang_init(NULL);
+    /* A GUI executable has no console on its own. Preserve redirected streams
+     * when attaching to the launching terminal (COM passes explicit handles). */
+    DWORD ids[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    HANDLE streams[COUNTOF(ids)];
+    for (int i = 0; i < COUNTOF(ids); i++)
+        streams[i] = GetStdHandle(ids[i]);
+    if (AttachConsole(ATTACH_PARENT_PROCESS))
+        for (int i = 0; i < COUNTOF(ids); i++)
+            if (streams[i] && streams[i] != INVALID_HANDLE_VALUE && GetFileType(streams[i]) != FILE_TYPE_UNKNOWN)
+                SetStdHandle(ids[i], streams[i]);
+}
+
+int cli_main(int argc, WCHAR **argv)
+{
+    cli_attach_console();
     /* argv[0] is the program; the command starts at argv[1] */
     WCHAR *def[] = {L"start"};
     int ac = argc - 1;
@@ -156,12 +177,12 @@ int wmain(int argc, WCHAR **argv)
     }
     const WCHAR *c = av[0];
     if (arg_eq(c, L"help") || arg_eq(c, L"-h") || arg_eq(c, L"--help") || arg_eq(c, L"/?")) {
-        print(L"sniplite " SNIPLITE_VERSION, false);
-        print(T(HELP), false);
+        cli_print(L"sniplite " SNIPLITE_VERSION, false);
+        cli_print(T(HELP), false);
         return EXIT_OK;
     }
     if (arg_eq(c, L"version") || arg_eq(c, L"--version")) {
-        print(L"sniplite " SNIPLITE_VERSION L"\n", false);
+        cli_print(L"sniplite " SNIPLITE_VERSION L"\n", false);
         return EXIT_OK;
     }
     bool json = has_opt(ac, av, L"--json");
@@ -171,7 +192,7 @@ int wmain(int argc, WCHAR **argv)
     HWND d = ipc_find();
     if (!d) {
         if (arg_eq(c, L"status") || arg_eq(c, L"quit") || arg_eq(c, L"exit")) {
-            print(json ? L"{\"running\":false}\n" : T(NOT_RUNNING), false);
+            cli_print(json ? L"{\"running\":false}\n" : T(NOT_RUNNING), false);
             return EXIT_NOT_RUNNING;
         }
         d = spawn_daemon(ac, av, is_start, arg_eq(c, L"capture") && has_opt(ac, av, L"--once"));
@@ -181,12 +202,12 @@ int wmain(int argc, WCHAR **argv)
     Str reply = {0};
     int code = ipc_call(d, ac, av, &reply);
     if (code < 0) {
-        print(code == -2 ? T(GONE) : T(NO_CONNECT), true);
+        cli_print(code == -2 ? T(GONE) : T(NO_CONNECT), true);
         str_free(&reply);
         return EXIT_FAIL;
     }
     if (reply.n)
-        print(reply.p, code != EXIT_OK && !json);
+        cli_print(reply.p, code != EXIT_OK && !json);
     str_free(&reply);
     return code;
 }

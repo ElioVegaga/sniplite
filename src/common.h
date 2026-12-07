@@ -23,6 +23,10 @@
 
 #define SNIPLITE_VERSION L"1.7.2"
 
+#ifndef SNIPLITE_PORTABLE
+#define SNIPLITE_PORTABLE 0
+#endif
+
 #ifndef DAEMON_CLASS
 #define DAEMON_CLASS L"sniplite.daemon"
 #endif
@@ -62,6 +66,10 @@ enum {
 #define CLAMPI(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
 #define COUNTOF(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
+int cli_main(int argc, WCHAR **argv);
+void cli_attach_console(void);
+bool cli_print(const WCHAR *s, bool err);
+
 /* ---- util.c ---------------------------------------------------------- */
 void *mem_alloc(size_t n);            /* zero-filled, NULL on failure */
 void *mem_grow(void *p, size_t n);    /* realloc, new tail zero-filled */
@@ -95,10 +103,10 @@ void str_add_ms(Str *s, double ms);           /* "12.3" */
 void str_add_json(Str *s, const WCHAR *t);    /* quoted JSON string, non-ASCII as \uXXXX */
 void str_add_quoted(Str *s, const WCHAR *a);  /* one command-line argument, MSVC quoting */
 bool spawn_inheriting(const WCHAR *exe, WCHAR *cmd, const STARTUPINFOW *si, const HANDLE *h, int n,
-                      PROCESS_INFORMATION *pi); /* util.c */
+                      PROCESS_INFORMATION *pi); /* process.c */
 void str_free(Str *s);
 
-/* ---- ipc.c (client side, shared by sniplite.exe and sniplite.com) --------------- */
+/* ---- ipc.c (client side of the background process) ----------------------------- */
 HWND ipc_find(void);
 HWND ipc_find_dialog(const WCHAR *mark); /* the open dialog carrying that mark (settings.h), or NULL */
 bool ipc_close(HWND w);                  /* tells a sniplite window to close, with what is in front; false: it cannot be told */

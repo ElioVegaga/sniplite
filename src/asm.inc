@@ -133,7 +133,7 @@
 #define HK_CAPTURE 1
 #define HK_PIN 4
 #define HK_TOGGLE 5
-#define HK_COUNT 11
+#define HK_COUNT 12
 #endif
 
 /* ---- shared structures ------------------------------------------------------------ */

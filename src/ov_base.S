@@ -110,7 +110,7 @@ kPalDark:       .long 0x2B2B2B, 0x4F4F4F, 0x4A4A4A, 0x1F4E79, 0x3D3D3D, 0x4A4A4A
         .section .data$ov_colors,"dw"
         .balign 4
         .globl kColors
-kColors:        .long 0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA, 0x000000, 0xFFFFFF, 0x1A8CFF
+kColors:        .long OV_DEFAULT_COLORS
         .section .rdata$ov_base,"dr"
 /* tool_px indexes these five as one table: keep them together, in this order */
         .globl kStroke
@@ -705,14 +705,14 @@ FUNC text_size
         ret
 ENDF
 
-/* int tool_px(int tool, int idx): the tool's size table entry, scaled; the magnifier's
- * factor, 2, 3 or 4 at any scale; 0 for the spotlight, which has no size */
+/* int tool_px(int tool, int idx): DPI-scaled pixel size, or the initial optical
+ * zoom for a lens. The spotlight has no size. */
 FUNC tool_px
         ENDPROLOG
         xor r8d, r8d
         cmp ecx, T_SPOT
         jb 1f
-        lea eax, [rdx + LENS_Z0]
+        mov eax, LENS_DEFAULT
         cmove eax, r8d
         ret
 1:      lea eax, [rcx - T_PEN]          /* marker, mosaic, text, number: tables 1..4 */
@@ -1405,7 +1405,15 @@ FUNC anno_bounds
         jle .Lab_zero
         mov r11, qword ptr [rdx + AN_PT]
         mov ecx, dword ptr [rdx + AN_TOOL]
-        cmp ecx, T_TEXT
+        cmp ecx, T_LENS
+        jne 1f
+        mov rcx, rbx
+        call ov_lens_bounds
+        add rsp, AB_FRAME
+        pop rsi
+        pop rbx
+        ret
+1:      cmp ecx, T_TEXT
         je .Lab_text
         cmp ecx, T_PEN
         je .Lab_pen
@@ -1725,7 +1733,7 @@ FUNC anno_render
         cmp ecx, T_MOSAIC
         je .Lar_box
         cmp ecx, T_LENS
-        je .Lar_box
+        je .Lar_lens
         cmp ecx, T_SPOT
         jne .Lar_ret
         call spot_top                   /* the layer: the clip dimmed but for every spotlight */
@@ -1766,8 +1774,6 @@ FUNC anno_render
         mov rdx, r12
         lea r8, [rsp + AR_RC]
         mov r9d, dword ptr [rbx + AN_SIZE]
-        cmp dword ptr [rbx + AN_TOOL], T_LENS
-        je 5f
         mov eax, dword ptr [rbx + AN_MOSAIC_SEED]
         test eax, eax
         jz .Lar_pixelate
@@ -1779,13 +1785,13 @@ FUNC anno_render
 .Lar_pixelate:
         call d_mosaic
         jmp .Lar_ret
-5:      call d_lens                     /* leaves the RECT as it is: */
-        call border_t                   /* the frame goes inside it */
-        mov rcx, rsi
-        lea rdx, [rsp + AR_RC]
-        mov r8d, eax
-        mov r9d, dword ptr [rbx + AN_COLOR]
-        call d_frame
+.Lar_lens:
+        call border_t
+        mov rcx, rbx
+        mov rdx, rsi
+        mov r8, r12
+        mov r9d, eax
+        call ov_lens_draw
         jmp .Lar_ret
 .Lar_rect:
         CORNERS eax, edx, r8d, r9d, r11, r13, ecx
@@ -1797,8 +1803,16 @@ FUNC anno_render
         mov r9d, dword ptr [rbx + AN_COLOR]
         cmp dword ptr [rbx + AN_FILL], 0
         je .Lar_rect_outline
+        cmp dword ptr [rbx + AN_FILL], 1
+        jne .Lar_rect_bordered
         mov r8d, r9d
         call d_fill
+        jmp .Lar_ret
+.Lar_rect_bordered:
+        mov r8, rdx
+        mov rdx, rsi
+        mov rcx, rbx
+        call ov_style_bordered_rect
         jmp .Lar_ret
 .Lar_rect_outline:
         call d_frame
@@ -1861,10 +1875,19 @@ FUNC anno_render
         mov rcx, rsi
         cmp dword ptr [rbx + AN_TOOL], T_ARROW
         je 1f
+        mov eax, dword ptr [rbx + AN_NUM]
+        test eax, eax
+        jz 2f
+        mov dword ptr [rsp + 56], eax
+        call ov_styled_line
+        jmp .Lar_ret
+2:
         mov dword ptr [rsp + 56], 255
         call d_line
         jmp .Lar_ret
-1:      call d_arrow
+1:      mov eax, dword ptr [rbx + AN_NUM]
+        mov dword ptr [rsp + 56], eax
+        call d_arrow
         jmp .Lar_ret
 .Lar_pen:
         lea ecx, [r10 + r10]
@@ -1911,7 +1934,12 @@ FUNC anno_render
         mov dword ptr [rsp + 48], 0
         cmp dword ptr [rbx + AN_TOOL], T_PEN
         je 5f
-        mov dword ptr [rsp + 40], 230   /* marker: multiplied */
+        mov eax, dword ptr [rbx + AN_NUM]
+        test eax, eax
+        jnz .Lar_marker_alpha
+        mov eax, 230                    /* an unmodified marker uses 90% */
+.Lar_marker_alpha:
+        mov dword ptr [rsp + 40], eax
         mov dword ptr [rsp + 48], 1
 5:      mov rcx, rsi
         call d_polyline
@@ -2158,6 +2186,8 @@ FUNC anno_same
         mov r9, qword ptr [rcx + AN_PT]
         mov r10, qword ptr [rdx + AN_PT]
         MEMEQ .Las_no
+        cmp dword ptr [rcx + AN_TOOL], T_LENS   /* the two text/number fields contain the display position */
+        je .Las_yes
         movsxd r8, dword ptr [rcx + AN_NTEXT]
         test r8d, r8d
         jz .Las_yes
@@ -2307,6 +2337,7 @@ FUNC canvas_build
         cmp dword ptr o(OV_NANN), 0
         jle 2f
 1:      movdqu xmm0, xmmword ptr o(OV_SEL)
+        movdqu xmmword ptr [rip + ov_lens_canvas_area], xmm0
         cmp bl, 2
         jne 2f
         pshufd xmm1, xmm0, 0x4E

@@ -7,7 +7,7 @@ rem Needs MinGW-w64 binutils and gcc on PATH (e.g. w64devkit). Output goes to bu
 setlocal
 cd /d "%~dp0"
 where gcc >nul 2>nul || (echo gcc not found: put MinGW-w64 ^(e.g. w64devkit^) on PATH & exit /b 1)
-if not exist build mkdir build
+if not exist build\portable mkdir build\portable || exit /b 1
 
 rem src\start.S is the entry point (start); every program links only what it uses.
 set CF=-Isrc -Ires -std=c11 -Os -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers ^
@@ -18,18 +18,21 @@ set LDFLAGS=-nostdlib -nostartfiles -e start -s -Wl,--gc-sections -Wl,--nxcompat
 windres --input-format=rc -O coff -I res res\sniplite.rc build\sniplite.res || exit /b 1
 windres --input-format=rc -O coff -I res -DSNIPLITE_CLI res\sniplite.rc build\cli.res || exit /b 1
 
-gcc %CF% -Wl,--subsystem,windows -o build\sniplite.exe src\start.S src\main.c src\ov_base.S src\ov_edit.S ^
+set APP_SRC=src\start.S src\main.c src\cli.c src\process.c src\ov_base.S src\ov_edit.S ^
  src\ov_paint.S src\ov_show.S src\ov_input.S src\present.S src\shot.S src\draw.S src\pin.c src\image.S src\image_file.c ^
- src\config.c src\ini.c src\settings.c src\ripple.c src\update.c src\uninstall.c src\util.c src\ipc.c src\lang.c src\crt.c ^
- src\ocr.c src\ocr_ui.c src\ocr_table.c src\ocr_get.c src\scroll.c src\snap.c src\rec.c src\hdr.c src\image_edit.c src\ov_style.c build\sniplite.res ^
- %LDFLAGS% -lkernel32 -luser32 -lgdi32 -ldwmapi -limm32 -luuid -lgcc || exit /b 1
-gcc %CF% -DCONSOLE -Wl,--subsystem,console -o build\sniplite.com src\start.S src\cli.c src\update.c src\util.c ^
- src\ipc.c src\lang.c src\ini.c src\crt.c build\cli.res %LDFLAGS% -lkernel32 -luser32 -lgdi32 -lgcc || exit /b 1
+ src\config.c src\ini.c src\settings.c src\ripple.c src\util.c src\ipc.c src\lang.c src\crt.c ^
+ src\ocr.c src\ocr_ui.c src\ocr_table.c src\ocr_get.c src\scroll.c src\snap.c src\rec.c src\hdr.c src\image_edit.c src\ov_style.c
+set APP_LIBS=%LDFLAGS% -lkernel32 -luser32 -lgdi32 -ldwmapi -limm32 -lshell32 -luuid -lgcc
+gcc %CF% -Wl,--subsystem,windows -o build\sniplite.exe %APP_SRC% src\update.c src\uninstall.c build\sniplite.res %APP_LIBS% -lwinhttp -ladvapi32 || exit /b 1
+gcc %CF% -DSNIPLITE_PORTABLE=1 -Wl,--subsystem,windows -o build\portable\sniplite.exe %APP_SRC% build\sniplite.res %APP_LIBS% || exit /b 1
+gcc %CF% -DCONSOLE -Wl,--subsystem,console -o build\sniplite.com src\start.S src\console.c src\process.c ^
+ src\crt.c build\cli.res %LDFLAGS% -lkernel32 -luser32 -lgcc || exit /b 1
 
-rem The installer carries both files above as resources, so it is built last.
+rem Build the standard per-user NSIS uninstaller. Portable EXEs do not include it.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "%~dp0build-uninstaller.ps1" || exit /b 1
 windres --input-format=rc -O coff -I res -I build res\setup.rc build\setup.res || exit /b 1
 gcc %CF% -DSETUP -Wl,--subsystem,windows -o build\sniplite_win_setup_amd64.exe src\start.S src\setup.c ^
  src\util.c src\lang.c src\ini.c src\crt.c build\setup.res %LDFLAGS% -lkernel32 -luser32 -lgdi32 -lole32 -lshell32 -ladvapi32 -luuid -lgcc ^
  || exit /b 1
 
-for %%f in (build\sniplite.exe build\sniplite.com build\sniplite_win_setup_amd64.exe) do echo %%~nxf  %%~zf bytes
+for %%f in (build\sniplite.exe build\portable\sniplite.exe build\sniplite.com build\sniplite_win_setup_amd64.exe) do echo %%f  %%~zf bytes

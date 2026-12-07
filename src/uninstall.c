@@ -1,16 +1,10 @@
-/* `sniplite.exe --uninstall [/S]`: removes exactly what the installer and the app
- * created, by name: the Start menu folder, the Startup shortcut, the program files
- * and sniplite.ini next to this exe. Never deletes anything recursively; the folder
- * itself is only removed when it is empty. The running exe is deleted by a small
- * hidden cmd.exe after this process exits. */
-#include "ocr.h"
+/* The standalone uninstaller removes installed files. The native preflight
+ * closes this copy of SnipLite and removes its numbered installer backups. */
 #include "common.h"
 #include "install.h"
 #include "lang.h"
 #include "settings.h"
-#include <shlobj.h>
 
-typedef HRESULT(WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
 
 static bool join(WCHAR *out, const WCHAR *a, const WCHAR *b)
 {
@@ -20,45 +14,12 @@ static bool join(WCHAR *out, const WCHAR *a, const WCHAR *b)
     return true;
 }
 
-static bool special(PFN_SHGetFolderPathW get, int csidl, const WCHAR *name, WCHAR *out)
-{
-    WCHAR base[MAX_PATH];
-    return get && SUCCEEDED(get(NULL, csidl, NULL, 0, base)) && join(out, base, name);
-}
-
 static bool remove_file(const WCHAR *path)
 {
     if (DeleteFileW(path))
         return true;
     DWORD err = GetLastError();
     return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
-}
-
-static bool cleanup_self(const WCHAR *exe, const WCHAR *dir)
-{
-    WCHAR sys[MAX_PATH], command[MAX_PATH], shell[MAX_PATH], moved[MAX_PATH];
-    UINT length = GetSystemDirectoryW(sys, MAX_PATH);
-    if (!length || length >= MAX_PATH || !join(shell, sys, L"cmd.exe") ||
-        lstrlenW(exe) + 16 > MAX_PATH)
-        return false;
-    /* Free the install destination before handing cleanup off. A new install
-     * starting after this process leaves must never have its fresh exe deleted. */
-    wsprintfW(moved, L"%s.%lu.old", exe, GetTickCount());
-    if (!SetEnvironmentVariableW(L"SNIPLITE_REMOVE_EXE", moved) || !SetEnvironmentVariableW(L"SNIPLITE_REMOVE_DIR", dir) ||
-        !MoveFileExW(exe, moved, MOVEFILE_WRITE_THROUGH))
-        return false;
-    /* Paths are arguments expanded once from this process's environment. Keep
-     * delayed expansion off so percent signs and exclamation marks stay literal. */
-    lstrcpyW(command, L"cmd.exe /d /v:off /c ping -n 3 127.0.0.1 >nul & del /f /q \"%SNIPLITE_REMOVE_EXE%\" & rmdir \"%SNIPLITE_REMOVE_DIR%\"");
-    STARTUPINFOW si = {sizeof si};
-    PROCESS_INFORMATION pi;
-    bool started = CreateProcessW(shell, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, sys, &si, &pi) != 0;
-    if (started) {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    } else
-        MoveFileExW(moved, exe, MOVEFILE_WRITE_THROUGH);
-    return started;
 }
 
 static bool wait_end(HANDLE p)
@@ -105,7 +66,7 @@ static HANDLE close_wait(HWND w, const WCHAR *exe, bool daemon, bool *closed)
     return NULL;
 }
 
-static bool uninstall_files(const WCHAR *dir, const WCHAR *exe)
+static bool prepare_files(const WCHAR *dir, const WCHAR *exe)
 {
     WCHAR p[MAX_PATH], q[MAX_PATH];
     if (!join(p, dir, SETUP_TXN) || GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES ||
@@ -122,38 +83,9 @@ static bool uninstall_files(const WCHAR *dir, const WCHAR *exe)
     if (!closed)
         return false;
 
-    HMODULE sh = LoadLibraryW(L"shell32.dll");
-    PFN_SHGetFolderPathW get = sh ? (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW") : NULL;
     bool ok = true;
-    if (special(get, CSIDL_PROGRAMS, MENU_FOLDER, p)) {
-        ok &= join(q, p, MENU_APP_LNK) && remove_file(q);
-        for (int i = 0; i < LG_COUNT; i++) { /* named in the language it was installed in */
-            WCHAR name[UNINSTALL_LNK_MAX];
-            uninstall_lnk(i, name);
-            ok &= join(q, p, name) && remove_file(q);
-        }
-        RemoveDirectoryW(p); /* only succeeds when empty */
-    } else
-        ok = false;
-    if (special(get, CSIDL_STARTUP, STARTUP_LNK, p))
-        ok &= remove_file(p);
-    else
-        ok = false;
-    if (sh)
-        FreeLibrary(sh);
-
-    bool removed = ocr_remove();
-    for (int i = 0; i < 19 && !removed; i++) { /* an OCR helper can still hold the DLLs briefly */
-        Sleep(100);
-        removed = ocr_remove();
-    }
-    ok &= removed;
-    static const WCHAR *files[] = {L"sniplite.com", L"sniplite.ini", L"sniplite.exe.new", L"sniplite.com.new",
-                                    L"sniplite.exe.rollback", L"sniplite.com.rollback", SETUP_TXN L".new"};
-    for (int i = 0; i < COUNTOF(files); i++)
-        ok &= join(p, dir, files[i]) && remove_file(p);
     WIN32_FIND_DATAW fd; /* sniplite.exe.old, sniplite.com.old, sniplite.exe.<n>.old */
-    HANDLE fh = join(q, dir, L"sniplite.*.old") ? FindFirstFileW(q, &fd) : INVALID_HANDLE_VALUE;
+    HANDLE fh = join(q, dir, L"sniplite*.old") ? FindFirstFileW(q, &fd) : INVALID_HANDLE_VALUE;
     if (fh != INVALID_HANDLE_VALUE) {
         do
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && old_install_image(fd.cFileName))
@@ -164,27 +96,111 @@ static bool uninstall_files(const WCHAR *dir, const WCHAR *exe)
     } else {
         ok &= GetLastError() == ERROR_FILE_NOT_FOUND;
     }
-    return ok && cleanup_self(exe, dir);
+    return ok;
+}
+
+static bool registered_image(WCHAR *exe, WCHAR *dir)
+{
+    WCHAR location[MAX_PATH];
+    DWORD bytes = sizeof location;
+    if (RegGetValueW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, L"InstallLocation",
+                     RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, location, &bytes) != ERROR_SUCCESS)
+        return false;
+    DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (!len || len >= MAX_PATH)
+        return false;
+    lstrcpyW(dir, exe);
+    WCHAR *name = wcsrchr(dir, L'\\');
+    if (!name || lstrcmpiW(name + 1, L"sniplite.exe"))
+        return false;
+    *name = 0;
+    int n = lstrlenW(location);
+    while (n && location[n - 1] == L'\\') location[--n] = 0;
+    return !lstrcmpiW(dir, location);
+}
+
+static void ready_name(DWORD pid, WCHAR *out)
+{
+    wsprintfW(out, L"Local\\SnipLite.Uninstall.Ready.%lu", pid);
+}
+
+/* The worker holds the installation mutex before invoking this preflight.
+ * Release the original CLI image before the worker removes it. */
+static bool release_caller(const WCHAR *arg, const WCHAR *exe)
+{
+    if (!arg || !*arg)
+        return true; /* Windows Settings or direct uninstaller */
+    DWORD pid = 0;
+    while (*arg) {
+        DWORD digit = (DWORD)(*arg++ - L'0');
+        if (digit > 9 || pid > (MAXDWORD - digit) / 10)
+            return false;
+        pid = pid * 10 + digit;
+    }
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    HANDLE caller = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!caller)
+        return GetLastError() == ERROR_INVALID_PARAMETER;
+    WCHAR image[MAX_PATH], name[80];
+    DWORD n = COUNTOF(image);
+    ready_name(pid, name);
+    HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+    bool ok = ready && QueryFullProcessImageNameW(caller, 0, image, &n) && !lstrcmpiW(exe, image) &&
+              SetEvent(ready) && WaitForSingleObject(caller, 30000) == WAIT_OBJECT_0;
+    if (ready) CloseHandle(ready);
+    CloseHandle(caller);
+    return ok;
+}
+
+int uninstall_prepare(const WCHAR *caller)
+{
+    WCHAR exe[MAX_PATH], dir[MAX_PATH];
+    if (!registered_image(exe, dir))
+        return EXIT_FAIL;
+    bool ok = prepare_files(dir, exe) && release_caller(caller, exe);
+    return ok ? EXIT_OK : EXIT_FAIL;
 }
 
 int uninstall_main(bool silent)
 {
-    WCHAR exe[MAX_PATH], dir[MAX_PATH];
-    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    if (!n || n >= MAX_PATH)
+    WCHAR exe[MAX_PATH], dir[MAX_PATH], engine[MAX_PATH], cmd[MAX_PATH + 100], name[80];
+    WCHAR product[39];
+    DWORD size = sizeof product;
+    if (!registered_image(exe, dir) || RegGetValueW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, L"Instance",
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, NULL, product, &size) != ERROR_SUCCESS || lstrlenW(product) != 38)
         return EXIT_FAIL;
-    lstrcpyW(dir, exe);
-    WCHAR *sl = wcsrchr(dir, L'\\');
-    if (!sl)
-        return EXIT_FAIL;
-    *sl = 0;
+    for (int i = 0; i < 38; ++i) {
+        WCHAR c = product[i];
+        if (i == 0 || i == 37 || i == 9 || i == 14 || i == 19 || i == 24) {
+            if (c != (i == 0 ? L'{' : i == 37 ? L'}' : L'-')) return EXIT_FAIL;
+        } else if (!((c >= L'0' && c <= L'9') || ((c | 32) >= L'a' && (c | 32) <= L'f'))) {
+            return EXIT_FAIL;
+        }
+    }
     if (!silent &&
         MessageBoxW(NULL, T(UNINST_CONFIRM), T(UNINST_TITLE), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
         return EXIT_FAIL;
-    HANDLE mutex = install_lock();
-    bool ok = mutex && uninstall_files(dir, exe);
-    if (mutex)
-        install_unlock(mutex);
+    DWORD pid = GetCurrentProcessId();
+    ready_name(pid, name);
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, name);
+    wsprintfW(name, L"Local\\SnipLite.Uninstall.Failed.%lu", pid);
+    HANDLE failed = CreateEventW(NULL, TRUE, FALSE, name);
+    bool ok = false;
+    if (ready && failed && join(engine, dir, UNINSTALL_EXE)) {
+        wsprintfW(cmd, L"\"%s\" /S /CALLERPID=%lu /INSTANCE=%s", engine, pid, product);
+        STARTUPINFOW si = {sizeof si};
+        PROCESS_INFORMATION pi;
+        if (CreateProcessW(engine, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            /* NSIS hands off from the installed image to its own temporary
+             * worker. The first process exiting is not a completion signal. */
+            HANDLE wait[] = {ready, failed};
+            ok = WaitForMultipleObjects(2, wait, FALSE, 90000) == WAIT_OBJECT_0;
+        }
+    }
+    if (ready) CloseHandle(ready);
+    if (failed) CloseHandle(failed);
     if (!ok && !silent)
         MessageBoxW(NULL, T(UNINST_FAILED), T(UNINST_TITLE), MB_OK | MB_ICONERROR);
     return ok ? EXIT_OK : EXIT_FAIL;

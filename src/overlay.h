@@ -12,9 +12,11 @@ typedef struct {
 } OvTiming;
 
 extern uint8_t ov_auto_copy;
+void ov_palette_load(const uint32_t colors[8]);
 bool ov_init(HINSTANCE inst, HWND daemon);
 bool ov_begin(void);      /* start an interactive capture; false if busy or failed */
 bool ov_begin_pick(void); /* the color picker: the same overlay, no selection */
+bool ov_begin_long(void);   /* pick an area, then start scrolling capture */
 bool ov_begin_record(void); /* pick an area, then record it to a video file */
 bool ov_active(void);
 void ov_recover_gdi(DWORD session); /* after a composition failure, keep the selected image */
