@@ -480,6 +480,7 @@ static LRESULT CALLBACK pin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_NCDESTROY: {
+        RemovePropW(h, L"NonRudeHWND");
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         Pin **pp = &P.list;
         while (*pp && *pp != p)
@@ -554,6 +555,7 @@ bool pin_try_add(Img *img, int x, int y, bool at_cursor)
     DwmSetWindowAttribute(hw, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof corner);
     BOOL still = TRUE; /* it is there at once: no opening or closing animation */
     DwmSetWindowAttribute(hw, DWMWA_TRANSITIONS_FORCEDISABLED, &still, sizeof still);
+    SetPropW(hw, L"NonRudeHWND", (HANDLE)1);
     SetWindowPos(hw, P.top_all ? HWND_TOPMOST : HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_NOACTIVATE);
     pin_reveal(p, p->next);
     SetForegroundWindow(hw);
