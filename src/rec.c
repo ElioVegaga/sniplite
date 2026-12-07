@@ -460,6 +460,8 @@ static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, c
 
 static HRESULT rec_open_output(Rec *r, HMONITOR mon, RECT region)
 {
+    if (!r->create_factory || !r->create_device)
+        return E_NOINTERFACE;
     IDXGIFactory1 *factory = NULL;
     HRESULT hr = r->create_factory(&k_iid_factory1, (void **)&factory);
     if (FAILED(hr))
@@ -724,18 +726,8 @@ static HRESULT rec_write(Rec *r, LONGLONG ts, int fps)
 
 /* ---- lifecycle ------------------------------------------------------------------- */
 
-static HRESULT rec_close(Rec *r)
+static void rec_release_display(Rec *r)
 {
-    HRESULT result = S_OK;
-    if (r->writer) {
-        HRESULT hr = IMFSinkWriter_Finalize(r->writer);
-        if (FAILED(hr)) {
-            rec_log(L"finalize", hr);
-            result = hr;
-        }
-        IMFSinkWriter_Release(r->writer);
-        r->writer = NULL;
-    }
     if (r->dupl) {
         IDXGIOutputDuplication_Release(r->dupl);
         r->dupl = NULL;
@@ -752,6 +744,21 @@ static HRESULT rec_close(Rec *r)
         ID3D11Device_Release(r->dev);
         r->dev = NULL;
     }
+}
+
+static HRESULT rec_close(Rec *r)
+{
+    HRESULT result = S_OK;
+    if (r->writer) {
+        HRESULT hr = IMFSinkWriter_Finalize(r->writer);
+        if (FAILED(hr)) {
+            rec_log(L"finalize", hr);
+            result = hr;
+        }
+        IMFSinkWriter_Release(r->writer);
+        r->writer = NULL;
+    }
+    rec_release_display(r);
     mem_free(r->nv12);
     r->nv12 = NULL;
     img_destroy(&r->gdi);
@@ -777,7 +784,7 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, RecOptions optio
     r->mfreadwrite = LoadLibraryExW(L"mfreadwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     r->dxgi = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     r->d3d11 = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!r->ole32 || !r->mfplat || !r->mfreadwrite || !r->dxgi || !r->d3d11)
+    if (!r->ole32 || !r->mfplat || !r->mfreadwrite)
         return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
 
     PFN_CoInitializeEx co_init = (PFN_CoInitializeEx)(void *)GetProcAddress(r->ole32, "CoInitializeEx");
@@ -793,11 +800,12 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, RecOptions optio
     r->create_sample = (PFN_MFCreateSample)(void *)GetProcAddress(r->mfplat, "MFCreateSample");
     r->create_writer =
         (PFN_MFCreateSinkWriterFromURL)(void *)GetProcAddress(r->mfreadwrite, "MFCreateSinkWriterFromURL");
-    r->create_factory = (PFN_CreateDXGIFactory1)(void *)GetProcAddress(r->dxgi, "CreateDXGIFactory1");
-    r->create_device = (PFN_D3D11CreateDevice)(void *)GetProcAddress(r->d3d11, "D3D11CreateDevice");
+    if (r->dxgi)
+        r->create_factory = (PFN_CreateDXGIFactory1)(void *)GetProcAddress(r->dxgi, "CreateDXGIFactory1");
+    if (r->d3d11)
+        r->create_device = (PFN_D3D11CreateDevice)(void *)GetProcAddress(r->d3d11, "D3D11CreateDevice");
     if (!co_init || !r->co_uninit || !mf_start || !r->mf_shutdown || !create_type ||
-        !r->create_memory_buffer || !r->create_sample || !r->create_writer || !r->create_factory ||
-        !r->create_device)
+        !r->create_memory_buffer || !r->create_sample || !r->create_writer)
         return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
 
     HRESULT hr = co_init(NULL, COINIT_MULTITHREADED);
@@ -814,18 +822,8 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, RecOptions optio
     if (SUCCEEDED(hr))
         hr = rec_open_staging(r);
     if (FAILED(hr)) {
-        if (r->dupl) {
-            IDXGIOutputDuplication_Release(r->dupl);
-            r->dupl = NULL;
-        }
-        if (r->ctx) {
-            ID3D11DeviceContext_Release(r->ctx);
-            r->ctx = NULL;
-        }
-        if (r->dev) {
-            ID3D11Device_Release(r->dev);
-            r->dev = NULL;
-        }
+        rec_log(L"DXGI unavailable, trying GDI", hr);
+        rec_release_display(r);
         hr = rec_open_gdi(r, mon, region);
     }
     if (FAILED(hr))
@@ -847,22 +845,7 @@ static HRESULT rec_reopen(Rec *r)
     r->staging_ready = false;
     r->cur.visible = false;
     r->cur.shape.Width = 0;
-    if (r->dupl) {
-        IDXGIOutputDuplication_Release(r->dupl);
-        r->dupl = NULL;
-    }
-    if (r->staging) {
-        ID3D11Texture2D_Release(r->staging);
-        r->staging = NULL;
-    }
-    if (r->ctx) {
-        ID3D11DeviceContext_Release(r->ctx);
-        r->ctx = NULL;
-    }
-    if (r->dev) {
-        ID3D11Device_Release(r->dev);
-        r->dev = NULL;
-    }
+    rec_release_display(r);
     HMONITOR mon = MonitorFromRect(&r->region, MONITOR_DEFAULTTONULL);
     HRESULT hr = mon ? rec_open_output(r, mon, r->region) : E_FAIL;
     if (SUCCEEDED(hr) && (r->out_w != w || r->out_h != h))
