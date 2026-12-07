@@ -11,7 +11,7 @@ static struct {
     int custom[T_LAST + 1];
     int remainder, last_tool, last_pick;
     unsigned wheel_version;
-    bool saved_drag;
+    bool saved_drag, random_mosaic;
     RECT slider;
 } sizes;
 

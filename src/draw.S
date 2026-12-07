@@ -3900,6 +3900,7 @@ ENDF
         .quad .Lic_rect, .Lic_ellipse, .Lic_line, .Lic_arrow, .Lic_pen, .Lic_marker, 0
         .quad .Lic_text, .Lic_number, .Lic_spot, .Lic_lens, .Lic_undo, .Lic_redo, .Lic_pin, .Lic_save
         .quad .Lic_close, .Lic_ok, .Lic_ocr, .Lic_ocrcopy, .Lic_long, .Lic_front, .Lic_back, .Lic_rec, .Lic_more
+        .quad .Lic_random_mosaic
 .Lic_table_end:
         .balign 4
 #include "draw_icons.inc"

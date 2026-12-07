@@ -2305,6 +2305,7 @@ int tb_items(const void *visual, ToolbarItem *items);
 void on_button(int id);
 void refresh(void);
 #include "annotation_size.inc"
+#include "mosaic.inc"
 
 HCURSOR picker_cursor(void)
 {

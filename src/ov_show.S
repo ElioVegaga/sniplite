@@ -2455,6 +2455,11 @@ FUNC begin_draw
         lea rdx, OV(OV_ACT + AN_CUSTOM)
         call size_new
         mov dword ptr OV(OV_ACT + AN_SIZE), eax
+        cmp dword ptr OV(OV_ACT + AN_TOOL), T_MOSAIC
+        jne .Lbd_points
+        call mosaic_new_seed
+        mov dword ptr OV(OV_ACT + AN_MOSAIC_SEED), eax
+.Lbd_points:
         lea rcx, OV(OV_ACT)
         mov rdx, rbx
         call anno_push
@@ -2914,6 +2919,11 @@ FUNC on_button
         test ebx, ebx
         jz .Lob_refresh
 .Lob_text:
+        cmp ebx, B_RANDOM_MOSAIC
+        jne .Lob_size
+        call mosaic_toggle
+        jmp .Lob_refresh
+.Lob_size:
         lea ecx, [rbx - B_SIZE]
         cmp ecx, 2
         ja 88f

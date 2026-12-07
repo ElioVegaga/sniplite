@@ -1765,6 +1765,15 @@ FUNC anno_render
         mov r9d, dword ptr [rbx + AN_SIZE]
         cmp dword ptr [rbx + AN_TOOL], T_LENS
         je 5f
+        mov eax, dword ptr [rbx + AN_MOSAIC_SEED]
+        test eax, eax
+        jz .Lar_pixelate
+        mov rdx, r8                     /* area, block size, seed; no source pixels */
+        mov r8d, r9d
+        mov r9d, eax
+        call d_random_mosaic
+        jmp .Lar_ret
+.Lar_pixelate:
         call d_mosaic
         jmp .Lar_ret
 5:      call d_lens                     /* leaves the RECT as it is: */

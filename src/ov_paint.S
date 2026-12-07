@@ -63,10 +63,12 @@
 #define DIC_RECT 0
 #define DIC_UNDO 11
 #define DIC_MORE 23
+#define DIC_RANDOM_MOSAIC 24
 /* what the property bar holds (VIS_PB_RUNS): runs of buttons */
 #define PB_SIZES 1
 #define PB_COLORS 2
 #define PB_FINE 8
+#define PB_RANDOM 16
 #define PB_ORDER 4                      /* "to the front", "to the back", at the left: an annotation is picked */
 /* The three bytes after Visual.handles hold the fitted bar geometry. */
 #define VIS_BAR_BTN (VIS_HANDLES + 1)
@@ -145,7 +147,7 @@
 /* by tool: the runs of its property bar (a mosaic has no color, a spotlight neither
  * size nor color; the magnifier's sizes are its factors) */
 .Lpb_of: .byte 0, PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS
-         .byte PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES, PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS
+         .byte PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS, PB_RANDOM | PB_FINE | PB_SIZES, PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS
          .byte 0, PB_SIZES | PB_COLORS
         .if . - .Lpb_of - T_COUNT
         .error "one entry per tool"
@@ -193,7 +195,7 @@ ovp_scale_key:
 .Lth:           .space 4                /* bar height */
 .Ltb_buttons:   .space 4
 .Ltb_seps:      .space 4
-.Lpw:           .space 4 * PB_FINE * 2 /* property bar width by what it holds (PB_*); 0: no bar */
+.Lpw:           .space 4 * PB_RANDOM * 2 /* property bar width by PB_* mask */
 .Lmag_w:        .space 4
 .Lmag_h:        .space 4
 /* measured text widths: valid for one font (handle, scale), measuring DC and language */
@@ -396,9 +398,13 @@ SFUNC scale_tab
         .rept SLIDER_UNITS             /* metrics initialization preserves r9 */
         add eax, ecx
         .endr
-91:     mov dword ptr [r8 + rdx*4], eax
+91:     test edx, PB_RANDOM
+        jz .Lst_store_pw
+        add eax, ecx
+.Lst_store_pw:
+        mov dword ptr [r8 + rdx*4], eax
         inc edx
-        cmp edx, PB_FINE * 2
+        cmp edx, PB_RANDOM * 2
         jb 2b
         mov eax, dword ptr Ov(OV_S)
         mov dword ptr [rip + .Lst_key], eax
@@ -938,6 +944,11 @@ SFUNC tip_text
         ENDPROLOG
         cmp ecx, B_FINE
         je size_tip
+        cmp ecx, B_RANDOM_MOSAIC
+        jne .Ltip_standard
+        TR rax, P_RANDOM_MOSAIC
+        ret
+.Ltip_standard:
         cmp ecx,B_LAST
         ja 8f
         lea rax,[rip+toolbar_override]
@@ -1110,6 +1121,9 @@ FUNC tb_items
         imul r10d, r10d, SLIDER_UNITS
         TB_ITEM B_FINE
         movzx r10d, byte ptr [rbx + VIS_BAR_BTN]
+        test al, PB_RANDOM
+        jz 91f
+        TB_ITEM B_RANDOM_MOSAIC
 91:
         movzx edx, byte ptr [rbx + VIS_BAR_SEP]
         add r8d, edx
@@ -1207,6 +1221,12 @@ HFUNC tb_hit, 16
         cmp edx, eax
         jl 93f
         sub edx, eax
+        test r10d, PB_RANDOM
+        jz 92f
+        mov eax, B_RANDOM_MOSAIC
+        cmp edx, r9d
+        jl 9f
+        sub edx, r9d
 92:     movzx eax, byte ptr Ov(OV_VIS + VIS_BAR_SEP)
         sub edx, eax
         js 8f
@@ -1411,7 +1431,11 @@ SFUNC fit_bars
         test r9d, PB_FINE
         jz 91f
         add r14d, SLIDER_UNITS
-91:     mov edi, dword ptr [rip + .Ls4]
+91:     test r9d, PB_RANDOM
+        jz .Lft_padding
+        inc r14d
+.Lft_padding:
+        mov edi, dword ptr [rip + .Ls4]
         mov esi, dword ptr [rip + .Ls9]
 .Lft_try:
         mov r8d, r11d
@@ -1916,6 +1940,12 @@ FUNC place_toolbar
         call size_value
         shl rax, TBKEY_SIZE
         or rsi, rax
+        test byte ptr [rbx + VIS_PB_RUNS], PB_RANDOM
+        jz 91f
+        call mosaic_is_random
+        test al, al
+        jz 91f
+        bts rsi, TBKEY_RANDOM_MOSAIC
 91:     mov qword ptr [rbx + VIS_TB_KEY], rsi
         add rsp, 896
         pop r15
@@ -2260,7 +2290,12 @@ SFUNC item_look
         cmp ecx, eax
         jne 2f
         mov r8d, 1
-2:      xor r9d, r9d                            /* disabled: undo, redo, front, back without their bit, id + 4 */
+2:      cmp ecx, B_RANDOM_MOSAIC
+        jne .Ltb_disabled
+        bt rdx, TBKEY_RANDOM_MOSAIC
+        setc r8b
+.Ltb_disabled:
+        xor r9d, r9d                            /* disabled: undo, redo, front, back without their bit, id + 4 */
         lea eax, [rcx - B_UNDO]
         cmp eax, B_BACK - B_UNDO
         ja 10f
@@ -5022,7 +5057,12 @@ FUNC draw_toolbar
         cmp ebp, eax
         jne 2f
         mov r12d, 1
-2:      xor r13d, r13d                          /* disabled */
+2:      cmp ebp, B_RANDOM_MOSAIC
+        jne .Ldt_disabled
+        bt qword ptr [rsi + VIS_TB_KEY], TBKEY_RANDOM_MOSAIC
+        setc r12b
+.Ldt_disabled:
+        xor r13d, r13d                          /* disabled */
         cmp ebp, B_UNDO
         jne 3f
         cmp dword ptr Ov(OV_NOPS), 0
@@ -5123,7 +5163,12 @@ FUNC draw_toolbar
         jne 17f
         mov edx, DIC_MORE
         jmp 8f
-17:     lea ecx, [rbp - B_UNDO]
+17:     cmp ebp, B_RANDOM_MOSAIC
+        jne .Ldt_cmd
+        mov edx, DIC_RANDOM_MOSAIC
+        jmp 8f
+.Ldt_cmd:
+        lea ecx, [rbp - B_UNDO]
         cmp ecx, B_LAST - B_UNDO
         ja 9f
         cmp ebp, B_OK                           /* a command */

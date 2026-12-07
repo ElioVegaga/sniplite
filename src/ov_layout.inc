@@ -74,6 +74,7 @@
 #define TB_ITEMS                     23    /* entries of kTbOrder, separators included */
 #define B_SIZE                       40
 #define B_FINE                       58
+#define B_RANDOM_MOSAIC              59
 #define SLIDER_UNITS                 3
 #define BAR_ITEM_CAP                 (TB_ITEMS + 14)
 #define B_COLOR                      50
@@ -127,6 +128,7 @@
 #define AN_TEXT                      32
 #define AN_NTEXT                     40
 #define AN_NUM                       44
+#define AN_MOSAIC_SEED               AN_NUM /* mosaic only: zero for ordinary pixelation */
 #define AN_BYTES                     48
 
 /* Op */
@@ -155,6 +157,7 @@
 #define VIS_CRECT                    232
 #define VIS_BYTES                    248
 #define TBKEY_PROP_TOOL              35
+#define TBKEY_RANDOM_MOSAIC          39
 #define TBKEY_SIZE                   48    /* high word: slider value, in source pixels */
 #define TBKEY_FOCUS                  40
 
