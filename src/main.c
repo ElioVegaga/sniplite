@@ -2488,8 +2488,10 @@ void toolbar_apply_position(uint8_t *visual, const RECT *bounds)
     bool has_props = props->right > props->left;
     if (has_props)
         UnionRect(&group, bar, props);
-    int dx = CLAMPI(toolbars.position.x - bar->left, bounds->left - group.left, bounds->right - group.right);
-    int dy = CLAMPI(toolbars.position.y - bar->top, bounds->top - group.top, bounds->bottom - group.bottom);
+    int dx = CLAMPI(toolbars.position.x - bar->left, bounds->left - group.left,
+                    MAXI(bounds->left - group.left, bounds->right - group.right));
+    int dy = CLAMPI(toolbars.position.y - bar->top, bounds->top - group.top,
+                    MAXI(bounds->top - group.top, bounds->bottom - group.bottom));
     OffsetRect(bar, dx, dy);
     if (has_props)
         OffsetRect(props, dx, dy);

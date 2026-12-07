@@ -19,6 +19,7 @@
 /* ---- Windows values ------------------------------------------------------------------ */
 #define W_DWMWA_CLOAK 13
 #define W_HWND_TOPMOST -1
+#define W_HWND_NOTOPMOST -2
 #define W_SWP_SHOW 0x50                 /* SWP_NOACTIVATE | SWP_SHOWWINDOW */
 #define W_SWP_SHRINK 0x94               /* SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW */
 #define W_SW_HIDE 0
@@ -612,6 +613,12 @@ FUNC show_overlay
         mov qword ptr [rsp + 48], W_SWP_SHOW
         mov rcx, qword ptr OV(OV_HWND)
         mov rdx, W_HWND_TOPMOST
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lso_zorder
+        cmp byte ptr [rip + image_edit_topmost], 0
+        jne .Lso_zorder
+        mov rdx, W_HWND_NOTOPMOST
+.Lso_zorder:
         mov r8d, dword ptr OV(OV_SHOT + SHOT_VX)
         mov r9d, dword ptr OV(OV_SHOT + SHOT_VY)
         API SetWindowPos
@@ -657,6 +664,11 @@ FUNC show_overlay
         movsd qword ptr [rsp + SO_T1], xmm0
         lea rcx, OV(OV_VIS)
         call compute_visual
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lso_paint
+        xor ecx, ecx
+        call image_edit_sync_bars
+.Lso_paint:
         call paint_all
 .Lso_uncloak:
         test ebx, ebx
@@ -670,6 +682,10 @@ FUNC show_overlay
 .Lso_visible:
         call now_ms
         movsd qword ptr OV(OV_T_VISIBLE), xmm0
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lso_stage
+        call image_edit_after_show
+.Lso_stage:
         cmp byte ptr OV(OV_PIXELS), 0
         jne 2f
         lea rcx, OV(OV_SHOT)
@@ -760,6 +776,10 @@ FUNC ov_cancel
         mov edx, TIMER_TIP
         API KillTimer
         call release_capture
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lca_hide
+        call image_edit_before_hide
+.Lca_hide:
         mov rcx, qword ptr OV(OV_HWND)  /* hide_overlay() */
         xor edx, edx
         API ShowWindow
@@ -1467,10 +1487,13 @@ FUNC finish
         jz .Lfi_restore
         jmp .Lfi_cancel
 .Lfi_picture:
+        cmp byte ptr [rip + image_edit_live], 0
+        jne 6f
         /* gone from the screen first: nothing is painted until the next message */
         mov rcx, qword ptr OV(OV_HWND)
         xor edx, edx
         API ShowWindow
+6:
         mov ecx, 1
         call text_end
         cmp dword ptr OV(OV_DRAG), DR_DRAW      /* e.g. Ctrl+C mid-drag: keep what is shown */
@@ -1584,6 +1607,13 @@ FUNC finish
         mov eax, dword ptr [rsp + FI_SESSION]
         cmp eax, dword ptr OV(OV_SESSION)
         jne .Lfi_ret
+        mov rcx, qword ptr OV(OV_HWND)
+        API IsWindowVisible
+        test eax, eax
+        jz 7f
+        call refresh
+        jmp .Lfi_ret
+7:
         call show_overlay
         test al, al
         jz .Lfi_cancel
@@ -2277,7 +2307,10 @@ HFUNC cursor_for, 48
         test al, al
         jnz .Lcf_move
         cmp byte ptr [rip + image_editing], 0
-        jne .Lcf_arrow
+        je .Lcf_live_move
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lcf_arrow
+.Lcf_live_move:
         mov rax, qword ptr OV(OV_C_MOVE)
         jmp .Lcf_in
 .Lcf_text:                              /* the text tool: a text not being typed can be dragged */

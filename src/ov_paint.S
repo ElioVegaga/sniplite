@@ -1604,11 +1604,26 @@ FUNC place_toolbar
         lea rcx, [rip + .Lpw]
         mov r15d, dword ptr [rcx + rax*4]       /* pw, 0: no property bar */
         mov esi, dword ptr [rip + .Ls6]         /* gap */
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lpt_gap
+        xor esi, esi                            /* flush against pin edge and between bars */
+.Lpt_gap:
         lea rcx, [rsp + PT_M]
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lpt_mon_corner
+        mov edx, dword ptr Ov(OV_SEL + RC_L)
+        add edx, dword ptr Ov(OV_SEL + RC_R)
+        sar edx, 1
+        mov r8d, dword ptr Ov(OV_SEL + RC_T)
+        add r8d, dword ptr Ov(OV_SEL + RC_B)
+        sar r8d, 1
+        jmp .Lpt_mon_call
+.Lpt_mon_corner:
         mov edx, dword ptr Ov(OV_SEL + RC_R)
         dec edx
         mov r8d, dword ptr Ov(OV_SEL + RC_B)
         dec r8d
+.Lpt_mon_call:
         call mon_rect_at
         mov edx, dword ptr [rsp + PT_M + RC_R]
         sub edx, dword ptr [rsp + PT_M + RC_L]  /* available width */
@@ -1664,14 +1679,18 @@ FUNC place_toolbar
         add edi,dword ptr [rsp+88]
         add edi, esi
 1:
-        mov eax, dword ptr Ov(OV_SEL + RC_R)    /* x = CLAMPI(sel.right - tw, m.left, m.right - tw) */
+        mov eax, dword ptr Ov(OV_SEL + RC_R)    /* x = CLAMPI(sel.right - tw, m.left, MAXI(m.left, m.right - tw)) */
         sub eax, r14d
         mov ecx, dword ptr [rsp + PT_M + RC_L]
         mov edx, dword ptr [rsp + PT_M + RC_R]
         sub edx, r14d
+        cmp edx, ecx
+        cmovl edx, ecx
         CLAMP eax, ecx, edx, r8d
         mov dword ptr [rsp + PT_TMP], eax
         mov eax, dword ptr Ov(OV_SEL + RC_B)
+        cmp eax, dword ptr [rsp + PT_M + RC_T]
+        jl 2f
         add eax, esi
         add eax, edi
         cmp eax, dword ptr [rsp + PT_M + RC_B]
@@ -1682,6 +1701,8 @@ FUNC place_toolbar
         add ecx, esi                            /* py = ty + th + gap */
         jmp 4f
 2:      mov eax, dword ptr Ov(OV_SEL + RC_T)
+        cmp eax, dword ptr [rsp + PT_M + RC_B]
+        jg 3f
         sub eax, esi
         sub eax, edi
         cmp eax, dword ptr [rsp + PT_M + RC_T]
@@ -1693,21 +1714,24 @@ FUNC place_toolbar
         sub ecx, esi
         sub ecx,dword ptr [rsp+88]             /* property row above toolbar */
         jmp 4f
-3:      mov eax, dword ptr [rsp + PT_M + RC_T]  /* inside */
-        add eax, edi
+3:      mov edx, dword ptr [rsp + PT_M + RC_B]  /* inside: max_ty = MAXI(m.top, m.bottom - th) */
+        sub edx, r13d
+        mov r8d, dword ptr [rsp + PT_M + RC_T]
+        cmp edx, r8d
+        cmovl edx, r8d
+        mov ecx, r8d                            /* min_ty = MINI(m.top + total - th, max_ty) */
+        add ecx, edi
+        sub ecx, r13d
+        cmp ecx, edx
+        cmovg ecx, edx
+        mov eax, dword ptr Ov(OV_SEL + RC_B)    /* ty = CLAMPI(sel.bottom - gap - th, min_ty, max_ty) */
+        sub eax, esi
         sub eax, r13d
-        mov ecx, dword ptr Ov(OV_SEL + RC_B)
+        CLAMP eax, ecx, edx, r9d
+        mov ecx, eax                            /* py = CLAMPI(ty - gap - ph_bar, m.top, max_ty) */
         sub ecx, esi
-        sub ecx, r13d
-        cmp eax, ecx
-        cmovl eax, ecx
-        mov ecx, dword ptr [rsp + PT_M + RC_B]
-        sub ecx, r13d
-        cmp eax, ecx
-        cmovg eax, ecx
-        mov ecx, eax
-        sub ecx, esi
-        sub ecx,dword ptr [rsp+88]
+        sub ecx, dword ptr [rsp + 88]
+        CLAMP ecx, r8d, edx, r9d
 4:      mov edx, dword ptr [rsp + PT_TMP]
         mov dword ptr [rbx + VIS_TB + RC_L], edx
         mov dword ptr [rbx + VIS_TB + RC_T], eax
@@ -1717,9 +1741,11 @@ FUNC place_toolbar
         mov dword ptr [rbx + VIS_TB + RC_B], r8d
         test r15d, r15d
         jz .Lpt_tip
-        mov r8d, dword ptr [rsp + PT_M + RC_L]  /* px = CLAMPI(x, m.left, m.right - pw) */
+        mov r8d, dword ptr [rsp + PT_M + RC_L]  /* px = CLAMPI(x, m.left, MAXI(m.left, m.right - pw)) */
         mov r9d, dword ptr [rsp + PT_M + RC_R]
         sub r9d, r15d
+        cmp r9d, r8d
+        cmovl r9d, r8d
         CLAMP edx, r8d, r9d, r10d
         mov dword ptr [rbx + VIS_PB + RC_L], edx
         mov dword ptr [rbx + VIS_PB + RC_T], ecx
@@ -2035,8 +2061,11 @@ FUNC compute_visual
         RCOPY([rbx+VIS_BRIGHT], Ov(OV_SEL))
         cmp byte ptr [rip + image_editing], 0
         sete byte ptr [rbx + VIS_HANDLES]
+        cmp byte ptr [rip + image_edit_live], 0
+        jne .Lcv_nolabel
         mov rcx, rbx
         call place_label
+.Lcv_nolabel:
         mov rcx, rbx
         call place_toolbar
         xorps xmm0, xmm0
@@ -2550,6 +2579,8 @@ HFUNC refresh, 32
         lea rcx, [rsp + RF_N + VIS_MAG]
         call inv_rect
 .Lrf_tb:
+        cmp byte ptr [rip + image_edit_live], 0
+        jne .Lrf_act
         cmp byte ptr [rsp + RF_SCH], 0
         jne .Lrf_tb_all
         mov eax, dword ptr [rsp + RF_N + VIS_HANDLES]
@@ -2640,6 +2671,10 @@ HFUNC refresh, 32
         jb 1b
         mov rax, qword ptr [rsp + RF_N + VIS_BYTES - 8]
         mov qword ptr [rbx + VIS_BYTES - 8], rax
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lrf_ret
+        mov ecx, 1
+        call image_edit_sync_bars
 .Lrf_ret:
         add rsp, 1520
         pop r15
@@ -5515,7 +5550,9 @@ SFUNC paint_rect
         jne 4f
         call draw_magnifier
         jmp 5f
-4:      call draw_toolbar
+4:      cmp byte ptr [rip + image_edit_live], 0
+        jne 5f
+        call draw_toolbar
 5:      test r14d, D_HANDLE                     /* the selection handle, as draw_frame draws it */
         jz 6f
         RCOPY([rsp+PB_TMP], [rsp+PB_B])

@@ -360,6 +360,14 @@ FUNC mon_rect_at
         ALLOC 32
         ENDPROLOG
         mov rbx, rcx
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lmr_pick
+        call image_edit_mon_rect
+        mov rax, rbx
+        add rsp, 32
+        pop rbx
+        ret
+.Lmr_pick:
         cmp byte ptr o(OV_PICK_SMALL), 0
         je .Lmr_tile
         mov eax, dword ptr o(OV_PICK_MON + RC_R)
@@ -761,6 +769,13 @@ ENDF
 HFUNC update_scale, 0
         ALLOC 40
         ENDPROLOG
+        cmp byte ptr [rip + image_edit_live], 0
+        je 2f
+        call image_edit_scale
+        movss dword ptr o(OV_S), xmm0
+        add rsp, 40
+        jmp ensure_ui_font
+2:
         mov edx, dword ptr o(OV_CUR + PT_X)
         mov r8d, dword ptr o(OV_CUR + PT_Y)
         cmp dword ptr o(OV_PHASE), PH_EDIT

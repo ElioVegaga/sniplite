@@ -76,6 +76,7 @@ void pin_top_all(bool on)
         p->top = on;
         pin_layer(p);
     }
+    image_edit_set_topmost(on);
 }
 
 static Pin *pin_of(HWND h) { return (Pin *)GetWindowLongPtrW(h, GWLP_USERDATA); }
@@ -207,6 +208,26 @@ bool pin_replace_image(HWND window, Img *img)
         return true;
     }
     return false;
+}
+
+void pin_restore(HWND window, HWND behind, int dx, int dy)
+{
+    for (Pin *p = P.list; p; p = p->next) {
+        if (p->hwnd != window)
+            continue;
+        if (behind && IsWindow(behind)) {
+            RECT wr = {0};
+            bool move = (dx || dy) && GetWindowRect(window, &wr);
+            SetWindowPos(window, behind, wr.left + dx, wr.top + dy, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | (move ? 0 : SWP_NOMOVE));
+        } else if (dx || dy) {
+            RECT wr;
+            if (GetWindowRect(window, &wr))
+                SetWindowPos(window, NULL, wr.left + dx, wr.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        pin_reveal(p, p->next);
+        return;
+    }
 }
 
 static void pin_menu(Pin *p, POINT at)
@@ -480,6 +501,8 @@ static LRESULT CALLBACK pin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_NCDESTROY: {
+        if (image_edit_pin() == h)
+            image_edit_pin_destroyed(h);
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         Pin **pp = &P.list;
         while (*pp && *pp != p)
@@ -576,6 +599,8 @@ void pin_also_save(int x, int y) /* pin_add puts the newest first */
 
 bool pin_any_visible(void)
 {
+    if (image_edit_pin())
+        return true;
     for (Pin *p = P.list; p; p = p->next)
         if (IsWindowVisible(p->hwnd))
             return true;
@@ -585,6 +610,8 @@ bool pin_any_visible(void)
 void pin_toggle_all(void)
 {
     if (pin_any_visible()) {
+        if (image_edit_pin())
+            ov_cancel();
         for (Pin *p = P.list; p; p = p->next)
             ShowWindow(p->hwnd, SW_HIDE);
     } else if (P.list) {
