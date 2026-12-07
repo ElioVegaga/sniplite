@@ -1,7 +1,6 @@
-/* Settings file and hotkey names.
- * sniplite.ini lives next to the exe and is only written from the preferences window;
- * without it everything uses the defaults. */
+/* Settings file and hotkey names. Without sniplite.ini everything uses the defaults. */
 #include "config.h"
+#include "ini.h"
 #include "lang.h"
 
 static const struct {
@@ -48,6 +47,8 @@ bool hotkey_parse(const WCHAR *s, UINT *mod, UINT *vk)
                 if (*p < L'0' || *p > L'9')
                     return false;
                 n = n * 10 + (*p - L'0');
+                if (n > 24)
+                    return false;
             }
             if (n < 1 || n > 24)
                 return false;
@@ -93,6 +94,34 @@ void hotkey_format(UINT mod, UINT vk, WCHAR *out)
     lstrcatW(out, k);
 }
 
+const Binding builtin_defaults[BK_COUNT] = {
+#define B(action, key, mod, vk, label) {mod, vk},
+#include "bindings.def"
+#undef B
+};
+static const WCHAR *const builtin_keys[BK_COUNT] = {
+#define B(action, key, mod, vk, label) L"bind_" L##key,
+#include "bindings.def"
+#undef B
+};
+
+/* The capture editor owns navigation, mouse gestures and text input. Keep the
+ * editable commands out of those input paths and reserved Windows shortcuts. */
+bool binding_allowed(UINT mod, UINT vk)
+{
+    if (!vk)
+        return mod == 0;
+    if (mod & ~(MOD_SHIFT | MOD_CONTROL | MOD_ALT))
+        return false;
+    if (vk == VK_F10 || (vk == VK_F4 && (mod & MOD_ALT)))
+        return false;
+    if (vk >= VK_F1 && vk <= VK_F24)
+        return true;
+    if (!mod)
+        return vk >= 'A' && vk <= 'Z' && vk != 'W' && vk != 'A' && vk != 'S' && vk != 'D';
+    return (mod & (MOD_CONTROL | MOD_ALT)) && ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'));
+}
+
 void config_defaults(Config *c)
 {
     memset(c, 0, sizeof *c);
@@ -102,20 +131,20 @@ void config_defaults(Config *c)
     hotkey_parse(L"Shift+F3", &c->mod[HK_TOGGLE], &c->vk[HK_TOGGLE]);
     hotkey_parse(L"F4", &c->mod[HK_OCR], &c->vk[HK_OCR]);
     hotkey_parse(L"Shift+F4", &c->mod[HK_OCRCOPY], &c->vk[HK_OCRCOPY]);
+    memcpy(c->builtin, builtin_defaults, sizeof c->builtin);
     c->tray = true;
     c->pin_top = true;
     c->pin_text = true;
     c->auto_update = true;
     c->exit_ask = true;
     c->color_hex = true;
-    c->cross_color = 0x00D6F5;
 }
 
 void config_path(WCHAR *out, int cap) { ini_path(out, cap); }
 
 static const WCHAR *kHkKeys[HK_COUNT] = {NULL,           L"hotkey",        L"copy_hotkey",   L"quick_hotkey",
                                          L"pin_hotkey",   L"toggle_hotkey", L"pick_hotkey",   L"record_hotkey",
-                                         L"ocr_hotkey",   L"ocr_copy_hotkey"};
+                                         L"ocr_hotkey",   L"ocr_copy_hotkey", L"window_hotkey"};
 static const WCHAR *kThemes[] = {L"auto", L"light", L"dark"}; /* by THEME_* */
 static const WCHAR *kDetects[] = {L"controls", L"windows", L"elements"}; /* by DETECT_* */
 /* the file names: two or more of y M d H m s in a row stand for that part of the time */
@@ -176,217 +205,257 @@ int name_format(int name, const SYSTEMTIME *t, const WCHAR *app, WCHAR *out)
     return (int)(o - out);
 }
 
-/* The file's text and a 0 after it (mem_alloc gives zeros); NULL or empty when it cannot be read. */
-static char *ini_text(const WCHAR *path)
-{
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE)
-        return NULL;
-    DWORD size = GetFileSize(f, NULL), n = 0;
-    char *text = size < 1 << 20 ? mem_alloc(size + 1) : NULL;
-    if (text && !ReadFile(f, text, size, &n, NULL))
-        text[0] = 0;
-    CloseHandle(f);
-    return text;
-}
 
-/* A value that may be any text (a folder's name). The file is UTF-8, which the profile
- * functions read as the ANSI code page: fine for the keys and values in ASCII, not for this. */
-static void ini_utf8(const char *text, const char *key, WCHAR *out, int cap)
+enum { KEY_BOOL, KEY_WORD_BOOL, KEY_NONZERO, KEY_CHOICE, KEY_TEXT };
+typedef struct {
+    const WCHAR *name;
+    size_t offset;
+    int kind, count;
+    const WCHAR *const *words;
+} ConfigKey;
+
+static const WCHAR *const kRecordingFormats[REC_FORMAT_COUNT] = {L"mp4", L"wmv"};
+static const WCHAR *kCapture[] = {L"dxgi", L"gdi"};
+#define WIDEN_(value) L##value
+#define WIDEN(value) WIDEN_(value)
+#define FLAG(field) {WIDEN(#field), offsetof(Config, field), KEY_BOOL, 0, NULL}
+#define CHOICE(field, key, list) {L##key, offsetof(Config, field), KEY_CHOICE, COUNTOF(list), list}
+#define DIR(field) {WIDEN(#field), offsetof(Config, field), KEY_TEXT, COUNTOF(((Config *)0)->field), NULL}
+static const ConfigKey kSettings[] = {
+    FLAG(block_fullscreen),
+    DIR(block_apps),
+    {L"capture", offsetof(Config, gdi), KEY_WORD_BOOL, COUNTOF(kCapture), kCapture},
+    FLAG(tray),
+    FLAG(auto_update),
+    FLAG(pin_top),
+    FLAG(pin_text),
+    FLAG(exit_ask),
+    CHOICE(rec_format, "rec_format", kRecordingFormats),
+    CHOICE(theme, "theme", kThemes),
+    CHOICE(detect, "detect", kDetects),
+    FLAG(also_save),
+    FLAG(color_hex),
+    FLAG(picker_live),
+    CHOICE(name, "file_name", kNames),
+    FLAG(app_name),
+    {L"app_title", offsetof(Config, app_title), KEY_NONZERO, 0, NULL},
+    FLAG(open_capture),
+    DIR(save_dir),
+    DIR(rec_dir),
+    DIR(rec_previous),
+    DIR(last_dir),
+};
+_Static_assert(COUNTOF(kSettings) <= 32, "setting presence bitset");
+#undef FLAG
+#undef CHOICE
+#undef DIR
+#undef WIDEN
+#undef WIDEN_
+
+/* The profile API accepted signed decimal and 0x-prefixed numbers, including a trailing comment.
+ * A missing or empty value uses the default. A non-numeric value is zero. */
+static bool nonzero(const WCHAR *v)
 {
-    out[0] = 0;
-    int klen = lstrlenA(key);
-    for (const char *p = text; p && *p;) {
-        const char *end = p;
-        while (*end && *end != '\n')
-            end++;
-        const char *next = *end ? end + 1 : end, *v = p + klen;
-        while (end > p && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
-            end--;
-        if (end - p > klen && CompareStringA(LOCALE_INVARIANT, NORM_IGNORECASE, p, klen, key, klen) == CSTR_EQUAL) {
-            while (v < end && (*v == ' ' || *v == '\t'))
-                v++;
-            if (v < end && *v == '=') {
-                for (v++; v < end && (*v == ' ' || *v == '\t'); v++) {
-                }
-                int w = MultiByteToWideChar(CP_UTF8, 0, v, (int)(end - v), out, cap - 1);
-                out[w > 0 ? w : 0] = 0;
-            }
-        }
-        p = next;
+    if (*v == L'+' || *v == L'-')
+        v++;
+    unsigned base = 10;
+    if (v[0] == L'0' && (v[1] == L'x' || v[1] == L'X'))
+        base = 16, v += 2;
+    unsigned num = 0;
+    for (;; v++) {
+        unsigned digit;
+        if (*v >= L'0' && *v <= L'9')
+            digit = (unsigned)(*v - L'0');
+        else if (*v >= L'a' && *v <= L'f')
+            digit = (unsigned)(*v - L'a' + 10);
+        else if (*v >= L'A' && *v <= L'F')
+            digit = (unsigned)(*v - L'A' + 10);
+        else
+            break;
+        if (digit >= base)
+            break;
+        num = num * base + digit;
     }
+    return num != 0;
 }
 
-/* which of the n words of k the setting key holds: the first when it is none of them */
-static int ini_pick(const WCHAR *path, const WCHAR *key, const WCHAR *const *k, int n)
+static void read_setting(Config *c, const ConfigKey *key, const IniEntry *entry)
 {
+    void *field = (char *)c + key->offset;
+    if (key->kind == KEY_TEXT) {
+        ini_value(entry, field, key->count);
+        return;
+    }
     WCHAR v[64];
-    GetPrivateProfileStringW(L"sniplite", key, k[0], v, COUNTOF(v), path);
-    for (int i = n - 1; i > 0; i--)
-        if (arg_eq(v, k[i]))
-            return i;
-    return 0;
-}
-
-static int hex_value(WCHAR c)
-{
-    if (c >= L'0' && c <= L'9')
-        return c - L'0';
-    if (c >= L'a' && c <= L'f')
-        return c - L'a' + 10;
-    if (c >= L'A' && c <= L'F')
-        return c - L'A' + 10;
-    return -1;
-}
-
-/* RRGGBB, with an optional # or 0x in front. Anything else keeps the default. */
-static uint32_t color_value(const WCHAR *s, uint32_t dflt)
-{
-    while (*s == L' ' || *s == L'\t')
-        s++;
-    if (*s == L'#')
-        s++;
-    else if (s[0] == L'0' && (s[1] == L'x' || s[1] == L'X'))
-        s += 2;
-    uint32_t v = 0;
-    int n = 0;
-    for (; n < 6 && s[n]; n++) {
-        int d = hex_value(s[n]);
-        if (d < 0)
-            return dflt;
-        v = (v << 4) | (uint32_t)d;
+    if (!ini_value(entry, v, COUNTOF(v)) || !v[0])
+        return;
+    switch (key->kind) {
+    case KEY_BOOL:
+        *(bool *)field = nonzero(v);
+        break;
+    case KEY_NONZERO:
+        *(int *)field = nonzero(v);
+        break;
+    case KEY_WORD_BOOL:
+        *(bool *)field = arg_eq(v, key->words[1]);
+        break;
+    case KEY_CHOICE:
+        for (int i = 1; i < key->count; i++)
+            if (arg_eq(v, key->words[i])) {
+                *(int *)field = i;
+                break;
+            }
+        break;
     }
-    if (n != 6 || (s[6] && s[6] != L' ' && s[6] != L'\t'))
-        return dflt;
-    return v;
 }
 
 bool config_load(Config *c)
 {
     config_defaults(c);
     WCHAR path[MAX_PATH];
-    config_path(path, MAX_PATH);
-    if (!path[0] || GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
+    config_path(path, COUNTOF(path));
+    Ini ini;
+    if (!ini_read(path, &ini))
         return false;
-    WCHAR v[64];
-    for (int id = 1; id < HK_COUNT; id++) {
-        UINT mod, vk;
-        GetPrivateProfileStringW(L"sniplite", kHkKeys[id], L"\x1F", v, COUNTOF(v), path);
-        if (v[0] != 0x1F && hotkey_parse(v, &mod, &vk)) { /* a bad value keeps the default */
-            c->mod[id] = mod;
-            c->vk[id] = vk;
+    IniCursor cursor = ini_section(&ini);
+    IniEntry entry, quick = {0};
+    unsigned seen_keys = 0, seen_settings = 0;
+    unsigned seen_builtin = 0;
+    bool save_dir_found = false;
+    while (ini_next(&cursor, &entry)) {
+        for (int i = 0; i < BK_COUNT; i++) {
+            unsigned bit = 1u << i;
+            if ((seen_builtin & bit) || !ini_key_is(&entry, builtin_keys[i]))
+                continue;
+            seen_builtin |= bit;
+            WCHAR v[64];
+            Binding b;
+            if (ini_value(&entry, v, COUNTOF(v)) && hotkey_parse(v, &b.mod, &b.vk) && binding_allowed(b.mod, b.vk))
+                c->builtin[i] = b;
+            break;
         }
+        for (int id = 1; id < HK_COUNT; id++) {
+            unsigned bit = 1u << id;
+            if ((seen_keys & bit) || !ini_key_is(&entry, kHkKeys[id]))
+                continue;
+            seen_keys |= bit;
+            UINT mod, vk;
+            WCHAR v[64];
+            if (ini_value(&entry, v, COUNTOF(v)) && hotkey_parse(v, &mod, &vk)) {
+                c->mod[id] = mod;
+                c->vk[id] = vk;
+            }
+            break;
+        }
+        for (int i = 0; i < COUNTOF(kSettings); i++) {
+            unsigned bit = 1u << i;
+            const ConfigKey *key = kSettings + i;
+            if ((seen_settings & bit) || !ini_key_is(&entry, key->name))
+                continue;
+            seen_settings |= bit;
+            read_setting(c, key, &entry);
+            if (key->offset == offsetof(Config, save_dir))
+                save_dir_found = true;
+            break;
+        }
+        if (!quick.key && ini_key_is(&entry, L"quick_dir"))
+            quick = entry;
     }
-    GetPrivateProfileStringW(L"sniplite", L"capture", L"dxgi", v, COUNTOF(v), path);
-    c->gdi = arg_eq(v, L"gdi");
-    c->tray = GetPrivateProfileIntW(L"sniplite", L"tray", 1, path) != 0;
-    c->pin_top = GetPrivateProfileIntW(L"sniplite", L"pin_top", 1, path) != 0;
-    c->pin_text = GetPrivateProfileIntW(L"sniplite", L"pin_text", 1, path) != 0;
-    c->auto_update = GetPrivateProfileIntW(L"sniplite", L"auto_update", 1, path) != 0;
-    c->exit_ask = GetPrivateProfileIntW(L"sniplite", L"exit_ask", 1, path) != 0;
-    c->also_save = GetPrivateProfileIntW(L"sniplite", L"also_save", 0, path) != 0;
-    c->color_hex = GetPrivateProfileIntW(L"sniplite", L"color_hex", 1, path) != 0;
-    GetPrivateProfileStringW(L"sniplite", L"cross_color", L"00D6F5", v, COUNTOF(v), path);
-    c->cross_color = color_value(v, 0x00D6F5);
-    c->block_fullscreen = GetPrivateProfileIntW(L"sniplite", L"block_fullscreen", 0, path) != 0;
-    c->theme = ini_pick(path, L"theme", kThemes, COUNTOF(kThemes));
-    c->detect = ini_pick(path, L"detect", kDetects, COUNTOF(kDetects));
-    c->name = ini_pick(path, L"file_name", kNames, NAME_COUNT);
-    c->app_name = GetPrivateProfileIntW(L"sniplite", L"app_name", 0, path) != 0;
-    c->app_title = GetPrivateProfileIntW(L"sniplite", L"app_title", 0, path) != 0;
-    c->open_capture = GetPrivateProfileIntW(L"sniplite", L"open_capture", 0, path) != 0;
-    char *text = ini_text(path);
-    ini_utf8(text, "save_dir", c->save_dir, COUNTOF(c->save_dir));
-    if (!c->save_dir[0]) /* as 1.4 called it */
-        ini_utf8(text, "quick_dir", c->save_dir, COUNTOF(c->save_dir));
-    ini_utf8(text, "rec_dir", c->rec_dir, COUNTOF(c->rec_dir));
-    ini_utf8(text, "block_apps", c->block_apps, COUNTOF(c->block_apps));
-    ini_utf8(text, "last_dir", c->last_dir, COUNTOF(c->last_dir));
-    mem_free(text);
+    /* The original key was quick_dir. An explicit blank save_dir now means Desktop. */
+    if (!save_dir_found && quick.key)
+        ini_value(&quick, c->save_dir, COUNTOF(c->save_dir));
+    ini_free(&ini);
     return true;
 }
 
-bool config_save(const Config *c)
+static bool setting_matches(const ConfigKey *key, const void *a, const void *b)
 {
-    WCHAR path[MAX_PATH];
-    config_path(path, MAX_PATH);
-    if (!path[0])
+    if (key->kind == KEY_TEXT)
+        return !wcsncmp(a, b, (size_t)key->count);
+    if (key->kind == KEY_BOOL || key->kind == KEY_WORD_BOOL)
+        return *(const bool *)a == *(const bool *)b;
+    return *(const int *)a == *(const int *)b;
+}
+
+static const WCHAR *setting_text(const ConfigKey *key, const void *field)
+{
+    switch (key->kind) {
+    case KEY_BOOL:
+        return *(const bool *)field ? L"1" : L"0";
+    case KEY_WORD_BOOL:
+        return key->words[*(const bool *)field];
+    case KEY_NONZERO:
+        return *(const int *)field ? L"1" : L"0";
+    case KEY_CHOICE: {
+        int i = *(const int *)field;
+        return key->words[i >= 0 && i < key->count ? i : 0];
+    }
+    default:
+        return field;
+    }
+}
+
+static bool save_edits(const IniEdit *edits, int n, bool create_only)
+{
+    if (!n)
+        return true;
+    WCHAR path[MAX_PATH], header[1024];
+    config_path(path, COUNTOF(path));
+    int first = lstrlenW(T(INI_1)), second = lstrlenW(T(INI_2)), third = lstrlenW(T(INI_3));
+    if (first + second + third >= COUNTOF(header))
         return false;
-    Str s = {0};
-    str_add(&s, T(INI_1));
-    str_add(&s, T(INI_2));
-    str_add(&s, T(INI_3));
-    str_add(&s, L"[sniplite]\r\n");
+    memcpy(header, T(INI_1), (size_t)first * sizeof(WCHAR));
+    memcpy(header + first, T(INI_2), (size_t)second * sizeof(WCHAR));
+    memcpy(header + first + second, T(INI_3), ((size_t)third + 1) * sizeof(WCHAR));
+    return ini_update(path, header, edits, n, create_only);
+}
+
+static bool save_fields(const Config *before, const Config *after, int language, bool create_only)
+{
+    IniEdit edits[BK_COUNT + HK_COUNT - 1 + COUNTOF(kSettings) + 1];
+    WCHAR shortcuts[HK_COUNT][40], commands[BK_COUNT][40];
+    int n = 0;
+    for (int i = 0; i < BK_COUNT; i++) {
+        Binding b = after->builtin[i], old = before ? before->builtin[i] : builtin_defaults[i];
+        if (b.mod == old.mod && b.vk == old.vk)
+            continue;
+        hotkey_format(b.mod, b.vk, commands[i]);
+        edits[n++] = (IniEdit){builtin_keys[i], commands[i]};
+    }
     for (int id = 1; id < HK_COUNT; id++) {
-        WCHAR k[40];
-        hotkey_format(c->mod[id], c->vk[id], k);
-        str_addf(&s, L"%s=%s\r\n", kHkKeys[id], k);
+        if (before && before->mod[id] == after->mod[id] && before->vk[id] == after->vk[id])
+            continue;
+        hotkey_format(after->mod[id], after->vk[id], shortcuts[id]);
+        edits[n++] = (IniEdit){kHkKeys[id], shortcuts[id]};
     }
-    str_addf(&s, L"block_fullscreen=%d\r\nblock_apps=%s\r\n", c->block_fullscreen ? 1 : 0, c->block_apps);
-    str_addf(&s, L"capture=%s\r\ntray=%d\r\nauto_update=%d\r\npin_top=%d\r\npin_text=%d\r\n", c->gdi ? L"gdi" : L"dxgi",
-             c->tray ? 1 : 0, c->auto_update ? 1 : 0, c->pin_top ? 1 : 0, c->pin_text ? 1 : 0);
-    WCHAR cross[16];
-    wsprintfW(cross, L"%06X", (unsigned)c->cross_color);
-    str_addf(&s,
-             L"exit_ask=%d\r\ntheme=%s\r\ndetect=%s\r\nalso_save=%d\r\ncolor_hex=%d\r\ncross_color=%s\r\n"
-             L"file_name=%s\r\napp_name=%d\r\napp_title=%d\r\nopen_capture=%d\r\nsave_dir=",
-             c->exit_ask ? 1 : 0, kThemes[c->theme], kDetects[c->detect], c->also_save ? 1 : 0, c->color_hex ? 1 : 0,
-             cross, kNames[c->name], c->app_name ? 1 : 0, c->app_title ? 1 : 0, c->open_capture ? 1 : 0);
-    str_add(&s, c->save_dir); /* by itself: str_addf stops at 1024 characters */
-    str_add(&s, L"\r\nrec_dir=");
-    str_add(&s, c->rec_dir);
-    str_add(&s, L"\r\nlast_dir=");
-    str_add(&s, c->last_dir);
-    str_add(&s, L"\r\n");
-    if (lang_choice() != LG_AUTO) /* kept by lang.c; without the line the language follows Windows */
-        str_addf(&s, L"lang=%s\r\n", lang_code(lang_choice()));
-    /* UTF-8 without BOM: Notepad shows the comments, and the ASCII keys/values
-     * read back fine through GetPrivateProfileString. */
-    int n = WideCharToMultiByte(CP_UTF8, 0, s.p, s.n, NULL, 0, NULL, NULL);
-    char *b = n > 0 ? mem_alloc((size_t)n) : NULL;
-    bool ok = false;
-    if (b) {
-        WideCharToMultiByte(CP_UTF8, 0, s.p, s.n, b, n, NULL, NULL);
-        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        DWORD w = 0;
-        if (f != INVALID_HANDLE_VALUE) {
-            ok = WriteFile(f, b, (DWORD)n, &w, NULL) && w == (DWORD)n;
-            CloseHandle(f);
-        }
-        mem_free(b);
+    for (int i = 0; i < COUNTOF(kSettings); i++) {
+        const ConfigKey *key = kSettings + i;
+        const void *field = (const char *)after + key->offset;
+        if (!before || !setting_matches(key, (const char *)before + key->offset, field))
+            edits[n++] = (IniEdit){key->name, setting_text(key, field)};
     }
-    str_free(&s);
-    return ok;
+    if (language >= LG_AUTO && language < LG_COUNT)
+        edits[n++] = (IniEdit){L"lang", language == LG_AUTO ? L"auto" : lang_code(language)};
+    return save_edits(edits, n, create_only);
 }
 
-void config_set_pin_top(bool on)
+bool config_save_changes(const Config *before, const Config *after, int language)
 {
-    Config c;
-    config_load(&c); /* what the file says, not what a command line changed for this run */
-    c.pin_top = on;
-    config_save(&c);
+    return save_fields(before, after, language, false);
 }
 
-void config_set_exit_ask(bool on)
+bool config_create(const Config *defaults)
 {
-    Config c;
-    config_load(&c);
-    c.exit_ask = on;
-    config_save(&c);
+    return save_fields(NULL, defaults, CONFIG_KEEP_LANGUAGE, true);
 }
 
-void config_set_color_hex(bool on)
+static bool save_one(const WCHAR *key, const WCHAR *value)
 {
-    Config c;
-    config_load(&c);
-    c.color_hex = on;
-    config_save(&c);
+    IniEdit edit = {key, value};
+    return save_edits(&edit, 1, false);
 }
 
-void config_set_last_dir(const WCHAR *dir)
-{
-    Config c;
-    config_load(&c);
-    lstrcpynW(c.last_dir, dir, COUNTOF(c.last_dir));
-    config_save(&c);
-}
+bool config_set_pin_top(bool on) { return save_one(L"pin_top", on ? L"1" : L"0"); }
+bool config_set_exit_ask(bool on) { return save_one(L"exit_ask", on ? L"1" : L"0"); }
+bool config_set_color_hex(bool on) { return save_one(L"color_hex", on ? L"1" : L"0"); }
+bool config_set_last_dir(const WCHAR *dir) { return wcslen(dir) < MAX_PATH && save_one(L"last_dir", dir); }

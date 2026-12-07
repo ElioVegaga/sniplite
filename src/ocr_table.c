@@ -120,6 +120,9 @@ static bool wide_char(WCHAR c) { return c >= 0x2E80; } /* written without spaces
 
 bool ocr_table(const OcrOut *o, const uint32_t *px, int stride, int w, int h, Str *s)
 {
+    s->n = 0;
+    if (s->p)
+        s->p[0] = 0;
     int n = o->n, cut[MAX_COLS];
     if (n < 4)
         return false;
@@ -142,7 +145,7 @@ bool ocr_table(const OcrOut *o, const uint32_t *px, int stride, int w, int h, St
     }
     x0 = CLAMPI(x0, 0, w), x1 = CLAMPI(x1, x0, w);
     int need = MAXI((x1 - x0) * 6 / 10, 32);
-    int nrule = px ? find_rules(px, stride, h, x0, x1, need, rule) : 0;
+    int nrule = px && stride >= w && w > 0 && h > 0 ? find_rules(px, stride, h, x0, x1, need, rule) : 0;
     /* A band between two rules is one row of a grid. Above the first rule and below
      * the last there is no telling (a title, a table with one rule under its head). */
     int closed = 0, inside = 0, last = -1;
@@ -162,7 +165,9 @@ bool ocr_table(const OcrOut *o, const uint32_t *px, int stride, int w, int h, St
         }
         i = j;
     }
-    bool grid = closed >= 3 && closed * 2 >= inside;
+    /* A header plus one body row can already provide two closed bands. One
+     * ruled band alone cannot distinguish a grid from a heading or underline. */
+    bool grid = closed >= 2 && closed * 2 >= inside;
     for (int r = 0, t = -1, band = -1; r < rows; r++) { /* number the table's rows */
         if (!grid || trow[r] < 0 || trow[r] != band)
             t++;
@@ -180,13 +185,13 @@ bool ocr_table(const OcrOut *o, const uint32_t *px, int stride, int w, int h, St
                     used++;
                     lastcol = c;
                 }
-            if (total)
-                str_addn(s, L"\r\n", 2);
+            if (total && !ocr_text_append(s, L"\r\n", 2))
+                goto done;
             for (int c = 0; c <= lastcol; c++) {
-                if (c)
-                    str_addn(s, L"\t", 1);
-                if (cell[c].n)
-                    str_addn(s, cell[c].p, cell[c].n);
+                if (c && !ocr_text_append(s, L"\t", 1))
+                    goto done;
+                if (cell[c].n && !ocr_text_append(s, cell[c].p, cell[c].n))
+                    goto done;
                 cell[c].n = 0;
             }
             full += used >= 2;
@@ -202,9 +207,10 @@ bool ocr_table(const OcrOut *o, const uint32_t *px, int stride, int w, int h, St
             col++;
         Str *c = &cell[col];
         const WCHAR *t = o->chars.p + ln->text;
-        if (c->n && !(wide_char(c->p[c->n - 1]) && wide_char(t[0])))
-            str_addn(c, L" ", 1);
-        str_addn(c, t, ln->len);
+        if (c->n && !(wide_char(c->p[c->n - 1]) && wide_char(t[0])) && !ocr_text_append(c, L" ", 1))
+            goto done;
+        if (!ocr_text_append(c, t, ln->len))
+            goto done;
     }
     table = full >= 2 && full * 5 >= total * 2;
 done:

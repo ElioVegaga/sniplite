@@ -1,0 +1,36 @@
+X(P_PICKER, "取色器", "取色器", "Color picker", "スポイト", "색상 추출", "Pipette", "Farbpipette", "Cuentagotas")
+X(P_RECORD, "录屏", "錄影", "Recording", "画面録画", "화면 녹화", "Enregistrement", "Aufnahme vidéo", "Grabación")
+X(P_FORMAT, "复制格式", "複製格式", "Copy format", "コピー形式", "복사 형식", "Format de copie", "Kopierformat", "Formato de copia")
+X(P_FOLLOW, "跟随截图保存位置", "跟隨截圖儲存位置", "Use the screenshot folder", "スクリーンショットと同じ場所", "스크린샷 폴더 사용", "Utiliser le dossier des captures", "Screenshot-Ordner verwenden", "Usar la carpeta de capturas")
+X(P_CUSTOM, "使用单独的文件夹", "使用獨立的資料夾", "Use a separate folder", "別のフォルダーを使用", "별도 폴더 사용", "Utiliser un dossier distinct", "Eigenen Ordner verwenden", "Usar una carpeta distinta")
+X(P_RECORD_FORMAT, "录制格式", "錄影格式", "Recording format", "録画形式", "녹화 형식", "Format vidéo", "Videoformat", "Formato de vídeo")
+X(P_GLOBAL, "全局快捷键", "全域快速鍵", "Global shortcuts", "グローバルショートカット", "전역 단축키", "Raccourcis globaux", "Globale Tastenkürzel", "Atajos globales")
+X(P_BUILTIN, "内置快捷键", "內建快速鍵", "Built-in shortcuts", "内蔵ショートカット", "내장 단축키", "Raccourcis intégrés", "Integrierte Tastenkürzel", "Atajos integrados")
+X(P_BUILTIN_HINT, "在截图和编辑选区时生效。按 Backspace 清除，Esc 取消。", "在截圖與編輯選區時生效。Backspace 清除，Esc 取消。", "Active while capturing or editing. Backspace clears. Esc cancels.", "キャプチャ・編集時に有効。Backspace で解除、Esc で取消。", "캡처 편집 중 적용됩니다. Backspace로 해제, Esc로 취소합니다.", "Actifs pendant la capture ou l’édition. Retour arrière efface, Échap annule.", "Bei Aufnahme und Bearbeitung aktiv. Rücktaste löscht, Esc bricht ab.", "Activos al capturar o editar. Retroceso borra. Esc cancela.")
+X(P_CONFLICT, "这个组合已被其他操作使用。", "這個組合已被其他操作使用。", "Another action uses this shortcut.", "他の操作で使用中です。", "다른 작업에서 사용 중입니다.", "Ce raccourci est déjà utilisé.", "Dieses Kürzel ist bereits belegt.", "Otro comando usa este atajo.")
+X(P_INVALID_KEY, "此按键保留给导航或系统。请换一个字母、功能键或 Ctrl / Alt 组合。", "此按鍵保留給導覽或系統。請換一個字母、功能鍵或 Ctrl / Alt 組合。", "This key is reserved. Try another letter, function key or Ctrl / Alt combination.", "このキーは予約されています。別の英字、ファンクションキー、Ctrl / Alt の組み合わせを選んでください。", "예약된 키입니다. 다른 문자, 기능 키 또는 Ctrl / Alt 조합을 사용하세요.", "Touche réservée. Essayez une autre lettre, une touche de fonction ou une combinaison Ctrl / Alt.", "Diese Taste ist reserviert. Anderen Buchstaben, Funktionstaste oder Kombination mit Strg / Alt wählen.", "Tecla reservada. Pruebe otra letra, tecla de función o combinación con Ctrl / Alt.")
+X(P_PATH_INVALID, "请输入已有文件夹的完整路径。", "請輸入現有資料夾的完整路徑。", "Enter the full path of an existing folder.", "既存フォルダーのフルパスを入力してください。", "기존 폴더의 전체 경로를 입력하세요.", "Saisissez le chemin complet d’un dossier existant.", "Vollständigen Pfad eines vorhandenen Ordners eingeben.", "Introduzca la ruta completa de una carpeta existente.")
+X(P_APPLY, "应用", "套用", "Apply", "適用", "적용", "Appliquer", "Übernehmen", "Aplicar")
+X(P_PICK_HINT, "单击复制颜色，Esc 退出。", "點一下複製顏色，Esc 離開。", "Click to copy a color. Esc exits.", "クリックで色をコピー、Esc で終了。", "클릭하여 색상을 복사하고 Esc로 종료합니다.", "Cliquez pour copier. Échap pour quitter.", "Klicken kopiert die Farbe. Esc beendet.", "Clic para copiar el color. Esc para salir.")
+X(P_COPIED, "已复制", "已複製", "Copied", "コピーしました", "복사됨", "Copié", "Kopiert", "Copiado")
+X(P_APPS_HINT, "输入程序文件名，多个程序用竖线分隔。", "輸入程式檔名，多個程式以直線分隔。", "Separate program names with a vertical bar.", "プログラム名を縦線で区切ります。", "프로그램 이름을 세로선으로 구분하세요.", "Séparez les noms par une barre verticale.", "Programmnamen mit einem senkrechten Strich trennen.", "Separe los nombres con una barra vertical.")
+X(ACT_REDO_LABEL, "重做", "重做", "Redo", "やり直す", "다시 실행", "Rétablir", "Wiederholen", "Rehacer")
+X(ACT_MONITOR_LABEL, "选择当前屏幕", "選取目前螢幕", "Select current screen", "現在の画面を選択", "현재 화면 선택", "Sélectionner l’écran", "Aktuellen Bildschirm auswählen", "Seleccionar pantalla")
+X(P_INTERFACE, "外观", "外觀", "Appearance", "外観", "모양", "Apparence", "Darstellung", "Apariencia")
+X(P_GESTURES, "固定操作与鼠标手势", "固定操作與滑鼠手勢", "Navigation and mouse gestures", "基本操作とマウス操作", "탐색 및 마우스 조작", "Navigation et gestes", "Navigation und Mausgesten", "Navegación y gestos")
+X(P_SAVED, "已保存", "已儲存", "Saved", "保存しました", "저장됨", "Enregistré", "Gespeichert", "Guardado")
+
+X(P_PICK_LIVE,"实时采样（远程桌面建议关闭）","即時取樣（遠端桌面建議關閉）","Sample live pixels (turn off for remote desktop)","ライブ取得（リモート時はオフ）","실시간 샘플링 (원격 연결 시 끄기)","Échantillonnage en direct (désactiver à distance)","Live-Abtastung (für Fernzugriff ausschalten)","Muestreo en vivo (desactivar en escritorio remoto)")
+X(P_PICK_SHORT,"单击复制 / Esc 退出","點一下複製 / Esc 離開","Click to copy / Esc to exit","クリックでコピー / Esc で終了","클릭하여 복사 / Esc 종료","Clic pour copier / Échap quitte","Klick kopiert / Esc beendet","Clic para copiar / Esc para salir")
+
+X(P_RECORD_KEYS,"设置录屏快捷键","設定錄影快速鍵","Set recording shortcut","録画ショートカットを設定","녹화 단축키 설정","Raccourci d’enregistrement","Aufnahmekürzel festlegen","Configurar atajo de grabación")
+X(P_PICK_KEYS,"设置取色快捷键","設定取色快速鍵","Set picker shortcut","スポイトのショートカットを設定","색상 추출 단축키 설정","Raccourci de la pipette","Pipettenkürzel festlegen","Configurar atajo de cuentagotas")
+
+X(P_GITHUB, "在 GitHub 查看项目", "在 GitHub 檢視專案", "View on GitHub", "GitHub で見る", "GitHub에서 보기", "Voir sur GitHub", "Auf GitHub ansehen", "Ver en GitHub")
+
+X(P_UPDATE_PORTABLE, "便携版采用手动更新。退出 SnipLite 后，用新版程序替换当前的 EXE 文件。", "免安裝版採用手動更新。結束 SnipLite 後，以新版程式替換目前的 EXE 檔案。", "To update the portable version, quit SnipLite and replace its executable with the newer version.", "ポータブル版を更新するには、SnipLite を終了し、新しい実行ファイルに置き換えてください。", "포터블 버전은 SnipLite를 종료한 뒤 실행 파일을 새 버전으로 교체해 업데이트하세요.", "Pour mettre à jour la version portable, quittez SnipLite et remplacez son exécutable par la nouvelle version.", "Zum Aktualisieren der portablen Version SnipLite beenden und die Programmdatei durch die neue Version ersetzen.", "Para actualizar la versión portable, cierra SnipLite y sustituye el ejecutable por la nueva versión.")
+X(P_OCR_PORTABLE, "便携版从程序旁的 ocr 文件夹加载离线模型。使用含 OCR 的便携包即可识别截图中的文字和表格。", "免安裝版會從程式旁的 ocr 資料夾載入離線模型。使用含 OCR 的免安裝版本即可辨識截圖中的文字和表格。", "The portable version loads offline models from the ocr folder beside the executable. The portable package with OCR includes the models for recognizing text and tables.", "ポータブル版は実行ファイルの隣の ocr フォルダーからオフラインモデルを読み込みます。OCR 付きパッケージで文字と表を認識できます。", "포터블 버전은 실행 파일 옆의 ocr 폴더에서 오프라인 모델을 불러옵니다. OCR 포함 패키지로 텍스트와 표를 인식할 수 있습니다.", "La version portable charge les modèles hors ligne depuis le dossier ocr situé à côté du programme. Le paquet avec OCR permet de reconnaître le texte et les tableaux.", "Die portable Version lädt lokale Modelle aus dem Ordner ocr neben der Programmdatei. Das Paket mit OCR erkennt Text und Tabellen.", "La versión portable carga los modelos sin conexión desde la carpeta ocr junto al ejecutable. El paquete con OCR reconoce texto y tablas.")
+
+#if !defined(SETUP) && !defined(CONSOLE)
+X(P_FINE_SIZE, "拖动或滚轮调节", "拖曳或滾輪調整", "Drag or scroll to adjust", "ドラッグまたはホイールで調整", "드래그 또는 휠로 조절", "Glisser ou défiler", "Ziehen oder scrollen", "Arrastra o gira la rueda")
+#endif

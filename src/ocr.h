@@ -69,11 +69,19 @@ int ocr_helper(int argc, WCHAR **argv); /* body of `sniplite.exe --ocr` and `--o
 void notice_corner(const WCHAR *line, const WCHAR *path, POINT on_monitor, int stay_ms);
 void notice_wait(void);
 /* The text: rows separated by CR LF; lines of one row by `between` (a space, or a
- * tab for pasting into a spreadsheet). */
-void ocr_text(const OcrOut *o, WCHAR between, Str *s);
+ * tab for pasting into a spreadsheet). On failure, leaves previous text intact and sets ocr_error(). */
+bool ocr_text(const OcrOut *o, WCHAR between, Str *s);
 /* ocr_table.c: the lines as a table, when they stand in columns: the cells of a row
  * separated by tabs, rows by CR LF. px is the picture they were read from (its rules
  * tell the rows of a grid apart), or NULL. False, and nothing in s, when it is no table. */
 bool ocr_table(const OcrOut *o, const uint32_t *px, int stride, int w, int h, Str *s);
 void ocr_free(OcrOut *o);
-const WCHAR *ocr_error(void); /* why the last ocr_load or ocr_run failed */
+const WCHAR *ocr_error(void); /* why the last model load, run, or text formatting failed */
+
+/* Str normally allows best-effort output. OCR uses complete text or reports a failure. */
+static inline bool ocr_text_append(Str *s, const WCHAR *text, int length)
+{
+    int before = s->n;
+    str_addn(s, text, length);
+    return s->n - before == length;
+}

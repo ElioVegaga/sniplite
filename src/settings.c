@@ -1,12 +1,4 @@
-/* Preferences window: six tabs (general, capture, hotkeys, update, text recognition,
- * about); changes apply immediately.
- *
- * Every change is written to sniplite.ini and the background process is told to
- * reload it (`_reload`), which also reports whether each hotkey could be
- * registered (shown as a green check or red cross). While a hotkey field is
- * recording, the background process releases its hotkeys (`_hotkeys off`) so the
- * keys reach the field. Runs as its own process; nothing here loads into the
- * background process. */
+#include <math.h>
 #include "settings.h"
 #include "config.h"
 #include "draw.h"
@@ -21,12 +13,13 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 
 typedef BOOL(WINAPI *PFN_InitCommonControlsEx)(const INITCOMMONCONTROLSEX *);
 typedef HRESULT(WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
 typedef HINSTANCE(WINAPI *PFN_ShellExecuteW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
-typedef HRESULT(WINAPI *PFN_EnableThemeDialogTexture)(HWND, DWORD);
-typedef HRESULT(WINAPI *PFN_DrawThemeParentBackground)(HWND, HDC, const RECT *);
+typedef BOOL(WINAPI *PFN_SetWindowSubclass)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR);
+typedef LRESULT(WINAPI *PFN_DefSubclassProc)(HWND, UINT, WPARAM, LPARAM);
 
 #define HKM_SETKEY (WM_USER + 10) /* wParam = modifiers, lParam = vk */
 #define HKN_BEGIN 1               /* field notifications (WM_COMMAND high word) */
@@ -41,31 +34,51 @@ typedef HRESULT(WINAPI *PFN_DrawThemeParentBackground)(HWND, HDC, const RECT *);
 #define WM_APP_OCR_PROGRESS (WM_APP + 25) /* wParam = percent */
 #define WM_APP_OCR_DONE (WM_APP + 26)     /* wParam = OCR_GET_... */
 #define WM_APP_SAVE_FAILED (WM_APP + 27)  /* sniplite.ini could not be written */
+#define WM_APP_LAYOUT_PAGES (WM_APP + 28) /* after Windows has scaled the dialog and its controls */
 
-enum { PG_GENERAL, PG_CAPTURE, PG_HOTKEYS, PG_UPDATE, PG_OCR, PG_ABOUT, PG_COUNT };
-enum { RI_NONE, RI_CLEAR, RI_OK, RI_FAIL, RI_HELP }; /* round icons */
+enum { PG_GENERAL, PG_CAPTURE, PG_PIN, PG_RECORD, PG_PICKER, PG_OCR, PG_HOTKEYS, PG_UPDATE, PG_ABOUT, PG_COUNT };
+static const int kTabLabels[PG_COUNT] = {S_TAB_GENERAL, S_TAB_CAPTURE, S_G_PINS_GROUP, S_P_RECORD, S_P_PICKER,
+                                         S_TAB_OCR,     S_TAB_HOTKEYS, S_TAB_UPDATE,   S_TAB_ABOUT};
+static const WCHAR kViewport[] = L"sniplite.settings.viewport";
 
 static struct {
     HINSTANCE inst;
-    Config cfg;
-    HWND dlg, tabs, page[PG_COUNT];
+    Config cfg, saved;
+    HWND dlg, tabs, viewport, page[PG_COUNT];
+    HWND nav[PG_COUNT], notice, scroll_bar;
+    WCHAR ini_path[MAX_PATH], shared_path[MAX_PATH];
+    bool custom, confirm_update, reload_pending;
+    int last_width;
+    int page_width[PG_COUNT], page_height[PG_COUNT];
+    DWORD notice_page;
+    SIZE natural_window, page_size;
+    UINT natural_dpi;
+    int scroll[2], wheel[2]; /* SB_HORZ, SB_VERT */
     int state[HK_COUNT]; /* 0 failed, 1 registered or stepping aside, 2 no hotkey */
     PFN_SHGetFolderPathW folder;
     PFN_ShellExecuteW shell_exec;
-    PFN_EnableThemeDialogTexture theme_tex;
-    PFN_DrawThemeParentBackground theme_bg;
-    int start_page;
+    PFN_SetWindowSubclass subclass;
+    PFN_DefSubclassProc subclass_default;
+    int start_page, active_page;
     bool busy;       /* an update check, download or install is running */
     bool installing; /* the installer is swapping files: keep the window open */
     WCHAR tag[32];   /* newer release found by the check */
     WCHAR setup[MAX_PATH];
-    bool reopen;     /* the language changed: show the window again, in that language */
     bool ocr_busy;   /* the text recognition module is being downloaded */
     bool ocr_auto;   /* opened to download it: begin at once */
     bool portable;   /* the program by itself, not installed */
     volatile LONG ocr_cancel;
-    POINT at;        /* where it was */
 } S;
+#include "preferences_style.inc"
+static void layout_pages(void);
+static void select_page(int i);
+static void notice(const WCHAR *msg)
+{
+    SetWindowTextW(S.notice, msg);
+    ShowWindow(S.notice, *msg ? SW_SHOW : SW_HIDE);
+    S.notice_page = S.active_page;
+    layout_pages();
+}
 
 /* ---- talking to the background process ------------------------------------ */
 
@@ -84,26 +97,50 @@ static void daemon_cmd(const WCHAR *a, const WCHAR *b)
             if (*p >= L'0' && *p <= L'2')
                 S.state[id] = *p++ - L'0';
         }
-        for (int id = 1; id < HK_COUNT; id++)
-            InvalidateRect(GetDlgItem(S.page[PG_HOTKEYS], IDC_HK_STATE1 + id - 1), NULL, FALSE);
+        if (S.page[PG_HOTKEYS])
+            for (int id = 1; id < HK_COUNT; id++) {
+                HWND field = GetDlgItem(S.page[PG_HOTKEYS], IDC_HK_FIELD1 + id - 1);
+                if (field)
+                    InvalidateRect(field, NULL, FALSE);
+            }
     }
     str_free(&r);
 }
 
-static void apply(void)
+static bool apply_language(int language)
 {
-    Config f;
-    config_load(&f); /* the save dialog's folder is the background process's to change: keep what the file has */
-    lstrcpyW(S.cfg.last_dir, f.last_dir);
-    if (!config_save(&S.cfg)) /* told by a posted message: this also runs as a hotkey field loses the focus */
+    bool saved = config_save_changes(&S.saved, &S.cfg, language);
+    if (saved)
+        S.saved = S.cfg;
+    else {
+        S.cfg = S.saved;
+        /* Refresh after any in-progress focus or shortcut control callback returns. */
         PostMessageW(S.dlg, WM_APP_SAVE_FAILED, 0, 0);
-    daemon_cmd(L"_reload", NULL);
+    }
+    if (saved && !S.reload_pending) {
+        S.reload_pending = true;
+        PostMessageW(S.dlg, WM_APP + 29, 0, 0);
+    }
+    return saved;
 }
+
+static bool apply(void) { return apply_language(CONFIG_KEEP_LANGUAGE); }
 
 /* ---- startup shortcut ------------------------------------------------------------- */
 
+static void shell_services(void)
+{
+    if (S.folder)
+        return;
+    HMODULE sh = LoadLibraryW(L"shell32.dll");
+    if (sh) {
+        S.folder = (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW");
+        S.shell_exec = (PFN_ShellExecuteW)(void *)GetProcAddress(sh, "ShellExecuteW");
+    }
+}
 static bool startup_link(WCHAR *path)
 {
+    shell_services();
     if (!S.folder || FAILED(S.folder(NULL, CSIDL_STARTUP, NULL, 0, path)))
         return false;
     lstrcatW(path, L"\\sniplite.lnk");
@@ -167,7 +204,7 @@ static bool ok_without_modifier(UINT vk)
 {
     return (vk >= VK_F1 && vk <= VK_F24) || vk == VK_SNAPSHOT || vk == VK_PAUSE || vk == VK_SCROLL ||
            vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
-           (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9);
+           (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) || vk == VK_OEM_3;
 }
 
 static UINT held_mods(void)
@@ -194,31 +231,23 @@ static void hk_record(HWND h, HkField *f, bool on)
     hk_notify(h, on ? HKN_BEGIN : HKN_DONE);
 }
 
-static void hk_paint(HWND h, HkField *f)
+static void draw_key_field(HWND h, HDC dc)
 {
-    PAINTSTRUCT ps;
-    HDC dc = BeginPaint(h, &ps);
+    HkField *f = (HkField *)GetWindowLongPtrW(h, GWLP_USERDATA);
     RECT r;
     GetClientRect(h, &r);
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
-    HGDIOBJ ob = SelectObject(mem, bmp);
-    COLORREF accent = GetSysColor(COLOR_HIGHLIGHT);
     bool focus = GetFocus() == h;
-    HBRUSH bg = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
-    FillRect(mem, &r, bg);
-    DeleteObject(bg);
-    HBRUSH frame = CreateSolidBrush(f->rec ? accent : focus ? RGB(0x80, 0x80, 0x80) : RGB(0xBC, 0xBC, 0xBC));
-    FrameRect(mem, &r, frame);
-    DeleteObject(frame);
-    if (f->rec) { /* underline like a focused field */
-        RECT u = {r.left, r.bottom - 2, r.right, r.bottom};
-        HBRUSH ub = CreateSolidBrush(accent);
-        FillRect(mem, &u, ub);
-        DeleteObject(ub);
+    FillRect(dc, &r, style.paper_brush);
+    RECT face = r;
+    InflateRect(&face, -1, -1);
+    shape(dc, face, dip(h, 10), style.field);
+    ink_wave(h, dc, face, style.field);
+    if (focus) {
+        RECT line = {dip(h, 8), r.bottom - dip(h, 3), r.right - dip(h, 8), r.bottom - dip(h, 2)};
+        shape(dc, line, 1, style.ink);
     }
     WCHAR t[64];
-    COLORREF tc = GetSysColor(COLOR_WINDOWTEXT);
+    COLORREF tc = style.ink;
     if (f->rec) {
         UINT m = held_mods();
         t[0] = 0;
@@ -230,23 +259,23 @@ static void hk_paint(HWND h, HkField *f)
         } else {
             lstrcpynW(t, T(HKF_PRESS), COUNTOF(t));
         }
-        tc = accent;
+        tc = style.ink;
     } else if (f->vk) {
         hotkey_format(f->mod, f->vk, t);
     } else {
         lstrcpynW(t, T(UNSET), COUNTOF(t));
-        tc = GetSysColor(COLOR_GRAYTEXT);
+        tc = style.muted;
     }
-    HGDIOBJ of = SelectObject(mem, f->font ? (HGDIOBJ)f->font : GetStockObject(DEFAULT_GUI_FONT));
-    SetBkMode(mem, TRANSPARENT);
-    SetTextColor(mem, tc);
-    DrawTextW(mem, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(mem, of);
-    BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, ob);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(h, &ps);
+    int hk = GetDlgCtrlID(h) - IDC_HK_FIELD1 + 1;
+    if (!f->rec && hk > 0 && hk < HK_COUNT && f->vk && S.state[hk] == 0) {
+        lstrcatW(t, L"  !");
+        tc = style.high ? style.ink : RGB(169, 74, 44);
+    }
+    HGDIOBJ of = SelectObject(dc, f->font ? (HGDIOBJ)f->font : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, tc);
+    DrawTextW(dc, t, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, of);
 }
 
 static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -270,9 +299,26 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_GETFONT:
         return (LRESULT)f->font;
-    case WM_GETDLGCODE: /* while recording, every key (Tab, Esc, Enter...) is ours */
-        return f->rec ? DLGC_WANTALLKEYS : DLGC_WANTCHARS;
+    case WM_GETDLGCODE:
+        if (f->rec)
+            return DLGC_WANTALLKEYS;
+        return wp == VK_RETURN || wp == VK_SPACE ? DLGC_WANTMESSAGE : DLGC_WANTCHARS;
+    case WM_GETTEXT:
+    case WM_GETTEXTLENGTH: {
+        WCHAR text[40];
+        if (f->vk)
+            hotkey_format(f->mod, f->vk, text);
+        else
+            lstrcpynW(text, T(UNSET), COUNTOF(text));
+        if (m == WM_GETTEXT && wp && lp) {
+            int cap = wp < COUNTOF(text) ? (int)wp : COUNTOF(text);
+            lstrcpynW((WCHAR *)lp, text, cap);
+            return lstrlenW((WCHAR *)lp);
+        }
+        return m == WM_GETTEXTLENGTH ? lstrlenW(text) : 0;
+    }
     case WM_LBUTTONDOWN:
+        start_wave(h, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         SetFocus(h);
         hk_record(h, f, true);
         return 0;
@@ -288,6 +334,9 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         UINT vk = (UINT)wp, mods = held_mods();
         if (!f->rec) {
             if (vk == VK_SPACE || vk == VK_RETURN) {
+                RECT r;
+                GetClientRect(h, &r);
+                start_wave(h, r.right / 2, r.bottom / 2);
                 hk_record(h, f, true);
                 return 0;
             }
@@ -306,9 +355,14 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             hk_record(h, f, false);
             return 0;
         }
+        if (GetDlgCtrlID(h) >= PREF_BIND && GetDlgCtrlID(h) < PREF_BIND + BK_COUNT && !binding_allowed(mods, vk)) {
+            notice(T(P_INVALID_KEY));
+            return 0;
+        }
         WCHAR name[40];
         hotkey_format(0, vk, name); /* empty for a key the settings file has no name for */
-        if ((!mods && !ok_without_modifier(vk)) || !name[0]) { /* a lone letter would hijack typing */
+        if ((!mods && GetDlgCtrlID(h) < PREF_BIND && !ok_without_modifier(vk)) ||
+            !name[0]) { /* a lone letter would hijack typing */
             MessageBeep(MB_OK);
             return 0;
         }
@@ -343,85 +397,44 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_ERASEBKGND:
         return 1;
-    case WM_PAINT:
-        hk_paint(h, f);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        paint_control(h, dc, draw_key_field);
+        EndPaint(h, &ps);
         return 0;
+    }
     }
     return DefWindowProcW(h, m, wp, lp);
 }
 
-/* ---- small round icons (clear / ok / failed / help), anti-aliased ----------------- */
-
-static void draw_round_icon(const DRAWITEMSTRUCT *di, int kind)
-{
-    RECT r = di->rcItem;
-    int w = r.right - r.left, h = r.bottom - r.top;
-    if (S.theme_bg)
-        S.theme_bg(di->hwndItem, di->hDC, &r);
-    else
-        FillRect(di->hDC, &r, GetSysColorBrush(COLOR_BTNFACE));
-    Img im;
-    if (kind == RI_NONE || !img_create(&im, w, h))
-        return;
-    BitBlt(im.dc, 0, 0, w, h, di->hDC, r.left, r.top, SRCCOPY); /* start from the page background */
-    Surf s = surf_img(&im, 0, 0);
-    float cx = (float)w * 0.5f, cy = (float)h * 0.5f, rad = (float)MINI(w, h) * 0.5f - 0.5f;
-    float k = rad * 0.4f, lw = rad * 0.24f < 1.2f ? 1.2f : rad * 0.24f;
-    bool pressed = (di->itemState & ODS_SELECTED) != 0;
-    switch (kind) {
-    case RI_CLEAR:
-        d_disc(&s, cx, cy, rad, pressed ? 0x303030 : 0x5C5C5C, 255);
-        d_line(&s, cx - k, cy - k, cx + k, cy + k, lw, 0xFFFFFF, 255);
-        d_line(&s, cx + k, cy - k, cx - k, cy + k, lw, 0xFFFFFF, 255);
-        break;
-    case RI_OK: {
-        float p[] = {cx - rad * 0.45f, cy + rad * 0.02f, cx - rad * 0.1f, cy + rad * 0.36f, cx + rad * 0.48f, cy - rad * 0.32f};
-        d_disc(&s, cx, cy, rad, 0x22A04B, 255);
-        d_polyline(&s, p, 3, lw, 0xFFFFFF, 255, false);
-        break;
-    }
-    case RI_FAIL:
-        d_disc(&s, cx, cy, rad, 0xE0443E, 255);
-        d_line(&s, cx - k, cy - k, cx + k, cy + k, lw, 0xFFFFFF, 255);
-        d_line(&s, cx + k, cy - k, cx - k, cy + k, lw, 0xFFFFFF, 255);
-        break;
-    case RI_HELP:
-        d_ellipse(&s, cx, cy, rad - 0.6f, rad - 0.6f, 1.2f, pressed ? 0x303030 : 0x606060, 255);
-        break;
-    }
-    if (kind == RI_HELP) {
-        SetBkMode(im.dc, TRANSPARENT);
-        SetTextColor(im.dc, pressed ? RGB(0x30, 0x30, 0x30) : RGB(0x60, 0x60, 0x60));
-        HGDIOBJ of = SelectObject(im.dc, (HGDIOBJ)SendMessageW(di->hwndItem, WM_GETFONT, 0, 0));
-        RECT tr = {0, 0, w, h};
-        DrawTextW(im.dc, L"?", 1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(im.dc, of);
-    }
-    GdiFlush();
-    BitBlt(di->hDC, r.left, r.top, w, h, im.dc, 0, 0, SRCCOPY);
-    img_destroy(&im);
-    if ((di->itemState & ODS_FOCUS) && di->CtlType == ODT_BUTTON)
-        DrawFocusRect(di->hDC, &r);
-}
-
-/* ---- pages ---------------------------------------------------------------------------- */
-
-/* the default save location: the chosen folder, else the desktop */
 static void show_save_dir(void)
 {
-    WCHAR dir[MAX_PATH];
-    lstrcpynW(dir, S.cfg.save_dir, MAX_PATH);
-    if (!dir[0] && (!S.folder || FAILED(S.folder(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, dir))))
-        dir[0] = 0;
-    SetDlgItemTextW(S.page[PG_CAPTURE], IDC_SAVE_DIR, dir);
+    lstrcpynW(S.shared_path, S.cfg.save_dir, MAX_PATH);
+    if (!*S.shared_path)
+        shell_services();
+    if (!*S.shared_path && S.folder)
+        S.folder(NULL, CSIDL_DESKTOPDIRECTORY, NULL, 0, S.shared_path);
+    SetDlgItemTextW(S.page[PG_CAPTURE], IDC_SAVE_DIR, S.shared_path);
+    SetDlgItemTextW(S.page[PG_RECORD], IDC_SAVE_LABEL, S.shared_path);
 }
-
-/* the recording location: its own folder, or a note that it follows the one above */
 static void show_rec_dir(void)
 {
-    SetDlgItemTextW(S.page[PG_CAPTURE], IDC_REC_DIR, S.cfg.rec_dir[0] ? S.cfg.rec_dir : T(C_REC_SAME));
+    HWND p = S.page[PG_RECORD];
+    if (!p)
+        return;
+    CheckDlgButton(p, PREF_CUSTOM, S.custom ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(p, PREF_FOLLOW, S.custom ? BST_UNCHECKED : BST_CHECKED);
+    SetDlgItemTextW(p, IDC_REC_DIR, S.cfg.rec_dir[0] ? S.cfg.rec_dir : S.cfg.rec_previous);
+    int ids[] = {IDC_REC_DIR, PREF_REC_APPLY, IDC_REC_PICK};
+    for (int i = 0; i < COUNTOF(ids); i++)
+        ShowWindow(GetDlgItem(p, ids[i]), S.custom ? SW_SHOW : SW_HIDE);
+    if (IsWindowVisible(p)) {
+        S.page_width[PG_RECORD] = 0;
+        layout_pages();
+        RedrawWindow(p, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
 }
-
 /* the file names to choose from, each shown as the name it gives right now (without a program's name in front: the
  * longest would not fit the list) */
 static void show_names(void)
@@ -433,7 +446,6 @@ static void show_names(void)
         name_format(i, &now, NULL, t);
         SendDlgItemMessageW(S.page[PG_CAPTURE], IDC_NAME, CB_ADDSTRING, 0, (LPARAM)t);
     }
-    SendDlgItemMessageW(S.page[PG_CAPTURE], IDC_NAME, CB_SETCURSEL, (WPARAM)S.cfg.name, 0);
 }
 
 /* Windows' picker of a folder, or of a program; false when nothing was picked */
@@ -470,372 +482,39 @@ static bool pick_path(HWND owner, WCHAR *out, int cap, bool program)
     return ok;
 }
 
+static void show_hotkey(int id)
+{
+    HWND page = S.page[PG_HOTKEYS];
+    SendDlgItemMessageW(page, IDC_HK_FIELD1 + id - 1, HKM_SETKEY, S.cfg.mod[id], S.cfg.vk[id]);
+}
+
 static void show_hotkeys(void)
 {
     for (int id = 1; id < HK_COUNT; id++)
-        SendDlgItemMessageW(S.page[PG_HOTKEYS], IDC_HK_FIELD1 + id - 1, HKM_SETKEY, S.cfg.mod[id], S.cfg.vk[id]);
-}
-
-/* ---- the programs the hotkeys step aside for: a list like the one Windows has for a path ---- */
-
-typedef BOOL(WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
-
-/* a list view as Explorer draws one, the whole row selected */
-static void list_look(HWND list, DWORD more)
-{
-    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
-    PFN_SetWindowTheme set_theme = ux ? (PFN_SetWindowTheme)(void *)GetProcAddress(ux, "SetWindowTheme") : NULL;
-    if (set_theme)
-        set_theme(list, L"Explorer", NULL);
-    SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | more);
-}
-
-static WCHAR *apps_text; /* what the text window edits */
-
-static int apps_sel(HWND list) { return (int)SendMessageW(list, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED); }
-
-static void apps_select(HWND list, int i)
-{
-    LVITEMW it = {0};
-    it.stateMask = it.state = LVIS_SELECTED | LVIS_FOCUSED;
-    SendMessageW(list, LVM_SETITEMSTATE, (WPARAM)i, (LPARAM)&it);
-    SendMessageW(list, LVM_ENSUREVISIBLE, (WPARAM)i, FALSE);
-}
-
-static int apps_add(HWND list, const WCHAR *name)
-{
-    LVITEMW it = {0};
-    it.mask = LVIF_TEXT;
-    it.iItem = INT_MAX;
-    it.pszText = (WCHAR *)name;
-    return (int)SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-}
-
-/* s, names with | between them, as the rows of the list */
-static void apps_fill(HWND list, const WCHAR *s)
-{
-    SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-    for (const WCHAR *e; *s; s = *e ? e + 1 : e) {
-        while (*s == L' ')
-            s++;
-        for (e = s; *e && *e != L'|'; e++) {
-        }
-        int n = (int)(e - s);
-        while (n && s[n - 1] == L' ')
-            n--;
-        WCHAR name[MAX_PATH];
-        if (n && n < MAX_PATH) {
-            lstrcpynW(name, s, n + 1);
-            apps_add(list, name);
-        }
-    }
-}
-
-/* the rows back as one text; false when they do not fit */
-static bool apps_join(HWND list, WCHAR *out, int cap)
-{
-    int n = 0, rows = (int)SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
-    out[0] = 0;
-    for (int i = 0; i < rows; i++) {
-        WCHAR name[MAX_PATH];
-        LVITEMW it = {0};
-        it.pszText = name;
-        it.cchTextMax = MAX_PATH;
-        int len = (int)SendMessageW(list, LVM_GETITEMTEXTW, (WPARAM)i, (LPARAM)&it);
-        if (!len)
-            continue;
-        if (n + !!n + len >= cap)
-            return false;
-        if (n)
-            out[n++] = L'|';
-        lstrcpyW(out + n, name);
-        n += len;
-    }
-    return true;
-}
-
-static void apps_edit_row(HWND list, int i)
-{
-    if (i < 0)
-        return;
-    SetFocus(list);
-    SendMessageW(list, LVM_EDITLABELW, (WPARAM)i, 0);
-}
-
-/* row i goes; the one that takes its place, or the last, is selected */
-static void apps_delete(HWND list, int i)
-{
-    if (i < 0)
-        return;
-    SendMessageW(list, LVM_DELETEITEM, (WPARAM)i, 0);
-    int rows = (int)SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
-    if (rows)
-        apps_select(list, i < rows ? i : rows - 1);
-}
-
-/* a program picked in Windows' file window: its file name, once */
-static void apps_browse(HWND h, HWND list)
-{
-    WCHAR path[MAX_PATH];
-    if (!pick_path(h, path, MAX_PATH, true))
-        return;
-    const WCHAR *name = wcsrchr(path, L'\\');
-    LVFINDINFOW find = {LVFI_STRING, name ? name + 1 : path};
-    int i = (int)SendMessageW(list, LVM_FINDITEMW, (WPARAM)-1, (LPARAM)&find);
-    apps_select(list, i >= 0 ? i : apps_add(list, find.psz));
-}
-
-static INT_PTR CALLBACK apps_text_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
-{
-    (void)lp;
-    if (m == WM_INITDIALOG) {
-        SetWindowTextW(h, T(APPS_TITLE));
-        SetDlgItemTextW(h, IDC_APPS_TEXT_LABEL, T(APPS_TEXT_LABEL));
-        SetDlgItemTextW(h, IDOK, T(OK_BTN));
-        SetDlgItemTextW(h, IDCANCEL, T(O_CANCEL_BTN));
-        SendDlgItemMessageW(h, IDC_APPS_TEXT_EDIT, EM_LIMITTEXT, COUNTOF(S.cfg.block_apps) - 1, 0);
-        SetDlgItemTextW(h, IDC_APPS_TEXT_EDIT, apps_text);
-        return TRUE;
-    }
-    if (m == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
-        if (LOWORD(wp) == IDOK)
-            GetDlgItemTextW(h, IDC_APPS_TEXT_EDIT, apps_text, COUNTOF(S.cfg.block_apps));
-        EndDialog(h, LOWORD(wp));
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static INT_PTR CALLBACK apps_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
-{
-    static const struct {
-        unsigned short id, s;
-    } kButtons[] = {{IDC_APPS_NEW, S_APPS_NEW},       {IDC_APPS_EDIT, S_APPS_EDIT}, {IDC_APPS_BROWSE, S_APPS_BROWSE},
-                    {IDC_APPS_DELETE, S_APPS_DELETE}, {IDC_APPS_TEXT, S_APPS_TEXT}, {IDOK, S_OK_BTN},
-                    {IDCANCEL, S_O_CANCEL_BTN}};
-    HWND list = GetDlgItem(h, IDC_LIST);
-    switch (m) {
-    case WM_INITDIALOG: {
-        SetWindowTextW(h, T(APPS_TITLE));
-        for (int i = 0; i < COUNTOF(kButtons); i++)
-            SetDlgItemTextW(h, kButtons[i].id, g_tr[kButtons[i].s]);
-        list_look(list, LVS_EX_GRIDLINES);
-        LVCOLUMNW col = {0};
-        col.mask = LVCF_WIDTH;
-        SendMessageW(list, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
-        SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, LVSCW_AUTOSIZE_USEHEADER);
-        apps_fill(list, S.cfg.block_apps);
-        if (SendMessageW(list, LVM_GETITEMCOUNT, 0, 0))
-            apps_select(list, 0);
-        return TRUE;
-    }
-    case WM_NOTIFY: {
-        const NMHDR *n = (const NMHDR *)lp;
-        if (n->idFrom != IDC_LIST)
-            break;
-        if (n->code == NM_DBLCLK)
-            apps_edit_row(list, ((const NMITEMACTIVATE *)lp)->iItem);
-        else if (n->code == LVN_KEYDOWN && ((const NMLVKEYDOWN *)lp)->wVKey == VK_DELETE)
-            apps_delete(list, apps_sel(list));
-        else if (n->code == LVN_KEYDOWN && ((const NMLVKEYDOWN *)lp)->wVKey == VK_F2)
-            apps_edit_row(list, apps_sel(list));
-        else if (n->code == LVN_BEGINLABELEDITW)
-            SendMessageW((HWND)SendMessageW(list, LVM_GETEDITCONTROL, 0, 0), EM_LIMITTEXT, MAX_PATH - 1, 0);
-        else if (n->code == LVN_ENDLABELEDITW) { /* the row keeps what was typed, trimmed; an empty row goes */
-            const NMLVDISPINFOW *d = (const NMLVDISPINFOW *)lp;
-            WCHAR name[MAX_PATH], *t = name;
-            LVITEMW it = {0};
-            it.pszText = name;
-            it.cchTextMax = MAX_PATH;
-            if (d->item.pszText)
-                lstrcpynW(name, d->item.pszText, MAX_PATH);
-            else
-                SendMessageW(list, LVM_GETITEMTEXTW, (WPARAM)d->item.iItem, (LPARAM)&it);
-            while (*t == L' ')
-                t++;
-            for (int k = lstrlenW(t); k && t[k - 1] == L' ';)
-                t[--k] = 0;
-            it.pszText = t;
-            if (*t)
-                SendMessageW(list, LVM_SETITEMTEXTW, (WPARAM)d->item.iItem, (LPARAM)&it);
-            else
-                apps_delete(list, d->item.iItem);
-        }
-        SetWindowLongPtrW(h, DWLP_MSGRESULT, FALSE);
-        return TRUE;
-    }
-    case WM_COMMAND:
-        if (HIWORD(wp) != BN_CLICKED)
-            break;
-        if (SendMessageW(list, LVM_GETEDITCONTROL, 0, 0)) { /* Enter or Esc ends the editing of a row */
-            if (LOWORD(wp) == IDCANCEL)
-                SendMessageW(list, LVM_CANCELEDITLABEL, 0, 0);
-            else
-                SetFocus(list);
-            if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)
-                return TRUE;
-        }
-        switch (LOWORD(wp)) {
-        case IDC_APPS_NEW: {
-            int i = apps_add(list, L"");
-            apps_select(list, i);
-            apps_edit_row(list, i);
-            break;
-        }
-        case IDC_APPS_EDIT:
-            apps_edit_row(list, apps_sel(list));
-            break;
-        case IDC_APPS_BROWSE:
-            apps_browse(h, list);
-            break;
-        case IDC_APPS_DELETE:
-            apps_delete(list, apps_sel(list));
-            break;
-        case IDC_APPS_TEXT: {
-            WCHAR t[COUNTOF(S.cfg.block_apps)];
-            apps_join(list, t, COUNTOF(t));
-            apps_text = t;
-            if (lang_dialog_box(S.inst, IDD_APPS_TEXT, h, apps_text_proc) == IDOK)
-                apps_fill(list, t);
-            break;
-        }
-        case IDOK: {
-            WCHAR t[COUNTOF(S.cfg.block_apps)];
-            if (!apps_join(list, t, COUNTOF(t))) {
-                MessageBeep(MB_ICONWARNING);
-                break;
-            }
-            if (lstrcmpW(t, S.cfg.block_apps)) {
-                lstrcpyW(S.cfg.block_apps, t);
-                apply();
-            }
-            EndDialog(h, IDOK);
-            break;
-        }
-        case IDCANCEL:
-            EndDialog(h, IDCANCEL);
-            break;
-        }
-        return TRUE;
-    case WM_CLOSE:
-        EndDialog(h, IDCANCEL);
-        return TRUE;
-    }
-    return FALSE;
+        show_hotkey(id);
 }
 
 /* ---- shortcut list: short and plain, the few keys people actually use ------------- */
 
-/* One row: what it does, and its keys. The keys are a fixed name (the same in every
- * language), else a text, else the global hotkey `hk` as it is set. */
+/* Pointer and navigation gestures stay available alongside the editable actions. */
 typedef struct {
-    int group; /* 0..2: S_SC_G_CAPTURE + group */
-    int what;  /* S_... */
+    int action;
+    int translated_keys;
     const WCHAR *keys;
-    int keys_s; /* S_..., 0: none */
-    int hk;
-} Shortcut;
+} Gesture;
 
-static const Shortcut kShortcuts[] = {
-    {0, S_SC_START, NULL, 0, HK_CAPTURE},
-    {0, S_SC_COPY_HK, NULL, 0, HK_COPY},
-    {0, S_SC_QUICK, NULL, 0, HK_QUICK},
-    {0, S_SC_PICKER, NULL, 0, HK_PICK},
-    {0, S_SC_WINDOW, NULL, S_K_CLICK, 0},
-    {0, S_SC_COPY, NULL, S_K_ENTER_DBL, 0},
-    {0, S_SC_SAVE, L"Ctrl+S", 0, 0},
-    {0, S_SC_PIN, L"Ctrl+T", 0, 0},
-    {0, S_SC_OCR, L"Ctrl+O", 0, 0},
-    {0, S_PM_OCR, L"Ctrl+Shift+C", 0, 0},
-    {0, S_SC_LONG, L"Ctrl+L", 0, 0},
-    {0, S_SC_SIZE, L"Ctrl+R", 0, 0},
-    {0, S_SC_REC, L"Ctrl+Shift+R", 0, 0},
-    {0, S_SC_UNDO, L"Ctrl+Z", 0, 0},
-    {0, S_SC_CANCEL, L"Esc", 0, 0},
-    {1, S_SC_PIN_CLIP, NULL, 0, HK_PIN},
-    {1, S_SC_ZOOM, NULL, S_K_WHEEL, 0},
-    {1, S_SC_OPACITY, NULL, S_K_CTRL_WHEEL, 0},
-    {1, S_SC_CLOSE, NULL, S_K_DBL_ESC, 0},
-    {2, S_SC_GROW, NULL, S_K_WHEEL_CAP, 0},
-    {2, S_SC_NUDGE, NULL, S_K_ARROWS, 0},
-    {2, S_SC_NUDGE10, NULL, S_K_SHIFT_SAME, 0},
-    {2, S_SC_COLOR, NULL, S_K_C_CAP, 0},
-};
-
-static void fill_shortcuts(HWND list)
-{
-    list_look(list, 0);
-    LVCOLUMNW col = {0};
-    col.mask = LVCF_TEXT | LVCF_WIDTH;
-    col.cx = 100;
-    col.pszText = L"";
-    SendMessageW(list, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
-    col.pszText = L"";
-    SendMessageW(list, LVM_INSERTCOLUMNW, 1, (LPARAM)&col);
-    SendMessageW(list, LVM_ENABLEGROUPVIEW, TRUE, 0);
-    for (int g = 0; g < 3; g++) {
-        LVGROUP lg = {0};
-        lg.cbSize = sizeof lg;
-        lg.mask = LVGF_HEADER | LVGF_GROUPID;
-        lg.pszHeader = (WCHAR *)g_tr[S_SC_G_CAPTURE + g];
-        lg.iGroupId = g;
-        SendMessageW(list, LVM_INSERTGROUP, (WPARAM)-1, (LPARAM)&lg);
-    }
-    for (int i = 0; i < COUNTOF(kShortcuts); i++) {
-        const Shortcut *s = &kShortcuts[i];
-        WCHAR keys[40];
-        if (s->keys || s->keys_s)
-            lstrcpynW(keys, s->keys ? s->keys : g_tr[s->keys_s], COUNTOF(keys));
-        else if (S.cfg.vk[s->hk])
-            hotkey_format(S.cfg.mod[s->hk], S.cfg.vk[s->hk], keys);
-        else
-            lstrcpynW(keys, T(SC_UNSET), COUNTOF(keys));
-        LVITEMW it = {0};
-        it.mask = LVIF_TEXT | LVIF_GROUPID;
-        it.iItem = i;
-        it.iGroupId = s->group;
-        it.pszText = (WCHAR *)g_tr[s->what];
-        int row = (int)SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-        it.mask = LVIF_TEXT;
-        it.iItem = row;
-        it.iSubItem = 1;
-        it.pszText = keys;
-        SendMessageW(list, LVM_SETITEMTEXTW, (WPARAM)row, (LPARAM)&it);
-    }
-    RECT rc;
-    GetClientRect(list, &rc);
-    int w0 = (rc.right - rc.left) * 11 / 20;
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, w0);
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 1, rc.right - rc.left - w0 - GetSystemMetrics(SM_CXVSCROLL));
-}
-
-static INT_PTR CALLBACK shortcuts_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
-{
-    (void)lp;
-    if (m == WM_INITDIALOG) {
-        HICON small = LoadImageW(S.inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-                                 GetSystemMetrics(SM_CYSMICON), 0);
-        SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)small);
-        SetPropW(h, SHORTCUTS_MARK, (HANDLE)1);
-        SetWindowTextW(h, T(SHORTCUTS_TITLE));
-        SetDlgItemTextW(h, IDOK, T(OK_BTN));
-        fill_shortcuts(GetDlgItem(h, IDC_LIST));
-        SetForegroundWindow(h);
-        return TRUE;
-    }
-    if (m == WM_DESTROY)
-        RemovePropW(h, SHORTCUTS_MARK);
-    if ((m == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) || m == WM_CLOSE) {
-        EndDialog(h, 0);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static void show_help(HWND owner)
-{
-    lang_dialog_box(S.inst, IDD_SHORTCUTS, owner, shortcuts_proc);
-}
+static const Gesture gestures[] = {{S_SC_WINDOW, S_K_CLICK},
+                                   {S_SC_COPY, S_K_ENTER_DBL},
+                                   {S_SC_TOOLBAR_FOCUS, 0, L"Tab / Shift+Tab"},
+                                   {S_SC_TOOLBAR_ACTIVATE, S_K_ENTER_SPACE},
+                                   {S_SC_CANCEL, 0, L"Esc"},
+                                   {S_SC_PIN_EDIT, S_K_SPACE},
+                                   {S_SC_ZOOM, S_K_WHEEL},
+                                   {S_SC_OPACITY, S_K_CTRL_WHEEL},
+                                   {S_SC_CLOSE, S_K_DBL_ESC},
+                                   {S_SC_GROW, S_K_WHEEL_CAP},
+                                   {S_SC_NUDGE, S_K_ARROWS},
+                                   {S_SC_NUDGE10, S_K_SHIFT_SAME}};
 
 /* ---- update page: check, download, install (each step on a worker thread) ---------- */
 
@@ -963,9 +642,15 @@ static void upd_install(void)
 {
     if (S.busy || !S.tag[0])
         return;
-    if (daemon_pins() > 0 &&
-        MessageBoxW(S.dlg, T(U_CONFIRM), T(SETTINGS_TITLE), MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+    if (daemon_pins() > 0 && !S.confirm_update) {
+        S.confirm_update = true;
+        SetDlgItemTextW(S.page[PG_UPDATE], IDC_U_INSTALL, T(OK_BTN));
+        notice(T(U_CONFIRM));
         return;
+    }
+    S.confirm_update = false;
+    SetDlgItemTextW(S.page[PG_UPDATE], IDC_U_INSTALL, T(U_INSTALL_BTN));
+    notice(L"");
     upd_buttons(false, false);
     upd_status(T(U_DOWNLOADING));
     if (!upd_run(fetch_thread)) {
@@ -983,13 +668,11 @@ static void upd_fetched(bool ok)
         return;
     }
     upd_status(T(U_INSTALLING));
-    Str cmd = {0};
-    update_setup_cmd(&cmd, S.setup);
-    STARTUPINFOW si = {sizeof si};
     PROCESS_INFORMATION pi;
     HANDLE t = NULL;
     S.installing = true;
-    if (cmd.p && CreateProcessW(S.setup, cmd.p, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+    UpdateLaunch launch = update_launch(S.setup, &pi);
+    if (launch == UPDATE_STARTED) {
         CloseHandle(pi.hThread);
         t = CreateThread(NULL, 0, install_thread, pi.hProcess, 0, NULL);
         if (t)
@@ -997,11 +680,10 @@ static void upd_fetched(bool ok)
         else
             CloseHandle(pi.hProcess);
     }
-    str_free(&cmd);
     if (!t) {
         S.busy = S.installing = false;
         DeleteFileW(S.setup);
-        upd_status(T(U_INSTALL_FAILED));
+        upd_status(launch == UPDATE_UNTRUSTED ? T(U_UNTRUSTED) : T(U_INSTALL_FAILED));
         upd_buttons(true, true);
     }
 }
@@ -1034,8 +716,8 @@ static void ocr_show(void)
     SetDlgItemTextW(o, IDC_O_STATE, t);
     SetDlgItemTextW(o, IDC_O_INSTALL, S.ocr_busy ? T(O_CANCEL_BTN) : T(O_INSTALL_BTN));
     bool install = !S.portable && (S.ocr_busy ? !S.ocr_cancel : !there), remove = !S.portable && !S.ocr_busy && there && !packed;
-    if ((!install && f == GetDlgItem(o, IDC_O_INSTALL)) || (!remove && f == GetDlgItem(o, IDC_O_REMOVE)))
-        SendMessageW(S.dlg, WM_NEXTDLGCTL, (WPARAM)S.tabs, TRUE); /* keep Esc/Tab working */
+    if (f && ((!install && f == GetDlgItem(o, IDC_O_INSTALL)) || (!remove && f == GetDlgItem(o, IDC_O_REMOVE))))
+        SendMessageW(S.dlg, WM_NEXTDLGCTL, (WPARAM)S.nav[S.active_page], TRUE); /* keep Esc/Tab working */
     EnableWindow(GetDlgItem(o, IDC_O_INSTALL), install);
     EnableWindow(GetDlgItem(o, IDC_O_REMOVE), remove);
     ShowWindow(GetDlgItem(o, IDC_O_BAR), S.ocr_busy ? SW_SHOW : SW_HIDE);
@@ -1087,27 +769,63 @@ static void ocr_done(int result)
         daemon_cmd(L"_reload", NULL); /* its toolbar gets the text buttons */
 }
 
-static void ensure_ini(WCHAR *path)
+static bool ensure_ini(WCHAR *path)
 {
     config_path(path, MAX_PATH);
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
-        config_save(&S.cfg);
+    if (path[0] && (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES || config_create(&S.saved)))
+        return true;
+    PostMessageW(S.dlg, WM_APP_SAVE_FAILED, 0, 0);
+    return false;
 }
 
-/* Another language: keep it, tell the background process, and show this window
- * again in it, where it was. A dialog is laid out once, for the font it is created
- * with, so it is not changed in place. */
+/* Translate the existing window and recreate its language-specific child controls. */
 static void set_language(int lang)
 {
+    if (!apply_language(lang))
+        return;
     lang_choose(lang);
-    apply();
-    RECT rc;
-    GetWindowRect(S.dlg, &rc);
-    S.at.x = rc.left;
-    S.at.y = rc.top;
-    S.reopen = true;
-    EndDialog(S.dlg, 0);
+    /* Switch strings and fonts in the existing window. Cached pages will be rebuilt
+     * in the new language as they are visited, with the current config intact. */
+    SetFocus(S.nav[PG_GENERAL]);
+    S.active_page = -1;
+    for (int i = 0; i < PG_COUNT; i++) {
+        if (S.page[i])
+            DestroyWindow(S.page[i]);
+        S.page[i] = NULL;
+        S.page_width[i] = 0;
+        SetWindowTextW(S.nav[i], g_tr[kTabLabels[i]]);
+    }
+    pref_fonts(S.dlg);
+    SendMessageW(S.notice, WM_SETFONT, (WPARAM)style.body, FALSE);
+    SetWindowTextW(S.dlg, T(SETTINGS_TITLE));
+    select_page(PG_GENERAL);
+    SetFocus(GetDlgItem(S.page[PG_GENERAL], IDC_LANG));
 }
+
+static bool valid_dir(const WCHAR *path)
+{
+    if (!*path)
+        return false;
+    if (!((path[1] == L':' && path[2] == L'\\') || (path[0] == L'\\' && path[1] == L'\\')))
+        return false;
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static bool key_conflict(int own, bool local, UINT mod, UINT vk)
+{
+    if (!vk)
+        return false;
+    for (int i = 1; i < HK_COUNT; i++)
+        if ((local || i != own) && S.cfg.mod[i] == mod && S.cfg.vk[i] == vk)
+            return true;
+    for (int i = 0; i < BK_COUNT; i++)
+        if ((!local || i != own) && S.cfg.builtin[i].mod == mod && S.cfg.builtin[i].vk == vk)
+            return true;
+    return false;
+}
+
+static bool scroll_info(int axis, SCROLLINFO *info);
+static void scroll_to(int axis, const SCROLLINFO *info, int position);
 
 static void page_command(HWND page, int id, int code, HWND ctl)
 {
@@ -1122,43 +840,126 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             set_language(lang);
         return;
     }
-    int *choice = id == IDC_THEME ? &S.cfg.theme : id == IDC_DETECT ? &S.cfg.detect : id == IDC_NAME ? &S.cfg.name
-                 : id == IDC_APP_TITLE ? &S.cfg.app_title : NULL;
+    int *choice = id == IDC_THEME         ? &S.cfg.theme
+                  : id == IDC_DETECT      ? &S.cfg.detect
+                  : id == IDC_NAME        ? &S.cfg.name
+                  : id == IDC_APP_TITLE   ? &S.cfg.app_title
+                  : id == PREF_REC_FORMAT ? &S.cfg.rec_format
+                                          : NULL;
     if (choice) { /* a list of a setting's values, in their order */
         int i = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
         if (code == CBN_SELCHANGE && i >= 0) {
             *choice = i;
             apply();
+            if (id == IDC_THEME) {
+                pref_palette();
+                RedrawWindow(S.dlg, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
+            }
         }
         return;
     }
-    if (id >= IDC_HK_FIELD1 && id <= IDC_HK_FIELD9) {
-        int hk = id - IDC_HK_FIELD1 + 1;
-        if (code == HKN_BEGIN) {
-            daemon_cmd(L"_hotkeys", L"off"); /* let our own hotkeys reach the field */
-        } else if (code == HKN_DONE) {
+    if (id == PREF_TO_BUILTIN && code == BN_CLICKED) {
+        HWND first = GetDlgItem(page, PREF_BIND);
+        SetFocus(first);
+        RECT r;
+        GetWindowRect(first, &r);
+        MapWindowPoints(NULL, page, (POINT *)&r, 2);
+        SCROLLINFO info;
+        if (scroll_info(SB_VERT, &info))
+            scroll_to(SB_VERT, &info, r.top - dip(page, 90));
+        return;
+    }
+    bool local = id >= PREF_BIND && id < PREF_BIND + BK_COUNT;
+    if (local || (id >= IDC_HK_FIELD1 && id < IDC_HK_FIELD1 + HK_COUNT - 1)) {
+        int i = local ? id - PREF_BIND : id - IDC_HK_FIELD1 + 1;
+        if (code == HKN_BEGIN)
+            daemon_cmd(L"_hotkeys", L"off");
+        if (code == HKN_DONE) {
             HkField *f = (HkField *)GetWindowLongPtrW(ctl, GWLP_USERDATA);
-            S.cfg.mod[hk] = f->mod;
-            S.cfg.vk[hk] = f->vk;
-            apply();
+            UINT mod = local ? S.cfg.builtin[i].mod : S.cfg.mod[i], vk = local ? S.cfg.builtin[i].vk : S.cfg.vk[i];
+            if (mod != f->mod || vk != f->vk) {
+                if ((local && !binding_allowed(f->mod, f->vk)) || key_conflict(i, local, f->mod, f->vk)) {
+                    notice(local && !binding_allowed(f->mod, f->vk) ? T(P_INVALID_KEY) : T(P_CONFLICT));
+                    SendMessageW(ctl, HKM_SETKEY, mod, vk);
+                } else {
+                    if (local)
+                        S.cfg.builtin[i] = (Binding){f->mod, f->vk};
+                    else {
+                        S.cfg.mod[i] = f->mod;
+                        S.cfg.vk[i] = f->vk;
+                    }
+                    apply();
+                }
+            }
+            S.reload_pending = false;
+            daemon_cmd(L"_reload", NULL);
         }
-        return;
-    }
-    if (id >= IDC_HK_CLEAR1 && id <= IDC_HK_CLEAR9) {
-        int hk = id - IDC_HK_CLEAR1 + 1;
-        S.cfg.mod[hk] = S.cfg.vk[hk] = 0;
-        show_hotkeys();
-        apply();
         return;
     }
     if (code != BN_CLICKED)
         return;
     switch (id) {
+    case PREF_RECORD_KEYS:
+    case PREF_PICK_KEYS: {
+        select_page(PG_HOTKEYS);
+        HWND field = GetDlgItem(S.page[PG_HOTKEYS], IDC_HK_FIELD1 + (id == PREF_RECORD_KEYS ? HK_RECORD : HK_PICK) - 1);
+        SetFocus(field);
+        return;
+    }
+    case PREF_LIVE:
+        S.cfg.picker_live = IsDlgButtonChecked(page, PREF_LIVE) == BST_CHECKED;
+        apply();
+        break;
+    case PREF_PICK_FMT:
+    case PREF_PICK_FMT + 60:
+        S.cfg.color_hex = id == PREF_PICK_FMT;
+        CheckDlgButton(page, PREF_PICK_FMT, S.cfg.color_hex);
+        CheckDlgButton(page, PREF_PICK_FMT + 60, !S.cfg.color_hex);
+        apply();
+        break;
+    case PREF_FOLLOW:
+        if (*S.cfg.rec_dir)
+            lstrcpyW(S.cfg.rec_previous, S.cfg.rec_dir);
+        S.cfg.rec_dir[0] = 0;
+        S.custom = false;
+        apply();
+        show_rec_dir();
+        break;
+    case PREF_CUSTOM:
+        S.custom = true;
+        if (valid_dir(S.cfg.rec_previous)) {
+            lstrcpyW(S.cfg.rec_dir, S.cfg.rec_previous);
+            apply();
+        }
+        show_rec_dir();
+        SetFocus(GetDlgItem(page, IDC_REC_DIR));
+        break;
+    case PREF_SCREEN_APPLY:
+    case PREF_REC_APPLY:
+        GetDlgItemTextW(page, id == PREF_REC_APPLY ? IDC_REC_DIR : IDC_SAVE_DIR, path, MAX_PATH);
+        if (!valid_dir(path) && !(id == PREF_SCREEN_APPLY && !*path)) {
+            notice(T(P_PATH_INVALID));
+            break;
+        }
+        if (id == PREF_REC_APPLY) {
+            lstrcpyW(S.cfg.rec_dir, path);
+            lstrcpyW(S.cfg.rec_previous, path);
+        } else
+            lstrcpyW(S.cfg.save_dir, path);
+        if (apply())
+            notice(T(P_SAVED));
+        show_save_dir();
+        show_rec_dir();
+        break;
+    case PREF_APPS_APPLY:
+        GetDlgItemTextW(page, PREF_APPS_EDIT, S.cfg.block_apps, COUNTOF(S.cfg.block_apps));
+        if (apply())
+            notice(T(P_SAVED));
+        break;
     case IDC_AUTOSTART: {
         bool on = IsDlgButtonChecked(page, IDC_AUTOSTART) == BST_CHECKED;
         if (!autostart_set(on)) {
-            MessageBoxW(S.dlg, on ? T(AUTOSTART_ADD_FAILED) : T(AUTOSTART_DEL_FAILED), T(SETTINGS_TITLE),
-                        MB_OK | MB_ICONWARNING);
+            notice(on ? T(AUTOSTART_ADD_FAILED) : T(AUTOSTART_DEL_FAILED));
             CheckDlgButton(page, IDC_AUTOSTART, autostart_on() ? BST_CHECKED : BST_UNCHECKED);
         }
         break;
@@ -1173,15 +974,13 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         break;
     case IDC_OPEN_CAPTURE:
         S.cfg.open_capture = IsDlgButtonChecked(page, IDC_OPEN_CAPTURE) == BST_CHECKED;
-        apply();
-        if (S.cfg.open_capture) /* the ways to the tray and to this window that are left */
-            MessageBoxW(S.dlg, T(G_OPEN_CAPTURE_NOTE), T(SETTINGS_TITLE), MB_OK | MB_ICONINFORMATION);
+        if (apply() && S.cfg.open_capture) /* the ways to the tray and to this window that are left */
+            notice(T(G_OPEN_CAPTURE_NOTE));
         break;
     case IDC_TRAY:
         S.cfg.tray = IsDlgButtonChecked(page, IDC_TRAY) == BST_CHECKED;
-        apply();
-        if (!S.cfg.tray) /* the icon was the way to this window: say which ways are left */
-            MessageBoxW(S.dlg, T(G_TRAY_HIDDEN), T(SETTINGS_TITLE), MB_OK | MB_ICONINFORMATION);
+        if (apply() && !S.cfg.tray) /* the icon was the way to this window: say which ways are left */
+            notice(T(G_TRAY_HIDDEN));
         break;
     case IDC_DXGI:
     case IDC_GDI:
@@ -1189,22 +988,23 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         apply();
         break;
     case IDC_OPEN_INI:
-        ensure_ini(path);
-        if (S.shell_exec)
+        shell_services();
+        if (S.shell_exec && ensure_ini(path))
             S.shell_exec(S.dlg, L"open", path, NULL, NULL, SW_SHOWNORMAL);
         break;
     case IDC_OPEN_DIR: { /* Explorer by its full path: by name alone the current folder, the program's, comes first */
+        shell_services();
         WCHAR explorer[MAX_PATH + 16];
         UINT n = GetSystemWindowsDirectoryW(explorer, MAX_PATH);
-        ensure_ini(path);
-        wsprintfW(arg, L"/select,\"%s\"", path);
-        if (S.shell_exec && n && n < MAX_PATH) {
+        if (S.shell_exec && n && n < MAX_PATH && ensure_ini(path)) {
+            wsprintfW(arg, L"/select,\"%s\"", path);
             lstrcatW(explorer, L"\\explorer.exe");
             S.shell_exec(S.dlg, NULL, explorer, arg, NULL, SW_SHOWNORMAL);
         }
         break;
     }
     case IDC_PROJECT:
+        shell_services();
         if (S.shell_exec)
             S.shell_exec(S.dlg, L"open", L"https://" UPDATE_HOST UPDATE_REPO, NULL, NULL, SW_SHOWNORMAL);
         break;
@@ -1242,6 +1042,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         break;
     case IDC_REC_PICK:
         if (pick_path(S.dlg, S.cfg.rec_dir, COUNTOF(S.cfg.rec_dir), false)) {
+            lstrcpyW(S.cfg.rec_previous, S.cfg.rec_dir);
             show_rec_dir();
             apply();
         }
@@ -1255,13 +1056,6 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         EnableWindow(GetDlgItem(page, IDC_APP_TITLE), S.cfg.app_name); /* it keeps its choice */
         apply();
         break;
-    case IDC_HELPBTN:
-    case IDC_BUILTIN:
-        show_help(S.dlg);
-        break;
-    case IDC_HK_APPS:
-        lang_dialog_box(S.inst, IDD_APPS, S.dlg, apps_proc);
-        break;
     case IDC_DEFAULTS: {
         Config d;
         config_defaults(&d);
@@ -1270,11 +1064,9 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             CheckDlgButton(page, IDC_TRAY, d.tray ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.open_capture = d.open_capture;
             CheckDlgButton(page, IDC_OPEN_CAPTURE, d.open_capture ? BST_CHECKED : BST_UNCHECKED);
-            S.cfg.pin_top = d.pin_top;
-            CheckDlgButton(page, IDC_PIN_TOP, d.pin_top ? BST_CHECKED : BST_UNCHECKED);
-            S.cfg.pin_text = d.pin_text;
-            CheckDlgButton(page, IDC_PIN_TEXT, d.pin_text ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.theme = d.theme;
+            pref_palette();
+            RedrawWindow(S.dlg, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
             SendDlgItemMessageW(page, IDC_THEME, CB_SETCURSEL, (WPARAM)d.theme, 0);
             if (!S.portable && (autostart_on() || autostart_set(true))) /* on by default */
                 CheckDlgButton(page, IDC_AUTOSTART, BST_CHECKED);
@@ -1291,8 +1083,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             CheckDlgButton(page, IDC_EXIT_ASK, d.exit_ask ? BST_CHECKED : BST_UNCHECKED);
             S.cfg.save_dir[0] = 0;
             show_save_dir();
-            S.cfg.rec_dir[0] = 0;
-            show_rec_dir();
+
             S.cfg.name = d.name;
             SendDlgItemMessageW(page, IDC_NAME, CB_SETCURSEL, (WPARAM)d.name, 0);
             S.cfg.app_name = d.app_name;
@@ -1302,7 +1093,28 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             EnableWindow(GetDlgItem(page, IDC_APP_TITLE), d.app_name);
             S.cfg.also_save = d.also_save;
             CheckDlgButton(page, IDC_ALSO_SAVE, d.also_save ? BST_CHECKED : BST_UNCHECKED);
+        } else if (page == S.page[PG_RECORD]) {
+            S.cfg.rec_format = d.rec_format;
+            SendDlgItemMessageW(page, PREF_REC_FORMAT, CB_SETCURSEL, d.rec_format, 0);
+            S.cfg.rec_dir[0] = 0;
+            S.custom = false;
+            show_rec_dir();
+        } else if (page == S.page[PG_PICKER]) {
+            S.cfg.picker_live = d.picker_live;
+            CheckDlgButton(page, PREF_LIVE, d.picker_live);
+            S.cfg.color_hex = d.color_hex;
+            CheckDlgButton(page, PREF_PICK_FMT, d.color_hex);
+            CheckDlgButton(page, PREF_PICK_FMT + 60, !d.color_hex);
+        } else if (page == S.page[PG_PIN]) {
+            S.cfg.pin_top = d.pin_top;
+            S.cfg.pin_text = d.pin_text;
+            CheckDlgButton(page, IDC_PIN_TOP, d.pin_top);
+            CheckDlgButton(page, IDC_PIN_TEXT, d.pin_text);
         } else if (page == S.page[PG_HOTKEYS]) {
+            memcpy(S.cfg.builtin, d.builtin, sizeof d.builtin);
+            for (int i = 0; i < BK_COUNT; i++)
+                SendDlgItemMessageW(page, PREF_BIND + i, HKM_SETKEY, d.builtin[i].mod, d.builtin[i].vk);
+            SetDlgItemTextW(page, PREF_APPS_EDIT, L"");
             memcpy(S.cfg.mod, d.mod, sizeof d.mod);
             memcpy(S.cfg.vk, d.vk, sizeof d.vk);
             show_hotkeys();
@@ -1323,231 +1135,632 @@ static INT_PTR CALLBACK page_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
     case WM_INITDIALOG:
-        if (S.theme_tex)
-            S.theme_tex(h, ETDT_ENABLETAB_); /* page background matches the tab body */
         return FALSE;
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT *item = (MEASUREITEMSTRUCT *)lp;
+        if (item->CtlType == ODT_COMBOBOX) {
+            item->itemHeight = dip(h, 26);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT *item = (const DRAWITEMSTRUCT *)lp;
+        if (item->CtlType == ODT_BUTTON) {
+            paint_control(item->hwndItem, item->hDC, draw_pref_button);
+            return TRUE;
+        }
+        if (item->CtlType == ODT_COMBOBOX) {
+            combo_row(item->hwndItem, item->hDC, item->rcItem, (int)item->itemID, item->itemState);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_CTLCOLORDLG:
+        return (INT_PTR)style.paper_brush;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp, style.ink);
+        SetBkColor((HDC)wp, style.high ? GetSysColor(COLOR_WINDOW) : style.field);
+        return (INT_PTR)style.field_brush;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORLISTBOX:
+        SetTextColor((HDC)wp, style.ink);
+        SetBkColor((HDC)wp, style.paper);
+        return (INT_PTR)style.paper_brush;
     case WM_COMMAND:
         page_command(h, LOWORD(wp), HIWORD(wp), (HWND)lp);
         return TRUE;
-    case WM_DRAWITEM: {
-        const DRAWITEMSTRUCT *di = (const DRAWITEMSTRUCT *)lp;
-        int id = (int)di->CtlID, kind = RI_NONE;
-        if (id >= IDC_HK_CLEAR1 && id <= IDC_HK_CLEAR9)
-            kind = RI_CLEAR;
-        else if (id >= IDC_HK_STATE1 && id <= IDC_HK_STATE9) {
-            int hk = id - IDC_HK_STATE1 + 1;
-            kind = !S.cfg.vk[hk] || S.state[hk] == 2 ? RI_NONE : S.state[hk] ? RI_OK : RI_FAIL;
-        } else if (id == IDC_HELPBTN)
-            kind = RI_HELP;
-        draw_round_icon(di, kind);
-        return TRUE;
-    }
-    case WM_CTLCOLORSTATIC:
-        if (GetDlgCtrlID((HWND)lp) == IDC_HINT) { /* secondary text in gray */
-            SetTextColor((HDC)wp, GetSysColor(COLOR_GRAYTEXT));
-            SetBkMode((HDC)wp, TRANSPARENT);
-            return (INT_PTR)GetStockObject(NULL_BRUSH);
-        }
-        break;
     }
     return FALSE;
 }
 
-/* ---- main window ------------------------------------------------------------------------- */
-
-/* The portable version is the program by itself, not an installed copy (update.h). What only
- * an installed copy offers is listed here and shown gray in the portable one. */
-static const struct {
-    unsigned char page;
-    unsigned char id; /* IDC_... */
-} kInstalledOnly[] = {
-    {PG_GENERAL, IDC_AUTOSTART}, /* a shortcut to a file that may be somewhere else tomorrow */
-    {PG_UPDATE, IDC_U_CHECK},    /* an update is the installer: it would make an installation of this copy */
-    {PG_UPDATE, IDC_U_AUTO},     /* so none is looked for either: unticked, whatever the file says */
-    {PG_OCR, IDC_O_INSTALL},     /* the module comes with the portable program or not at all */
-    {PG_OCR, IDC_O_REMOVE},
-};
-
-/* The controls with a text of their own (the .rc has the places and sizes only). */
-static const struct {
-    unsigned char page;
-    unsigned char id; /* IDC_... */
-    unsigned short s; /* S_... */
-} kTexts[] = {
-    {PG_GENERAL, IDC_AUTOSTART, S_G_AUTOSTART},
-    {PG_GENERAL, IDC_OPEN_CAPTURE, S_G_OPEN_CAPTURE},
-    {PG_GENERAL, IDC_TRAY, S_G_TRAY},
-    {PG_GENERAL, IDC_PIN_TOP, S_G_PIN_TOP},
-    {PG_GENERAL, IDC_PIN_TEXT, S_G_PIN_TEXT},
-    {PG_GENERAL, IDC_LANG_LABEL, S_G_LANG},
-    {PG_GENERAL, IDC_THEME_LABEL, S_G_THEME},
-    {PG_GENERAL, IDC_INI_GROUP, S_G_INI_GROUP},
-    {PG_GENERAL, IDC_PATH_LABEL, S_G_PATH},
-    {PG_GENERAL, IDC_OPEN_DIR, S_G_OPEN_DIR},
-    {PG_GENERAL, IDC_OPEN_INI, S_G_OPEN_INI},
-    {PG_CAPTURE, IDC_MODE_LABEL, S_C_MODE},
-    {PG_CAPTURE, IDC_DXGI, S_C_DXGI},
-    {PG_CAPTURE, IDC_GDI, S_C_GDI},
-    {PG_CAPTURE, IDC_DETECT_LABEL, S_C_DETECT},
-    {PG_CAPTURE, IDC_EXIT_ASK, S_C_EXIT_ASK},
-    {PG_CAPTURE, IDC_SAVE_LABEL, S_C_SAVE_DIR},
-    {PG_CAPTURE, IDC_SAVE_PICK, S_C_CHANGE},
-    {PG_CAPTURE, IDC_REC_DIR_LABEL, S_C_REC_DIR},
-    {PG_CAPTURE, IDC_REC_PICK, S_C_CHANGE},
-    {PG_CAPTURE, IDC_NAME_LABEL, S_C_NAME},
-    {PG_CAPTURE, IDC_APP_NAME, S_C_APP_NAME},
-    {PG_CAPTURE, IDC_ALSO_SAVE, S_C_ALSO_SAVE},
-    {PG_HOTKEYS, IDC_HK_LABEL1, S_H_CAPTURE}, /* the rows in the order of HK_* */
-    {PG_HOTKEYS, IDC_HK_LABEL2, S_H_COPY},
-    {PG_HOTKEYS, IDC_HK_LABEL3, S_H_QUICK},
-    {PG_HOTKEYS, IDC_HK_LABEL4, S_H_PIN},
-    {PG_HOTKEYS, IDC_HK_LABEL5, S_H_TOGGLE},
-    {PG_HOTKEYS, IDC_HK_LABEL6, S_H_PICK},
-    {PG_HOTKEYS, IDC_HK_LABEL7, S_H_RECORD},
-    {PG_HOTKEYS, IDC_HK_LABEL8, S_H_OCR},
-    {PG_HOTKEYS, IDC_HK_LABEL9, S_H_OCRCOPY},
-    {PG_HOTKEYS, IDC_HINT, S_H_HINT},
-    {PG_HOTKEYS, IDC_HK_FULLSCREEN, S_H_FULLSCREEN},
-    {PG_HOTKEYS, IDC_HK_APPS_LABEL, S_H_APPS},
-    {PG_HOTKEYS, IDC_HK_APPS, S_H_APPS_BTN},
-    {PG_HOTKEYS, IDC_BUILTIN, S_H_BUILTIN},
-    {PG_UPDATE, IDC_U_CHECK, S_U_CHECK_BTN},
-    {PG_UPDATE, IDC_U_INSTALL, S_U_INSTALL_BTN},
-    {PG_UPDATE, IDC_U_AUTO, S_U_AUTO},
-    {PG_UPDATE, IDC_HINT, S_U_HINT},
-    {PG_OCR, IDC_O_REMOVE, S_O_REMOVE_BTN},
-    {PG_OCR, IDC_HINT, S_O_HINT},
-    {PG_ABOUT, IDC_TAGLINE, S_TAGLINE},
-    {PG_ABOUT, IDC_LICENSE, S_A_LICENSE},
-};
-_Static_assert(S_COUNT <= 65536, "kTexts keeps text numbers in 16 bits");
-
-/* The two ways to capture say what they cost when the mouse rests on them. */
-static void mode_tips(HWND page)
+/* A single native tooltip serves all pages. Creating a top-level tooltip for
+ * each tab synchronously stalls the UI thread during the first click. */
+static HWND pref_tip;
+static void add_pref_tip(HWND page, int field, WCHAR *text)
 {
-    HWND tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP, CW_USEDEFAULT,
-                               CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, page, NULL, S.inst, NULL);
-    for (int i = 0; i < 2; i++) { /* IDC_DXGI, IDC_GDI */
-        TTTOOLINFOW ti = {sizeof ti, TTF_IDISHWND | TTF_SUBCLASS, page, (UINT_PTR)GetDlgItem(page, IDC_DXGI + i)};
-        ti.lpszText = (WCHAR *)g_tr[S_C_DXGI_TIP + i];
-        SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    HWND control = GetDlgItem(page, field);
+    if (!control)
+        return;
+    if (!pref_tip) {
+        pref_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, S.dlg, NULL, S.inst, NULL);
+        if (!pref_tip)
+            return;
+        SendMessageW(pref_tip, TTM_SETMAXTIPWIDTH, 0, dip(S.dlg, 480));
+    }
+    TTTOOLINFOW tool = {sizeof tool, TTF_IDISHWND | TTF_SUBCLASS, page, (UINT_PTR)control};
+    tool.lpszText = text;
+    SendMessageW(pref_tip, TTM_ADDTOOLW, 0, (LPARAM)&tool);
+}
+static void move_page(void)
+{
+    HWND page = S.page[S.active_page];
+    RECT r;
+    GetWindowRect(page, &r);
+    MapWindowPoints(NULL, S.viewport, (POINT *)&r, 2);
+    if (r.left == -S.scroll[SB_HORZ] && r.top == -S.scroll[SB_VERT] && r.right - r.left == S.page_size.cx &&
+        r.bottom - r.top == S.page_size.cy)
+        return;
+    SetWindowPos(page, NULL, -S.scroll[SB_HORZ], -S.scroll[SB_VERT], S.page_size.cx, S.page_size.cy,
+                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
+}
+
+static bool scroll_info(int axis, SCROLLINFO *info)
+{
+    *info = (SCROLLINFO){sizeof *info, SIF_ALL};
+    return axis == SB_VERT && S.scroll_bar && S.active_page >= 0 && GetScrollInfo(S.scroll_bar, SB_CTL, info) &&
+           info->nPage > 0 && info->nMax + 1 > (int)info->nPage;
+}
+
+static void scroll_to(int axis, const SCROLLINFO *info, int position)
+{
+    int at = CLAMPI(position, 0, info->nMax + 1 - (int)info->nPage);
+    if (at != S.scroll[axis]) {
+        S.scroll[axis] = at;
+        SetScrollPos(S.scroll_bar, SB_CTL, at, FALSE);
+        InvalidateRect(S.scroll_bar, NULL, FALSE);
+        move_page();
     }
 }
 
-static void select_page(int i)
+static int scroll_line(int axis)
 {
-    for (int k = 0; k < PG_COUNT; k++)
-        ShowWindow(S.page[k], k == i ? SW_SHOW : SW_HIDE);
+    RECT step = {0, 0, 13, 8};
+    MapDialogRect(S.page[S.active_page], &step);
+    return MAXI(1, axis == SB_HORZ ? step.right : step.bottom);
 }
 
+static bool scroll_request(int axis, UINT command)
+{
+    SCROLLINFO info;
+    if (!scroll_info(axis, &info))
+        return false;
+    int at = info.nPos;
+    switch (command) {
+    case SB_LINEUP: at -= scroll_line(axis); break;
+    case SB_LINEDOWN: at += scroll_line(axis); break;
+    case SB_PAGEUP: at -= (int)info.nPage; break;
+    case SB_PAGEDOWN: at += (int)info.nPage; break;
+    case SB_TOP: at = 0; break;
+    case SB_BOTTOM: at = info.nMax; break;
+    case SB_THUMBTRACK:
+    case SB_THUMBPOSITION: at = info.nTrackPos; break;
+    default: return false;
+    }
+    scroll_to(axis, &info, at);
+    return true;
+}
+
+static bool scroll_wheel(UINT message, WPARAM wp)
+{
+    bool horizontal = message == WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT);
+    int axis = horizontal ? SB_HORZ : SB_VERT;
+    SCROLLINFO info;
+    if (!scroll_info(axis, &info))
+        return false;
+    UINT lines = 3;
+    SystemParametersInfoW(horizontal ? SPI_GETWHEELSCROLLCHARS : SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    int delta = GET_WHEEL_DELTA_WPARAM(wp);
+    S.wheel[axis] += message == WM_MOUSEHWHEEL ? delta : -delta;
+    int steps = S.wheel[axis] / WHEEL_DELTA;
+    S.wheel[axis] %= WHEEL_DELTA;
+    int step = lines >= info.nPage ? (int)info.nPage : (int)lines * scroll_line(axis);
+    scroll_to(axis, &info, info.nPos + steps * step);
+    return true;
+}
+
+static void reveal_control(HWND control)
+{
+    if (!S.viewport || S.active_page < 0 || !IsChild(S.page[S.active_page], control))
+        return;
+    RECT bounds, view;
+    if (!GetWindowRect(control, &bounds) || !GetClientRect(S.viewport, &view))
+        return;
+    MapWindowPoints(NULL, S.viewport, (POINT *)&bounds, 2);
+    const LONG first[] = {bounds.left, bounds.top}, last[] = {bounds.right, bounds.bottom}, size[] = {view.right, view.bottom};
+    for (int axis = SB_HORZ; axis <= SB_VERT; axis++) {
+        SCROLLINFO info;
+        if (scroll_info(axis, &info)) {
+            int delta = first[axis] < 0 || last[axis] - first[axis] > size[axis] ? first[axis]
+                                                                              : MAXI(0, last[axis] - size[axis]);
+            scroll_to(axis, &info, info.nPos + delta);
+        }
+    }
+}
+
+static LRESULT CALLBACK viewport_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_VSCROLL || m == WM_HSCROLL) {
+        scroll_request(m == WM_VSCROLL ? SB_VERT : SB_HORZ, LOWORD(wp));
+        return 0;
+    }
+    if ((m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && scroll_wheel(m, wp))
+        return 0;
+    if (m == WM_ERASEBKGND) {
+        RECT r;
+        GetClientRect(h, &r);
+        FillRect((HDC)wp, &r, style.paper_brush);
+        return 1;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK scrollbar_style(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
+{
+    if (!style.high && (m == WM_PAINT || m == WM_PRINTCLIENT || (m == WM_PRINT && (l & PRF_CLIENT)))) {
+        PAINTSTRUCT ps;
+        HDC dc = m == WM_PAINT ? BeginPaint(h, &ps) : (HDC)w;
+        RECT r;
+        GetClientRect(h, &r);
+        FillRect(dc, &r, style.paper_brush);
+        SCROLLINFO info;
+        SCROLLBARINFO thumb = {sizeof thumb};
+        if (scroll_info(SB_VERT, &info) && GetScrollBarInfo(h, OBJID_CLIENT, &thumb) &&
+            thumb.xyThumbBottom > thumb.xyThumbTop) {
+            int width = MAXI(2, dip(h, 3));
+            RECT track = {(r.right - width) / 2, thumb.xyThumbTop, (r.right + width) / 2, thumb.xyThumbBottom};
+            shape(dc, track, width, tone(style.paper, style.ink, 90));
+        }
+        if (m == WM_PAINT)
+            EndPaint(h, &ps);
+        return 0;
+    }
+    return S.subclass_default(h, m, w, l);
+}
+static LRESULT CALLBACK scroll_control(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
+{
+    /* WM_TIMER is delivered after pending paints. A long list of native
+     * children can otherwise consume an entire animation before the next tick. */
+    if ((m == WM_PAINT || m == WM_NCPAINT) && style.wave && style.wave != h && !style.painting) {
+        double t = now_ms();
+        if (t - style.last_ink >= 16 && t - style.ripple.began < RIPPLE_MS && IsWindowVisible(style.wave)) {
+            style.last_ink = t;
+            RedrawWindow(style.wave, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+        }
+    }
+    /* These children have no frame or scrollbar. Letting DefWindowProc paint
+     * an empty non-client area on every shortcut row stalls the next frame. */
+    if (m == WM_NCPAINT && data)
+        return 0;
+    if (m == WM_KEYDOWN && wp == VK_RETURN) {
+        int cid = GetDlgCtrlID(h);
+        int submit = cid == IDC_REC_DIR      ? PREF_REC_APPLY
+                     : cid == IDC_SAVE_DIR   ? PREF_SCREEN_APPLY
+                     : cid == PREF_APPS_EDIT ? PREF_APPS_APPLY
+                                             : 0;
+        if (submit) {
+            SendDlgItemMessageW(GetParent(h), submit, BM_CLICK, 0, 0);
+            return 0;
+        }
+    }
+    if (m == WM_SETFOCUS)
+        reveal_control(h);
+    if ((m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && !SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) && scroll_wheel(m, wp))
+        return 0;
+    if (m == WM_KEYDOWN && (wp == VK_PRIOR || wp == VK_NEXT) &&
+        !(SendMessageW(h, WM_GETDLGCODE, wp, 0) & (DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTCHARS)) &&
+        scroll_request(SB_VERT, wp == VK_PRIOR ? SB_PAGEUP : SB_PAGEDOWN))
+        return 0;
+    return S.subclass_default(h, m, wp, lp);
+}
+
+#include "preferences_pages.inc"
+
+static void populate_page(int i);
+static int rail_width(HWND h, int width)
+{
+    return MINI(dip(h, 146), MAXI(dip(h, 84), width / 4));
+}
+
+static void layout_pages(void)
+{
+    if (!S.viewport || S.active_page < 0)
+        return;
+    RECT r;
+    GetClientRect(S.dlg, &r);
+    int w = r.right, ht = r.bottom, nav = rail_width(S.dlg, w);
+    int row = MINI(dip(S.dlg, 39), MAXI(1, (ht - dip(S.dlg, 12)) / PG_COUNT));
+    for (int i = 0; i < PG_COUNT; i++)
+        SetWindowPos(S.nav[i], NULL, dip(S.dlg, 6), dip(S.dlg, 6) + i * row, nav - dip(S.dlg, 12), row,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    int body = MAXI(1, w - nav);
+    bool status = GetWindowTextLengthW(S.notice) > 0;
+    int note = 0;
+    if (status) {
+        WCHAR msg[1024];
+        GetWindowTextW(S.notice, msg, COUNTOF(msg));
+        Flow f = {.page = S.dlg};
+        note = MINI(ht / 3, measured(&f, msg, MAXI(1, body - dip(S.dlg, 40)), style.body) + dip(S.dlg, 16));
+    }
+    SetWindowPos(S.notice, NULL, nav + dip(S.dlg, 16), ht - note, MAXI(1, body - dip(S.dlg, 32)), note,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    int gutter = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(S.dlg));
+    SetWindowPos(S.viewport, NULL, nav, 0, MAXI(1, body - gutter), MAXI(1, ht - note), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(S.scroll_bar, NULL, w - gutter, 0, gutter, MAXI(1, ht - note), SWP_NOZORDER | SWP_NOACTIVATE);
+    int i = S.active_page;
+    /* Always reserve the scrollbar gutter. Switching pages leaves the columns in place. */
+    if (S.last_width != w) {
+        memset(S.page_width, 0, sizeof S.page_width);
+        S.last_width = w;
+    }
+    int cols = MAXI(1, body - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(S.dlg)));
+    if (S.page_width[i] != cols) {
+        S.page_width[i] = cols;
+        S.page_height[i] = compose_page(i, cols, false);
+    }
+    SCROLLINFO info = {sizeof info, SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL, 0,
+                       MAXI(0, S.page_height[i] - 1), (UINT)MAXI(1, ht - note)};
+    S.scroll[SB_VERT] = CLAMPI(S.scroll[SB_VERT], 0, MAXI(0, S.page_height[i] - ht + note));
+    info.nPos = S.scroll[SB_VERT];
+    SetScrollInfo(S.scroll_bar, SB_CTL, &info, FALSE);
+    InvalidateRect(S.scroll_bar, NULL, FALSE);
+    S.page_size = (SIZE){cols, MAXI(ht - note, S.page_height[i])};
+    move_page();
+}
+static bool ensure_page(int i)
+{
+    if (!S.page[i]) {
+        S.page[i] = lang_dialog_create(S.inst, IDD_PAGE_GENERAL, S.viewport, page_proc);
+        if (!S.page[i])
+            return false;
+        RECT view;
+        GetClientRect(S.dlg, &view);
+        int width = view.right - rail_width(S.dlg, view.right) - GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(S.dlg));
+        S.page_width[i] = MAXI(1, width);
+        S.page_height[i] = compose_page(i, S.page_width[i], true);
+        populate_page(i);
+    }
+    return true;
+}
+static void select_page(int i)
+{
+    if (i < 0 || i >= PG_COUNT || !S.viewport)
+        return;
+    if (S.active_page == i && S.page[i])
+        return;
+    int old = S.active_page;
+    bool had_notice = GetWindowTextLengthW(S.notice) != 0;
+    if (pref_tip)
+        SendMessageW(pref_tip, TTM_ACTIVATE, FALSE, 0);
+    if (old >= 0)
+        InvalidateRect(S.nav[old], NULL, FALSE);
+    if (had_notice) {
+        SetWindowTextW(S.notice, L"");
+        ShowWindow(S.notice, SW_HIDE);
+    }
+    S.active_page = i;
+    S.scroll[SB_VERT] = 0;
+    S.wheel[SB_VERT] = 0;
+    if (S.confirm_update) {
+        S.confirm_update = false;
+        SetDlgItemTextW(S.page[PG_UPDATE], IDC_U_INSTALL, T(U_INSTALL_BTN));
+    }
+    if (!ensure_page(i)) {
+        S.active_page = old;
+        if (pref_tip)
+            SendMessageW(pref_tip, TTM_ACTIVATE, TRUE, 0);
+        return;
+    }
+    if (i == PG_HOTKEYS)
+        PostMessageW(S.dlg, WM_APP + 30, 0, 0);
+    if (old >= 0 && S.page_width[i] && !had_notice) {
+        RECT view;
+        GetClientRect(S.viewport, &view);
+        SCROLLINFO info = {sizeof info,
+                           SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+                           0,
+                           MAXI(0, S.page_height[i] - 1),
+                           (UINT)view.bottom,
+                           0};
+        SetScrollInfo(S.scroll_bar, SB_CTL, &info, FALSE);
+        InvalidateRect(S.scroll_bar, NULL, FALSE);
+        S.page_size = (SIZE){S.page_width[i], MAXI(view.bottom, S.page_height[i])};
+        move_page();
+    } else
+        layout_pages();
+    /* Keep inactive pages allocated but hidden: they cannot paint, take focus,
+     * or receive accessibility hit tests while another page is in front. */
+    if (old >= 0) {
+        HWND prior = S.page[old];
+        if (IsChild(prior, GetFocus()))
+            SetFocus(S.nav[i]);
+        SetWindowPos(prior, NULL, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING);
+    }
+    HWND next = S.page[i];
+    UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING;
+    if (!(GetWindowLongPtrW(next, GWL_STYLE) & WS_VISIBLE))
+        flags |= SWP_SHOWWINDOW;
+    SetWindowPos(next, HWND_TOP, 0, 0, 0, 0, flags);
+    if (pref_tip)
+        SendMessageW(pref_tip, TTM_ACTIVATE, TRUE, 0);
+    RECT visible;
+    GetClientRect(S.viewport, &visible);
+    OffsetRect(&visible, S.scroll[SB_HORZ], S.scroll[SB_VERT]);
+    RedrawWindow(next, &visible, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_NOFRAME);
+    InvalidateRect(S.nav[i], NULL, FALSE);
+}
+static void fit_settings(HWND window)
+{
+    RECT rect;
+    if (!GetWindowRect(window, &rect))
+        return;
+    POINT at = {rect.left, rect.top};
+    HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info = {sizeof info};
+    UINT dpi = GetDpiForWindow(window);
+    if (!GetMonitorInfoW(monitor, &info) || !dpi || !S.natural_dpi)
+        return;
+    const RECT *work = &info.rcWork;
+    int width = MulDiv(S.natural_window.cx, dpi, S.natural_dpi), height = MulDiv(S.natural_window.cy, dpi, S.natural_dpi);
+    /* Give a required vertical scrollbar room when the work area allows it,
+     * so it does not force a horizontal scrollbar. */
+    if (S.viewport && height > work->bottom - work->top)
+        width += GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+    int w = MINI(width, work->right - work->left);
+    int h = MINI(height, work->bottom - work->top);
+    at.x = CLAMPI(at.x, work->left, work->right - w);
+    at.y = CLAMPI(at.y, work->top, work->bottom - h);
+    if (w > 0 && h > 0 && (at.x != rect.left || at.y != rect.top || w != rect.right - rect.left || h != rect.bottom - rect.top))
+        SetWindowPos(window, NULL, at.x, at.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void populate_page(int i)
+{
+    HWND p = S.page[i];
+    WCHAR t[128];
+    switch (i) {
+    case PG_GENERAL:
+        add_pref_tip(p, IDC_INI_PATH, S.ini_path);
+        wsprintfW(t, T(G_LANG_AUTO), lang_name(lang_system()));
+        SendDlgItemMessageW(p, IDC_LANG, CB_ADDSTRING, 0, (LPARAM)t);
+        for (int k = 0; k < LG_COUNT; k++)
+            SendDlgItemMessageW(p, IDC_LANG, CB_ADDSTRING, 0, (LPARAM)lang_name(k));
+        for (int k = 0; k <= THEME_DARK; k++)
+            SendDlgItemMessageW(p, IDC_THEME, CB_ADDSTRING, 0, (LPARAM)g_tr[S_G_THEME_AUTO + k]);
+        SendDlgItemMessageW(p, IDC_LANG, CB_SETCURSEL, lang_choice() + 1, 0);
+        SendDlgItemMessageW(p, IDC_THEME, CB_SETCURSEL, S.cfg.theme, 0);
+        CheckDlgButton(p, IDC_AUTOSTART, autostart_on());
+        EnableWindow(GetDlgItem(p, IDC_AUTOSTART), !S.portable);
+        CheckDlgButton(p, IDC_TRAY, S.cfg.tray);
+        CheckDlgButton(p, IDC_OPEN_CAPTURE, S.cfg.open_capture);
+        break;
+    case PG_CAPTURE:
+        for (int k = 0; k <= DETECT_ELEMENTS; k++)
+            SendDlgItemMessageW(p, IDC_DETECT, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_DETECT_CONTROLS + k]);
+        SendDlgItemMessageW(p, IDC_DETECT, CB_SETCURSEL, S.cfg.detect, 0);
+        for (int k = 0; k < 2; k++)
+            SendDlgItemMessageW(p, IDC_APP_TITLE, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_APP_PROGRAM + k]);
+        SendDlgItemMessageW(p, IDC_APP_TITLE, CB_SETCURSEL, S.cfg.app_title, 0);
+        EnableWindow(GetDlgItem(p, IDC_APP_TITLE), S.cfg.app_name);
+        CheckDlgButton(p, IDC_APP_NAME, S.cfg.app_name);
+        CheckDlgButton(p, IDC_ALSO_SAVE, S.cfg.also_save);
+        CheckDlgButton(p, IDC_EXIT_ASK, S.cfg.exit_ask);
+        CheckRadioButton(p, IDC_DXGI, IDC_GDI, S.cfg.gdi ? IDC_GDI : IDC_DXGI);
+        show_names();
+        SendDlgItemMessageW(p, IDC_NAME, CB_SETCURSEL, S.cfg.name, 0);
+        show_save_dir();
+        add_pref_tip(p, IDC_DXGI, (WCHAR *)T(C_DXGI_TIP));
+        add_pref_tip(p, IDC_GDI, (WCHAR *)T(C_GDI_TIP));
+        break;
+    case PG_PIN:
+        CheckDlgButton(p, IDC_PIN_TOP, S.cfg.pin_top);
+        CheckDlgButton(p, IDC_PIN_TEXT, S.cfg.pin_text);
+        break;
+    case PG_RECORD:
+        add_pref_tip(p, IDC_SAVE_LABEL, S.shared_path);
+        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"MP4 (H.264)");
+        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"WMV (WMV9)");
+        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, S.cfg.rec_format, 0);
+        show_save_dir();
+        show_rec_dir();
+        break;
+    case PG_PICKER:
+        CheckDlgButton(p, PREF_LIVE, S.cfg.picker_live);
+        CheckDlgButton(p, PREF_PICK_FMT, S.cfg.color_hex);
+        CheckDlgButton(p, PREF_PICK_FMT + 60, !S.cfg.color_hex);
+        break;
+    case PG_HOTKEYS:
+        show_hotkeys();
+        for (int k = 0; k < BK_COUNT; k++)
+            SendDlgItemMessageW(p, PREF_BIND + k, HKM_SETKEY, S.cfg.builtin[k].mod, S.cfg.builtin[k].vk);
+        CheckDlgButton(p, IDC_HK_FULLSCREEN, S.cfg.block_fullscreen);
+        SetDlgItemTextW(p, PREF_APPS_EDIT, S.cfg.block_apps);
+        break;
+    case PG_UPDATE:
+        wsprintfW(t, T(U_VERSION), SNIPLITE_VERSION);
+        SetDlgItemTextW(p, IDC_U_VERSION, t);
+        CheckDlgButton(p, IDC_U_AUTO, S.cfg.auto_update && !S.portable);
+        EnableWindow(GetDlgItem(p, IDC_U_AUTO), !S.portable);
+        EnableWindow(GetDlgItem(p, IDC_U_CHECK), !S.portable);
+        ShowWindow(GetDlgItem(p, IDC_U_INSTALL), SW_HIDE);
+        break;
+    case PG_OCR:
+        SendDlgItemMessageW(p, IDC_O_BAR, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        ocr_show();
+        break;
+    case PG_ABOUT:
+        SetDlgItemTextW(p, IDC_VERSION,
+                        S.portable ? L"SnipLite " SNIPLITE_VERSION L" portable" : L"SnipLite " SNIPLITE_VERSION);
+        break;
+    }
+}
+#define PREF_PREPARE_TIMER 8572
 static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
     case WM_INITDIALOG: {
         S.dlg = h;
-        S.tabs = GetDlgItem(h, IDC_TABS);
-        HICON big = LoadImageW(S.inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXICON),
-                               GetSystemMetrics(SM_CYICON), 0);
-        HICON small = LoadImageW(S.inst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-                                 GetSystemMetrics(SM_CYSMICON), 0);
-        SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)big);
-        SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)small);
+        S.active_page = -1;
+        pref_palette();
+        pref_fonts(h);
+        RECT rect;
+        GetWindowRect(h, &rect);
+        S.natural_window = (SIZE){rect.right - rect.left, rect.bottom - rect.top};
+        S.natural_dpi = GetDpiForWindow(h);
+        fit_settings(h);
+        S.viewport = CreateWindowExW(WS_EX_CONTROLPARENT, kViewport, NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0,
+                                     0, 0, 0, h, NULL, S.inst, NULL);
+        S.scroll_bar =
+            CreateWindowW(L"ScrollBar", NULL, WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 0, 0, h, NULL, S.inst, NULL);
+        if (S.subclass)
+            S.subclass(S.scroll_bar, scrollbar_style, 2, 0);
+        S.notice =
+            CreateWindowW(L"Static", L"", WS_CHILD | SS_NOPREFIX, 0, 0, 0, 0, h, (HMENU)PREF_STATUS, S.inst, NULL);
+        SendMessageW(S.notice, WM_SETFONT, (WPARAM)style.body, FALSE);
         SetPropW(h, SETTINGS_MARK, (HANDLE)1);
         SetWindowTextW(h, T(SETTINGS_TITLE));
-        static const int ids[PG_COUNT] = {IDD_PAGE_GENERAL, IDD_PAGE_CAPTURE, IDD_PAGE_HOTKEYS, IDD_PAGE_UPDATE,
-                                           IDD_PAGE_OCR,     IDD_PAGE_ABOUT};
-        RECT rc;
-        GetWindowRect(S.tabs, &rc);
-        MapWindowPoints(NULL, h, (POINT *)&rc, 2);
-        for (int i = 0; i < PG_COUNT; i++) {
-            TCITEMW ti = {0};
-            ti.mask = TCIF_TEXT;
-            ti.pszText = (WCHAR *)g_tr[S_TAB_GENERAL + i];
-            SendMessageW(S.tabs, TCM_INSERTITEMW, (WPARAM)i, (LPARAM)&ti);
-        }
-        SendMessageW(S.tabs, TCM_ADJUSTRECT, FALSE, (LPARAM)&rc);
-        for (int i = 0; i < PG_COUNT; i++) {
-            S.page[i] = lang_dialog_create(S.inst, ids[i], h, page_proc);
-            SetWindowPos(S.page[i], HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
-            SetDlgItemTextW(S.page[i], IDC_DEFAULTS, T(DEFAULTS));
-        }
-        for (int i = 0; i < COUNTOF(kTexts); i++)
-            SetDlgItemTextW(S.page[kTexts[i].page], kTexts[i].id, g_tr[kTexts[i].s]);
+        SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)LoadIconW(S.inst, MAKEINTRESOURCEW(IDI_APP)));
         S.portable = !update_installed_copy();
-        for (int i = 0; S.portable && i < COUNTOF(kInstalledOnly); i++)
-            EnableWindow(GetDlgItem(S.page[kInstalledOnly[i].page], kInstalledOnly[i].id), FALSE);
-        HWND g = S.page[PG_GENERAL], c = S.page[PG_CAPTURE];
-        CheckDlgButton(g, IDC_AUTOSTART, autostart_on() ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g, IDC_OPEN_CAPTURE, S.cfg.open_capture ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g, IDC_TRAY, S.cfg.tray ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g, IDC_PIN_TOP, S.cfg.pin_top ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(g, IDC_PIN_TEXT, S.cfg.pin_text ? BST_CHECKED : BST_UNCHECKED);
-        WCHAR t[96]; /* the languages: what Windows uses, then each by its own name */
-        wsprintfW(t, T(G_LANG_AUTO), lang_name(lang_system()));
-        SendDlgItemMessageW(g, IDC_LANG, CB_ADDSTRING, 0, (LPARAM)t);
-        for (int i = 0; i < LG_COUNT; i++)
-            SendDlgItemMessageW(g, IDC_LANG, CB_ADDSTRING, 0, (LPARAM)lang_name(i));
-        SendDlgItemMessageW(g, IDC_LANG, CB_SETCURSEL, (WPARAM)(lang_choice() + 1), 0);
-        for (int i = 0; i <= THEME_DARK; i++) /* in the order of THEME_* */
-            SendDlgItemMessageW(g, IDC_THEME, CB_ADDSTRING, 0, (LPARAM)g_tr[S_G_THEME_AUTO + i]);
-        SendDlgItemMessageW(g, IDC_THEME, CB_SETCURSEL, (WPARAM)S.cfg.theme, 0);
-        WCHAR ini[MAX_PATH];
-        config_path(ini, MAX_PATH);
-        SetDlgItemTextW(g, IDC_INI_PATH, ini);
-        CheckRadioButton(c, IDC_DXGI, IDC_GDI, S.cfg.gdi ? IDC_GDI : IDC_DXGI);
-        mode_tips(c);
-        for (int i = 0; i <= DETECT_ELEMENTS; i++) /* in the order of DETECT_* */
-            SendDlgItemMessageW(c, IDC_DETECT, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_DETECT_CONTROLS + i]);
-        SendDlgItemMessageW(c, IDC_DETECT, CB_SETCURSEL, (WPARAM)S.cfg.detect, 0);
-        CheckDlgButton(c, IDC_EXIT_ASK, S.cfg.exit_ask ? BST_CHECKED : BST_UNCHECKED);
-        show_save_dir();
-        show_rec_dir();
-        show_names();
-        CheckDlgButton(c, IDC_APP_NAME, S.cfg.app_name ? BST_CHECKED : BST_UNCHECKED);
-        for (int i = 0; i < 2; i++) /* in the order of app_title */
-            SendDlgItemMessageW(c, IDC_APP_TITLE, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_APP_PROGRAM + i]);
-        SendDlgItemMessageW(c, IDC_APP_TITLE, CB_SETCURSEL, (WPARAM)S.cfg.app_title, 0);
-        EnableWindow(GetDlgItem(c, IDC_APP_TITLE), S.cfg.app_name);
-        CheckDlgButton(c, IDC_ALSO_SAVE, S.cfg.also_save ? BST_CHECKED : BST_UNCHECKED);
-        SetDlgItemTextW(S.page[PG_ABOUT], IDC_VERSION,
-                        S.portable ? L"sniplite " SNIPLITE_VERSION L" portable" : L"sniplite " SNIPLITE_VERSION);
-        SetDlgItemTextW(S.page[PG_ABOUT], IDC_PROJECT, UPDATE_HOST UPDATE_REPO); /* the link is its own text */
-        HWND u = S.page[PG_UPDATE];
-        wsprintfW(t, T(U_VERSION), SNIPLITE_VERSION);
-        SetDlgItemTextW(u, IDC_U_VERSION, t);
-        CheckDlgButton(u, IDC_U_AUTO, S.cfg.auto_update && !S.portable ? BST_CHECKED : BST_UNCHECKED);
-        ShowWindow(GetDlgItem(u, IDC_U_INSTALL), SW_HIDE);
-        SendDlgItemMessageW(S.page[PG_OCR], IDC_O_BAR, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-        ocr_show();
-        show_hotkeys();
-        HWND k = S.page[PG_HOTKEYS];
-        CheckDlgButton(k, IDC_HK_FULLSCREEN, S.cfg.block_fullscreen ? BST_CHECKED : BST_UNCHECKED);
-        daemon_cmd(L"_hkstate", NULL);
-        SendMessageW(S.tabs, TCM_SETCURSEL, (WPARAM)S.start_page, 0);
+        S.custom = *S.cfg.rec_dir != 0;
+        config_path(S.ini_path, COUNTOF(S.ini_path));
+        for (int i = 0; i < PG_COUNT; i++) {
+            HWND b = CreateWindowW(L"Button", g_tr[kTabLabels[i]], WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                   0, 0, 0, 0, h, (HMENU)(INT_PTR)(PREF_NAV + i), S.inst, NULL);
+            S.nav[i] = b;
+            if (S.subclass)
+                S.subclass(b, pref_button_proc, 2, 0);
+        }
         select_page(S.start_page);
+        SetFocus(S.nav[S.start_page]);
+        SetTimer(h, PREF_PREPARE_TIMER, 100, NULL);
         if (S.start_page == PG_UPDATE)
             upd_check();
         if (S.start_page == PG_OCR && S.ocr_auto)
             ocr_install();
         S.ocr_auto = false;
-        SetForegroundWindow(h);
-        if (S.reopen) { /* back where it was, on the control that was used */
-            S.reopen = false;
-            SetWindowPos(h, NULL, S.at.x, S.at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-            SetFocus(GetDlgItem(g, IDC_LANG));
-            return FALSE;
+        return FALSE;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT *item = (DRAWITEMSTRUCT *)lp;
+        if (item->CtlType == ODT_BUTTON && item->CtlID >= PREF_NAV && item->CtlID < PREF_NAV + PG_COUNT) {
+            paint_control(item->hwndItem, item->hDC, draw_pref_button);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_TIMER:
+        if (wp == PREF_PREPARE_TIMER) {
+            /* These two pages create the most native controls. Prepare one per
+             * idle interval after the dialog opens, outside pointer feedback. */
+            if (style.wave || GetCapture())
+                return TRUE;
+            if (!S.page[PG_CAPTURE] && ensure_page(PG_CAPTURE))
+                return TRUE;
+            KillTimer(h, PREF_PREPARE_TIMER);
+            ensure_page(PG_HOTKEYS);
+            return TRUE;
+        }
+        if (wp == PREF_WAVE_TIMER) {
+            HWND target = style.wave;
+            if (!target || now_ms() - style.ripple.began >= RIPPLE_MS) {
+                KillTimer(h, PREF_WAVE_TIMER);
+                style.wave = NULL;
+            }
+            if (target && IsWindowVisible(target))
+                RedrawWindow(target, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            return TRUE;
+        }
+        break;
+    case WM_CTLCOLORSCROLLBAR:
+        return (INT_PTR)style.paper_brush;
+    case WM_CTLCOLORDLG:
+        return (INT_PTR)style.rail_brush;
+    case WM_CTLCOLORSTATIC:
+        SetBkColor((HDC)wp, style.paper);
+        SetTextColor((HDC)wp, style.ink);
+        return (INT_PTR)style.paper_brush;
+    case WM_DESTROY:
+        if (S.reload_pending) {
+            S.reload_pending = false;
+            daemon_cmd(L"_reload", NULL);
+        }
+        RemovePropW(h, SETTINGS_MARK);
+        S.viewport = NULL;
+        S.notice = NULL;
+        memset(S.page, 0, sizeof S.page);
+        memset(S.page_width, 0, sizeof S.page_width);
+        if (style.body)
+            DeleteObject(style.body);
+        if (style.heading)
+            DeleteObject(style.heading);
+        if (style.title)
+            DeleteObject(style.title);
+        pref_tip = NULL; /* Windows destroys the owned tooltip with this dialog. */
+        if (style.button_dc) DeleteDC(style.button_dc);
+        if (style.button_bitmap) DeleteObject(style.button_bitmap);
+        style.button_dc = NULL;
+        style.button_bitmap = NULL;
+        style.button_bits = NULL;
+        style.button_w = style.button_h = 0;
+        mem_free(style.marks);
+        style.marks = NULL;
+        style.mark_size = 0;
+        mem_free(style.glyphs);
+        style.glyphs = NULL;
+        if (style.field_brush)
+            DeleteObject(style.field_brush);
+        if (style.paper_brush)
+            DeleteObject(style.paper_brush);
+        if (style.rail_brush)
+            DeleteObject(style.rail_brush);
+        memset(&style, 0, sizeof style);
+        return FALSE;
+    case WM_VSCROLL:
+        if ((HWND)lp == S.scroll_bar) {
+            scroll_request(SB_VERT, LOWORD(wp));
+            return TRUE;
+        }
+        break;
+    case WM_SIZE:
+        layout_pages();
+        return FALSE;
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        pref_palette();
+        RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
+        return FALSE;
+    case WM_DPICHANGED:
+    case WM_DISPLAYCHANGE:
+        PostMessageW(h, WM_APP_LAYOUT_PAGES, 0, 0);
+        return FALSE;
+    case WM_APP_LAYOUT_PAGES:
+        pref_fonts(h);
+        SendMessageW(S.notice, WM_SETFONT, (WPARAM)style.body, FALSE);
+        memset(S.page_width, 0, sizeof S.page_width);
+        layout_pages();
+        reveal_control(GetFocus());
+        return TRUE;
+    case WM_APP + 29:
+        if (S.reload_pending) {
+            S.reload_pending = false;
+            daemon_cmd(L"_reload", NULL);
         }
         return TRUE;
-    }
-    case WM_DESTROY:
-        RemovePropW(h, SETTINGS_MARK);
-        return FALSE;
-    case WM_NOTIFY: {
-        const NMHDR *nm = (const NMHDR *)lp;
-        if (nm->idFrom == IDC_TABS && nm->code == TCN_SELCHANGE)
-            select_page((int)SendMessageW(S.tabs, TCM_GETCURSEL, 0, 0));
+    case WM_APP + 30:
+        daemon_cmd(L"_hkstate", NULL);
         return TRUE;
-    }
     case WM_APP_UPD_CHECKED:
         upd_checked((int)wp);
         return TRUE;
@@ -1567,18 +1780,21 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         upd_done((DWORD)wp);
         return TRUE;
     case WM_ACTIVATE: /* back in front: a pin's menu and the exit question each change a switch of their own */
-        if (LOWORD(wp) != WA_INACTIVE && IsWindow(S.page[PG_CAPTURE])) {
+        if (LOWORD(wp) != WA_INACTIVE && (S.page[PG_PIN] || S.page[PG_CAPTURE] || S.page[PG_PICKER])) {
             Config f;
-            config_load(&f);
-            S.cfg.pin_top = f.pin_top;
-            S.cfg.exit_ask = f.exit_ask;
-            CheckDlgButton(S.page[PG_GENERAL], IDC_PIN_TOP, f.pin_top ? BST_CHECKED : BST_UNCHECKED);
-            CheckDlgButton(S.page[PG_CAPTURE], IDC_EXIT_ASK, f.exit_ask ? BST_CHECKED : BST_UNCHECKED);
+            if (config_load(&f)) {
+                S.saved.pin_top = S.cfg.pin_top = f.pin_top;
+                S.saved.exit_ask = S.cfg.exit_ask = f.exit_ask;
+                S.saved.color_hex = S.cfg.color_hex = f.color_hex;
+                CheckDlgButton(S.page[PG_PICKER], PREF_PICK_FMT, f.color_hex);
+                CheckDlgButton(S.page[PG_PICKER], PREF_PICK_FMT + 60, !f.color_hex);
+                CheckDlgButton(S.page[PG_PIN], IDC_PIN_TOP, f.pin_top ? BST_CHECKED : BST_UNCHECKED);
+                CheckDlgButton(S.page[PG_CAPTURE], IDC_EXIT_ASK, f.exit_ask ? BST_CHECKED : BST_UNCHECKED);
+            }
         }
         break;
     case WM_APP_SHOW_PAGE:
         if ((int)wp >= 0 && (int)wp < PG_COUNT) {
-            SendMessageW(S.tabs, TCM_SETCURSEL, wp, 0);
             select_page((int)wp);
             if ((int)wp == PG_UPDATE)
                 upd_check();
@@ -1600,9 +1816,22 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         ocr_done((int)wp);
         return TRUE;
     case WM_APP_SAVE_FAILED:
-        MessageBoxW(h, T(O_WRITE_FAILED), T(SETTINGS_TITLE), MB_OK | MB_ICONWARNING);
+        if (S.active_page >= 0) {
+            int current = S.active_page;
+            S.active_page = -1;
+            DestroyWindow(S.page[current]);
+            S.page[current] = NULL;
+            S.page_width[current] = 0;
+            S.custom = *S.cfg.rec_dir != 0;
+            select_page(current);
+        }
+        notice(T(SETTINGS_SAVE_FAILED));
         return TRUE;
     case WM_COMMAND:
+        if (LOWORD(wp) >= PREF_NAV && LOWORD(wp) < PREF_NAV + PG_COUNT && HIWORD(wp) == BN_CLICKED) {
+            select_page(LOWORD(wp) - PREF_NAV);
+            return TRUE;
+        }
         if (LOWORD(wp) == IDCANCEL && !S.installing) /* not while the installer is swapping files */
             EndDialog(h, 0);
         return TRUE;
@@ -1618,21 +1847,16 @@ static void helper_init(HINSTANCE inst)
 {
     S.inst = inst;
     /* uxtheme.dll from System32: by name alone, unlike the other two, it is looked for in the program's folder first */
-    HMODULE cc = LoadLibraryW(L"comctl32.dll"), sh = LoadLibraryW(L"shell32.dll"),
-            ux = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE cc = LoadLibraryW(L"comctl32.dll");
     PFN_InitCommonControlsEx icc = cc ? (PFN_InitCommonControlsEx)(void *)GetProcAddress(cc, "InitCommonControlsEx") : NULL;
     if (icc) {
         INITCOMMONCONTROLSEX ic = {sizeof ic,
                                    ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS};
         icc(&ic);
     }
-    if (sh) {
-        S.folder = (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW");
-        S.shell_exec = (PFN_ShellExecuteW)(void *)GetProcAddress(sh, "ShellExecuteW");
-    }
-    if (ux) {
-        S.theme_tex = (PFN_EnableThemeDialogTexture)(void *)GetProcAddress(ux, "EnableThemeDialogTexture");
-        S.theme_bg = (PFN_DrawThemeParentBackground)(void *)GetProcAddress(ux, "DrawThemeParentBackground");
+    if (cc) {
+        S.subclass = (PFN_SetWindowSubclass)(void *)GetProcAddress(cc, "SetWindowSubclass");
+        S.subclass_default = (PFN_DefSubclassProc)(void *)GetProcAddress(cc, "DefSubclassProc");
     }
     WNDCLASSW wc = {0};
     wc.lpfnWndProc = hk_proc;
@@ -1640,33 +1864,40 @@ static void helper_init(HINSTANCE inst)
     wc.hCursor = LoadCursorW(NULL, IDC_HAND);
     wc.lpszClassName = L"sniplite.hotkey";
     RegisterClassW(&wc);
+    wc.lpfnWndProc = viewport_proc;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = kViewport;
+    RegisterClassW(&wc);
     for (int id = 1; id < HK_COUNT; id++)
         S.state[id] = 2;
     config_load(&S.cfg);
+    S.saved = S.cfg;
 }
 
 int settings_main(HINSTANCE inst, const WCHAR *page)
 {
     S.ocr_auto = page && arg_eq(page, L"ocr-install"); /* from the installer: download the module at once */
-    S.start_page = !page                                  ? PG_GENERAL
-                   : arg_eq(page, L"update")              ? PG_UPDATE
-                   : arg_eq(page, L"ocr") || S.ocr_auto   ? PG_OCR
-                   : arg_eq(page, L"about")               ? PG_ABOUT
-                   : arg_eq(page, L"hotkeys")             ? PG_HOTKEYS
-                                                          : PG_GENERAL;
+    S.start_page = !page                                ? PG_GENERAL
+                   : arg_eq(page, L"update")            ? PG_UPDATE
+                   : arg_eq(page, L"ocr") || S.ocr_auto ? PG_OCR
+                   : arg_eq(page, L"about")             ? PG_ABOUT
+                   : arg_eq(page, L"capture")           ? PG_CAPTURE
+                   : arg_eq(page, L"hotkeys")           ? PG_HOTKEYS
+                   : arg_eq(page, L"picker")            ? PG_PICKER
+                   : arg_eq(page, L"record")            ? PG_RECORD
+                   : arg_eq(page, L"pin")               ? PG_PIN
+                                                        : PG_GENERAL;
     HWND open = ipc_find_dialog(SETTINGS_MARK);
     if (open) {
-        if (S.start_page != PG_GENERAL)
+        if (page)
             PostMessageW(open, WM_APP_SHOW_PAGE, (WPARAM)S.start_page, S.ocr_auto);
         ShowWindow(open, SW_RESTORE);
         SetForegroundWindow(open);
         return 0;
     }
     helper_init(inst);
-    do { /* again after the language was changed */
-        lang_dialog_box(inst, IDD_SETTINGS, NULL, main_proc);
-        S.start_page = PG_GENERAL;
-    } while (S.reopen);
+    lang_dialog_box(inst, IDD_SETTINGS, NULL, main_proc);
     if (S.busy && !S.installing && S.setup[0]) /* closed right after a download */
         DeleteFileW(S.setup);
     if (g_relaunch) { /* show the new version: ask the new sniplite to open this page */
@@ -1698,12 +1929,5 @@ int settings_main(HINSTANCE inst, const WCHAR *page)
 
 int shortcuts_main(HINSTANCE inst)
 {
-    HWND open = ipc_find_dialog(SHORTCUTS_MARK);
-    if (open) {
-        SetForegroundWindow(open);
-        return 0;
-    }
-    helper_init(inst);
-    show_help(NULL);
-    return 0;
+    return settings_main(inst, L"hotkeys");
 }

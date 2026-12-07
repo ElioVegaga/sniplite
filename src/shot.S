@@ -19,6 +19,7 @@
  * come from ov_layout.inc. */
 #include "asm.inc"
 #include "ov_layout.inc"
+#include "hdr.h"
 
 /* ---- Windows constants ------------------------------------------------------------ */
 #define K_SM_XVIRTUALSCREEN 76
@@ -37,7 +38,7 @@
 #define K_D3D11_SDK_VERSION 7
 #define K_ROTATION_UNSPECIFIED 0
 #define K_ROTATION_IDENTITY 1
-#define K_COLOR_SPACE_HDR 12            /* DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 */
+#define K_FORMAT_FP16 10                /* DXGI_FORMAT_R16G16B16A16_FLOAT */
 #define K_FORMAT_BGRA 87                /* DXGI_FORMAT_B8G8R8A8_UNORM */
 #define K_USAGE_STAGING 3
 #define K_CPU_ACCESS_READ 0x20000
@@ -56,8 +57,6 @@
 #define OD_ATTACHED 80
 #define OD_ROTATION 84
 #define OD_BYTES 96
-#define OD1_COLORSPACE 100              /* DXGI_OUTPUT_DESC1 */
-#define OD1_BYTES 152
 #define TD_WIDTH 0                      /* D3D11_TEXTURE2D_DESC */
 #define TD_HEIGHT 4
 #define TD_MIPLEVELS 8
@@ -90,10 +89,10 @@
 #define V_Adapter1_EnumOutputs 7
 #define V_Output_GetDesc 7
 #define V_Output1_DuplicateOutput 22
-#define V_Output6_GetDesc1 27
 #define V_Device_CreateTexture2D 5
 #define V_Context_Map 14
 #define V_Context_Unmap 15
+#define V_Context_CopySubresourceRegion 46
 #define V_Context_CopyResource 47
 #define V_Context_ClearState 110
 #define V_Context_Flush 111
@@ -111,6 +110,7 @@
 #define GO_DEV 8
 #define GO_RC 12
 #define GO_NAME 28
+#define GO_MODE 92                      /* SHOT_COLOR_SDR or SHOT_COLOR_HDR */
 #define GO_BYTES 96
 #define GS_DEV 0                        /* GDev[K_GPU_MAX_DEV] */
 #define GS_NDEV 64
@@ -123,7 +123,8 @@
 #define DUP_TEX 16                      /* the frame as ID3D11Texture2D, while held */
 #define DUP_STAGE 24                    /* staging copy */
 #define DUP_GD 32                       /* GDev * */
-#define DUP_BYTES 40
+#define DUP_WHITE 40                    /* SDR white level for a linear scRGB frame, 0 for SDR */
+#define DUP_BYTES 48
 /* MonList: the monitors of one capture */
 #define ML_H 0                          /* HMONITOR[16] */
 #define ML_RC 128                       /* RECT[16], screen coordinates */
@@ -142,9 +143,9 @@
 #define G_REBUILD 170
 #define G_REGISTERED 171                /* the poke window class */
 #define H_DX 176                        /* Dup[16]: frames held after shot_take_gpu with a callback */
-#define H_N 816
-#define H_ON 820
-#define G_BYTES 824
+#define H_N (H_DX + SHOT_MAX_TILES * DUP_BYTES)
+#define H_ON (H_N + 4)
+#define G_BYTES (H_ON + 4)
 
         .section .bss$shot,"bw"
         .balign 16
@@ -156,7 +157,6 @@ d_100:  .quad 0x4059000000000000        /* 100.0 */
 d_25:   .quad 0x4039000000000000        /* 25.0 */
         GUIDDEF iid_factory1, 0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87
         GUIDDEF iid_output1, 0x00cddea8, 0x939b, 0x4b83, 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc
-        GUIDDEF iid_output6, 0x068346e8, 0xaaec, 0x4b84, 0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1
         GUIDDEF iid_texture2d, 0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c
         GUIDDEF iid_device3, 0x6007896c, 0x3244, 0x4afd, 0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23
         .balign 2
@@ -266,23 +266,21 @@ SFUNC gpu_state_free
 ENDF
 
 /* DWORD WINAPI gpu_build(void *): the worker thread. One D3D11 device per adapter
- * with a usable output (attached, not rotated, no advanced color); posts the state
+ * with a usable output (attached, not rotated); posts the state
  * to the notify window (freed if that fails). */
 #define GB_F 80                         /* IDXGIFactory1 * */
 #define GB_AD 88                        /* IDXGIAdapter1 * */
 #define GB_O 96                         /* IDXGIOutput * */
 #define GB_O1 104
-#define GB_O6 112
+#define GB_MODE 112
 #define GB_DEV 120
 #define GB_CTX 128
 #define GB_D 136                        /* DXGI_OUTPUT_DESC */
-#define GB_D1 232                       /* DXGI_OUTPUT_DESC1 */
-#define GB_FRAME 384
+#define GB_FRAME 232
 SFUNC gpu_build
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi
-        PUSHREG r12
         PUSHREG r13
         ALLOC GB_FRAME
         ENDPROLOG
@@ -320,7 +318,7 @@ SFUNC gpu_build
         COM V_Output_GetDesc
         test eax, eax
         js .Lgb_release_output
-        /* usable: attached, identity rotation, no advanced color, not HDR */
+        /* The desktop must be attached and in its unrotated orientation. */
         cmp dword ptr [rsp + GB_D + OD_ATTACHED], 0
         je .Lgb_release_output
         mov eax, dword ptr [rsp + GB_D + OD_ROTATION]
@@ -329,31 +327,12 @@ SFUNC gpu_build
         cmp eax, K_ROTATION_UNSPECIFIED
         jne .Lgb_release_output
 .Lgb_rot_ok:
-        lea rcx, [rsp + GB_D + OD_NAME] /* advanced color (util.c): duplication gives the composition */
-        call advanced_color_on          /* made for the display, not the programs' pixels */
-        test al, al
-        jnz .Lgb_release_output
         mov rcx, qword ptr [rsp + GB_O]
-        lea rdx, [rip + iid_output6]
-        lea r8, [rsp + GB_O6]
-        COM V_QueryInterface
-        test eax, eax
-        js .Lgb_usable
-        mov rcx, qword ptr [rsp + GB_O6]
-        lea rdx, [rsp + GB_D1]
-        COM V_Output6_GetDesc1
-        mov r12d, 1                     /* ok */
-        test eax, eax
-        js .Lgb_rel6
-        cmp dword ptr [rsp + GB_D1 + OD1_COLORSPACE], K_COLOR_SPACE_HDR
-        jne .Lgb_rel6
-        xor r12d, r12d                  /* HDR: legacy duplication is not tone-mapped */
-.Lgb_rel6:
-        mov rcx, qword ptr [rsp + GB_O6]
-        COM V_Release
-        test r12d, r12d
-        jz .Lgb_release_output
-.Lgb_usable:
+        lea rdx, [rsp + GB_D + OD_NAME]
+        call shot_output_mode
+        cmp eax, SHOT_COLOR_GDI         /* SDR advanced color retains the #36 GDI fallback */
+        je .Lgb_release_output
+        mov dword ptr [rsp + GB_MODE], eax
         test r13d, r13d
         jns .Lgb_have_dev
         cmp dword ptr [rbx + GS_NDEV], K_GPU_MAX_DEV
@@ -401,6 +380,8 @@ SFUNC gpu_build
         mov rax, qword ptr [rsp + GB_O1]
         mov qword ptr [rcx + GO_OUT], rax
         mov dword ptr [rcx + GO_DEV], r13d
+        mov eax, dword ptr [rsp + GB_MODE]
+        mov dword ptr [rcx + GO_MODE], eax
         movups xmm0, xmmword ptr [rsp + GB_D + OD_COORDS]
         movups xmmword ptr [rcx + GO_RC], xmm0
         add rcx, GO_NAME
@@ -420,20 +401,40 @@ SFUNC gpu_build
         mov rcx, qword ptr [rsp + GB_F]
         COM V_Release
 .Lgb_post:
-        mov rcx, qword ptr [rip + g_shot + G_NOTIFY]
+        mov r13, qword ptr [rip + g_shot + G_NOTIFY]
+        mov rcx, r13
+        lea rdx, [rsp + GB_F]           /* the factory has been released: reuse its slot for the PID */
+        API GetWindowThreadProcessId
+        test eax, eax
+        jz .Lgb_undelivered
+        API GetCurrentProcessId
+        cmp eax, dword ptr [rsp + GB_F]
+        jne .Lgb_undelivered           /* a raw pointer never leaves this process */
+        mov rcx, r13
         mov edx, WM_APP_GPU_READY
         xor r8d, r8d
         mov r9, rbx
         API PostMessageW
         test eax, eax
         jnz .Lgb_ret
+        /* A sent notification does not need a slot in the posted-message queue.
+         * It is asynchronous across threads and carries the same ownership. */
+        mov rcx, r13
+        mov edx, WM_APP_GPU_READY
+        xor r8d, r8d
+        mov r9, rbx
+        API SendNotifyMessageW
+        test eax, eax
+        jnz .Lgb_ret
+.Lgb_undelivered:
         mov rcx, rbx
         call gpu_state_free
+        xor eax, eax
+        xchg byte ptr [rip + g_shot + G_BUILDING], al /* no notification will clear it */
 .Lgb_ret:
         xor eax, eax
         add rsp, GB_FRAME
         pop r13
-        pop r12
         pop rdi
         pop rsi
         pop rbx
@@ -444,6 +445,8 @@ ENDF
 SFUNC gpu_spawn
         ALLOC 56
         ENDPROLOG
+        mov byte ptr [rip + g_shot + G_REBUILD], 0
+        mov byte ptr [rip + g_shot + G_BUILDING], 1
         xor ecx, ecx
         xor edx, edx
         lea r8, [rip + gpu_build]
@@ -452,17 +455,18 @@ SFUNC gpu_spawn
         mov qword ptr [rsp + 40], 0
         API CreateThread
         test rax, rax
-        jz .Lsp_ret
-        mov byte ptr [rip + g_shot + G_BUILDING], 1
+        jz .Lsp_failed
         mov rcx, rax
         add rsp, 56
         jmp qword ptr [rip + __imp_CloseHandle]
-.Lsp_ret:
+.Lsp_failed:
+        mov byte ptr [rip + g_shot + G_BUILDING], 0
         add rsp, 56
         ret
 ENDF
 
 /* void gpu_start(HWND notify) */
+#define GS_FACTORY 32                    /* factory entry point, published with the device entry point */
 FUNC gpu_start
         PUSHREG rbx
         PUSHREG rsi
@@ -476,28 +480,30 @@ FUNC gpu_start
         mov r8d, K_LOAD_LIBRARY_SEARCH_SYSTEM32
         API LoadLibraryExW
         mov rbx, rax
+        test rbx, rbx
+        jz .Lgs_ret
         lea rcx, [rip + w_d3d11]
         xor edx, edx
         mov r8d, K_LOAD_LIBRARY_SEARCH_SYSTEM32
         API LoadLibraryExW
         mov rsi, rax
-        test rbx, rbx
-        jz .Lgs_ret
         test rsi, rsi
-        jz .Lgs_ret
+        jz .Lgs_unload_dxgi
         mov rcx, rbx
         lea rdx, [rip + a_create_factory]
         API GetProcAddress
-        mov rbx, rax
+        test rax, rax
+        jz .Lgs_unload_both
+        mov qword ptr [rsp + GS_FACTORY], rax
         mov rcx, rsi
         lea rdx, [rip + a_create_device]
         API GetProcAddress
-        mov qword ptr [rip + g_shot + G_CREATE_DEVICE], rax
-        test rbx, rbx
-        jz .Lgs_ret
         test rax, rax
-        jz .Lgs_ret
-        mov qword ptr [rip + g_shot + G_CREATE_FACTORY], rbx
+        jz .Lgs_unload_both
+        /* Keep the modules for the process once their entry points are published. */
+        mov qword ptr [rip + g_shot + G_CREATE_DEVICE], rax
+        mov rax, qword ptr [rsp + GS_FACTORY]
+        mov qword ptr [rip + g_shot + G_CREATE_FACTORY], rax
 .Lgs_enable:
         mov byte ptr [rip + g_shot + G_ENABLED], 1
         cmp byte ptr [rip + g_shot + G_BUILDING], 0
@@ -506,6 +512,13 @@ FUNC gpu_start
         jmp .Lgs_ret
 .Lgs_spawn:
         call gpu_spawn
+        jmp .Lgs_ret
+.Lgs_unload_both:
+        mov rcx, rsi
+        API FreeLibrary
+.Lgs_unload_dxgi:
+        mov rcx, rbx
+        API FreeLibrary
 .Lgs_ret:
         add rsp, 40
         pop rsi
@@ -520,7 +533,13 @@ FUNC gpu_ready
         ENDPROLOG
         mov byte ptr [rip + g_shot + G_BUILDING], 0
         cmp byte ptr [rip + g_shot + G_ENABLED], 0
-        jne .Lgr_take
+        je .Lgr_stopped
+        cmp byte ptr [rip + g_shot + G_REBUILD], 0
+        je .Lgr_take
+        call gpu_state_free             /* another request made this result out of date */
+        call gpu_spawn
+        jmp .Lgr_ret
+.Lgr_stopped:
         call gpu_state_free             /* stopped meanwhile */
         jmp .Lgr_ret
 .Lgr_take:
@@ -529,11 +548,6 @@ FUNC gpu_ready
         mov rcx, qword ptr [rip + g_shot + G_ST]
         call gpu_state_free
         mov qword ptr [rip + g_shot + G_ST], rbx
-        cmp byte ptr [rip + g_shot + G_REBUILD], 0
-        je .Lgr_cb
-        mov byte ptr [rip + g_shot + G_REBUILD], 0
-        call gpu_spawn
-.Lgr_cb:
         cmp qword ptr [rip + g_shot + G_ON_READY], 0
         je .Lgr_ret
         add rsp, 32
@@ -863,6 +877,8 @@ SFUNC gdi_tile
         API GetDC
         mov qword ptr [rsi], rax
 1:      mov rcx, qword ptr [rbx + TILE_GDI + IMG_DC]
+        test rax, rax
+        jz .Lgt_failed
         xor edx, edx
         xor r8d, r8d
         mov r9d, r12d
@@ -874,10 +890,16 @@ SFUNC gdi_tile
         mov qword ptr [rsp + 56], rax
         mov qword ptr [rsp + 64], K_SRCCOPY
         API BitBlt
+        test eax, eax
+        jz .Lgt_failed
         mov rax, qword ptr [rbx + TILE_GDI + IMG_PX]
         mov qword ptr [rbx + TILE_BITS], rax
         shl r12d, 2
         mov dword ptr [rbx + TILE_PITCH], r12d
+        jmp .Lgt_ret
+.Lgt_failed:
+        lea rcx, [rbx + TILE_GDI]
+        call img_destroy
 .Lgt_ret:
         add rsp, 80
         pop r13
@@ -1001,20 +1023,26 @@ SFUNC show_batch
         ret
 ENDF
 
-/* Queue the copy of every held frame to a staging texture, then let the frames go
- * (hide the pokes, start the GPU work).
- * void stage_frames(Shot *sh, Dup *dx, int n) */
+/* Queue the copies, hide the pokes and start the GPU work. A requested rectangle
+ * is in virtual-screen pixels, like the tile rectangles. NULL stages full tiles. */
+#define ST_CLIP 80                      /* RECT: clipped tile bounds */
+#define ST_BOX 96                       /* D3D11_BOX, relative to its source texture */
+#define ST_PART 120
+/* void stage_frames(Shot *sh, Dup *dx, int n, const RECT *want) */
 SFUNC stage_frames
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi
         PUSHREG r12
         PUSHREG r13
-        ALLOC 80
+        PUSHREG r14
+        PUSHREG r15
+        ALLOC 128
         ENDPROLOG
         mov rbx, rcx
         mov rsi, rdx
         mov edi, r8d
+        mov r14, r9
         xor r12d, r12d
         mov r13, rdx
 .Lst_frame:
@@ -1026,17 +1054,56 @@ SFUNC stage_frames
         lea rdx, [rsp + 32]
         COM V_Texture2D_GetDesc
         imul eax, r12d, TILE_BYTES
-        lea rax, [rbx + rax + SHOT_TILE]
-        mov ecx, dword ptr [rax + TILE_RC + RC_R]
-        sub ecx, dword ptr [rax + TILE_RC + RC_L]
-        mov edx, dword ptr [rax + TILE_RC + RC_B]
-        sub edx, dword ptr [rax + TILE_RC + RC_T]
-        cmp dword ptr [rsp + 32 + TD_FORMAT], K_FORMAT_BGRA
+        lea r15, [rbx + rax + SHOT_TILE]
+        mov ecx, dword ptr [r15 + TILE_RC + RC_R]
+        sub ecx, dword ptr [r15 + TILE_RC + RC_L]
+        mov edx, dword ptr [r15 + TILE_RC + RC_B]
+        sub edx, dword ptr [r15 + TILE_RC + RC_T]
+        mov r8d, K_FORMAT_BGRA
+        mov r9d, K_FORMAT_FP16
+        cmp dword ptr [r13 + DUP_WHITE], 0
+        cmovne r8d, r9d
+        cmp dword ptr [rsp + 32 + TD_FORMAT], r8d
         jne .Lst_release
         cmp dword ptr [rsp + 32 + TD_WIDTH], ecx
         jne .Lst_release
         cmp dword ptr [rsp + 32 + TD_HEIGHT], edx
         jne .Lst_release
+        mov byte ptr [rsp + ST_PART], 0
+        test r14, r14
+        jz .Lst_texture
+        lea rcx, [rsp + ST_CLIP]
+        lea rdx, [r15 + TILE_RC]
+        mov r8, r14
+        API IntersectRect
+        test eax, eax
+        jz .Lst_release
+        movups xmm0, xmmword ptr [rsp + ST_CLIP]
+        movups xmm1, xmmword ptr [r15 + TILE_RC]
+        pcmpeqd xmm0, xmm1
+        pmovmskb eax, xmm0
+        cmp eax, 0xFFFF
+        je .Lst_texture
+        mov byte ptr [rsp + ST_PART], 1
+        mov eax, dword ptr [rsp + ST_CLIP + RC_L]
+        mov ecx, dword ptr [rsp + ST_CLIP + RC_R]
+        sub ecx, eax
+        mov dword ptr [rsp + 32 + TD_WIDTH], ecx
+        sub eax, dword ptr [r15 + TILE_RC + RC_L]
+        mov dword ptr [rsp + ST_BOX], eax
+        add eax, ecx
+        mov dword ptr [rsp + ST_BOX + 12], eax
+        mov eax, dword ptr [rsp + ST_CLIP + RC_T]
+        mov ecx, dword ptr [rsp + ST_CLIP + RC_B]
+        sub ecx, eax
+        mov dword ptr [rsp + 32 + TD_HEIGHT], ecx
+        sub eax, dword ptr [r15 + TILE_RC + RC_T]
+        mov dword ptr [rsp + ST_BOX + 4], eax
+        add eax, ecx
+        mov dword ptr [rsp + ST_BOX + 16], eax
+        mov dword ptr [rsp + ST_BOX + 8], 0
+        mov dword ptr [rsp + ST_BOX + 20], 1
+.Lst_texture:
         mov dword ptr [rsp + 32 + TD_MIPLEVELS], 1
         mov dword ptr [rsp + 32 + TD_ARRAYSIZE], 1
         mov dword ptr [rsp + 32 + TD_USAGE], K_USAGE_STAGING
@@ -1054,8 +1121,24 @@ SFUNC stage_frames
         mov rax, qword ptr [r13 + DUP_GD]
         mov rcx, qword ptr [rax + GD_CTX]
         mov rdx, qword ptr [r13 + DUP_STAGE]
+        cmp byte ptr [rsp + ST_PART], 0
+        jne .Lst_partial
         mov r8, qword ptr [r13 + DUP_TEX]
         COM V_Context_CopyResource
+        jmp .Lst_release
+.Lst_partial:
+        xor r8d, r8d                    /* destination subresource, x, y, z = 0 */
+        xor r9d, r9d
+        mov qword ptr [rsp + 32], 0
+        mov qword ptr [rsp + 40], 0
+        mov rax, qword ptr [r13 + DUP_TEX]
+        mov qword ptr [rsp + 48], rax
+        mov qword ptr [rsp + 56], 0     /* source subresource */
+        lea rax, [rsp + ST_BOX]
+        mov qword ptr [rsp + 64], rax
+        COM V_Context_CopySubresourceRegion
+        movups xmm0, xmmword ptr [rsp + ST_CLIP]
+        movups xmmword ptr [r15 + TILE_RC], xmm0
         jmp .Lst_release
 .Lst_failed:
         mov qword ptr [r13 + DUP_STAGE], 0
@@ -1092,7 +1175,9 @@ SFUNC stage_frames
 1:      add r13, DUP_BYTES
         jmp .Lst_flush
 .Lst_ret:
-        add rsp, 80
+        add rsp, 128
+        pop r15
+        pop r14
         pop r13
         pop r12
         pop rdi
@@ -1123,12 +1208,31 @@ SFUNC adopt_frames
         mov rax, qword ptr [rsi + DUP_STAGE]
         test rax, rax
         jz 1f
+        cmp dword ptr [rsi + DUP_WHITE], 0
+        jne .Laf_hdr
         mov qword ptr [r12 + TILE_TEX], rax
         mov rax, qword ptr [rsi + DUP_GD]
         mov rcx, qword ptr [rax + GD_CTX]
         mov qword ptr [r12 + TILE_CTX], rcx
         COM V_AddRef
         inc dword ptr [rbx + SHOT_NDXGI]
+        jmp 1f
+.Laf_hdr:
+        mov rcx, r12                    /* the overlay and file writers take sRGB BGRA */
+        mov rdx, qword ptr [rsi + DUP_GD]
+        mov rdx, qword ptr [rdx + GD_CTX]
+        mov r8, rax
+        mov r9d, dword ptr [rsi + DUP_WHITE]
+        call shot_hdr_map
+        test al, al
+        jz .Laf_hdr_gap
+        inc dword ptr [rbx + SHOT_NDXGI]
+        jmp .Laf_hdr_release
+.Laf_hdr_gap:
+        mov byte ptr [rbx + SHOT_GAPS], 1
+.Laf_hdr_release:
+        mov rcx, qword ptr [rsi + DUP_STAGE]
+        COM V_Release
 1:      mov rcx, qword ptr [rsi + DUP_TEX]
         test rcx, rcx
         jz 2f
@@ -1146,7 +1250,7 @@ SFUNC adopt_frames
 4:      xorps xmm0, xmm0
         movups xmmword ptr [rsi], xmm0
         movups xmmword ptr [rsi + 16], xmm0
-        movq qword ptr [rsi + 32], xmm0
+        movups xmmword ptr [rsi + 32], xmm0
         add rsi, DUP_BYTES
         add r12, TILE_BYTES
         jmp .Laf_loop
@@ -1191,6 +1295,25 @@ ENDF
 
 /* ---- capture ---------------------------------------------------------------------------- */
 
+/* Once the GPU readback is mapped, a complete failure is different from a
+ * partially covered desktop. In the latter case keep the tiles that worked. */
+SFUNC map_capture
+        PUSHREG rbx
+        ALLOC 32
+        ENDPROLOG
+        mov rbx, rcx
+        call shot_map
+        test al, al
+        jnz .Lmap_ret
+        mov rcx, rbx
+        call shot_free
+        xor eax, eax
+.Lmap_ret:
+        add rsp, 32
+        pop rbx
+        ret
+ENDF
+
 /* bool shot_take(Shot *sh, void (*idle)(void *), void *ctx) */
 FUNC shot_take
         PUSHREG rbx
@@ -1205,16 +1328,15 @@ FUNC shot_take
         test al, al
         jz .Lst2_ret
         mov rcx, rbx
-        call shot_map
-        mov eax, 1
+        call map_capture
 .Lst2_ret:
         add rsp, 48
         pop rbx
         ret
 ENDF
 
-/* bool shot_take_in(Shot *sh, const RECT *want): shot_take of the monitors that meet
- * want (screen coordinates) only; the others stay without pixels, as gaps. */
+/* bool shot_take_in(Shot *sh, const RECT *want): read only the requested pixels
+ * (screen coordinates); the other monitors stay without pixels, as gaps. */
 FUNC shot_take_in
         PUSHREG rbx
         ALLOC 48
@@ -1229,8 +1351,7 @@ FUNC shot_take_in
         test al, al
         jz .Lsti_ret
         mov rcx, rbx
-        call shot_map
-        mov eax, 1
+        call map_capture
 .Lsti_ret:
         add rsp, 48
         pop rbx
@@ -1266,7 +1387,9 @@ ENDF
 #define TK_SKIP 156                     /* bit per monitor: not wanted */
 #define TK_ML 160                       /* MonList */
 #define TK_DX 1576                      /* Dup[16] */
-#define TK_FRAME 2216
+#define TK_CLIP (TK_DX + SHOT_MAX_TILES * DUP_BYTES) /* the request in virtual-screen pixels */
+#define TK_GDI_RECT (TK_CLIP + 16)
+#define TK_FRAME (TK_GDI_RECT + 16)
 #define TK_CTX (TK_FRAME + 64 + 40)     /* 5th argument */
 #define TK_WANT (TK_CTX + 8)
 SFUNC take
@@ -1311,7 +1434,7 @@ SFUNC take
 
         lea rdi, [rsp + TK_ML]
         xor eax, eax
-        mov ecx, ML_BYTES + 640         /* MonList and Dup[16] (adjacent) */
+        mov ecx, ML_BYTES + SHOT_MAX_TILES * DUP_BYTES  /* MonList and Dup[16] (adjacent) */
         rep stosb
         mov qword ptr [rsp + TK_REBUILD], 0     /* rebuild, any, nudged, held, skip */
         xor ecx, ecx
@@ -1377,6 +1500,11 @@ SFUNC take
         mov rax, qword ptr [rsp + TK_WANT]
         test rax, rax
         jz .Ltk_dups
+        movups xmm1, xmmword ptr [rax]
+        movq xmm0, qword ptr [rbx + SHOT_VX]
+        punpcklqdq xmm0, xmm0
+        psubd xmm1, xmm0
+        movups xmmword ptr [rsp + TK_CLIP], xmm1
         xor edi, edi                    /* the monitors that do not meet want are skipped */
         xor r8d, r8d
 .Ltk_want:
@@ -1428,6 +1556,16 @@ SFUNC take
         add rbp, qword ptr [rip + g_shot + G_ST]        /* gd = &G.st->dev[o->dev] */
         mov rcx, qword ptr [rax + GO_OUT]
         mov rdx, qword ptr [rbp + GD_DEV]
+        cmp dword ptr [rax + GO_MODE], SHOT_COLOR_HDR
+        jne .Ltk_dup_sdr
+        lea r8, [rax + GO_NAME]
+        lea r9, [rsi + DUP_DUP]
+        call shot_hdr_duplicate
+        test eax, eax
+        jz .Ltk_dup_next               /* no verified scRGB frame: use the normal GDI fallback */
+        mov dword ptr [rsi + DUP_WHITE], eax
+        jmp .Ltk_dup_ok
+.Ltk_dup_sdr:
         lea r8, [rsi + DUP_DUP]
         COM V_Output1_DuplicateOutput
         test eax, eax
@@ -1525,7 +1663,10 @@ SFUNC take
         COM V_Release
         mov rcx, qword ptr [rsi + DUP_DUP]
         COM V_Dupl_ReleaseFrame
-        jmp .Ltk_acquire
+        call now_ms                     /* pointer updates also consume the capture deadline */
+        comisd xmm0, qword ptr [rsp + TK_DEADLINE]
+        jb .Ltk_acquire
+        jmp .Ltk_acquired
 .Ltk_keep:
         mov rax, qword ptr [rsp + TK_RES]
         mov qword ptr [rsi + DUP_RES], rax
@@ -1540,6 +1681,8 @@ SFUNC take
         js .Ltk_no_tex
         test r14, r14
         jz .Ltk_frame_next
+        cmp dword ptr [rsi + DUP_WHITE], 0
+        jne .Ltk_frame_next             /* the float frame first needs conversion to sRGB */
         mov rcx, r15                    /* the caller's GPU copy for display */
         mov edx, edi
         mov rax, qword ptr [rsi + DUP_GD]
@@ -1560,6 +1703,10 @@ SFUNC take
         mov rcx, rbx
         lea rdx, [rsp + TK_DX]
         mov r8d, dword ptr [rsp + TK_ML + ML_N]
+        mov r9, qword ptr [rsp + TK_WANT]
+        test r9, r9
+        lea rax, [rsp + TK_CLIP]
+        cmovnz r9, rax
         call stage_frames
 .Ltk_no_dup:
         test r13, r13                   /* no duplication at all */
@@ -1585,11 +1732,29 @@ SFUNC take
         jne 3f
         bt dword ptr [rsp + TK_SKIP], edi
         jc 3f
-        mov rcx, rbp
-        lea rdx, [rsp + TK_SCR]
+        cmp qword ptr [rsp + TK_WANT], 0
+        je .Ltk_gdi_full
+        lea rcx, [rsp + TK_GDI_RECT]
+        lea rdx, [rbp + TILE_RC]
+        lea r8, [rsp + TK_CLIP]
+        API IntersectRect
+        test eax, eax
+        jz 3f
+        movups xmm1, xmmword ptr [rsp + TK_GDI_RECT]
+        movups xmmword ptr [rbp + TILE_RC], xmm1
+        movq xmm0, qword ptr [rbx + SHOT_VX]
+        punpcklqdq xmm0, xmm0
+        paddd xmm1, xmm0
+        movups xmmword ptr [rsp + TK_GDI_RECT], xmm1
+        lea r8, [rsp + TK_GDI_RECT]
+        jmp .Ltk_gdi_take
+.Ltk_gdi_full:
         mov r8d, edi
         shl r8d, 4
         lea r8, [rsp + r8 + TK_ML + ML_RC]
+.Ltk_gdi_take:
+        mov rcx, rbp
+        lea rdx, [rsp + TK_SCR]
         call gdi_tile
 3:      inc edi
         add rsi, DUP_BYTES
@@ -1626,6 +1791,7 @@ SFUNC take
         mov rcx, rbx                    /* nothing to keep: hide the pokes */
         lea rdx, [rsp + TK_DX]
         mov r8d, dword ptr [rsp + TK_ML + ML_N]
+        xor r9d, r9d                    /* callback path always presents full tiles */
         call stage_frames
 5:      mov rcx, rbx
         lea rdx, [rsp + TK_DX]
@@ -1639,6 +1805,7 @@ SFUNC take
         mov rdx, qword ptr [rsp + TK_SCR]
         API ReleaseDC
 6:      /* a tile without pixels (allocation failure): treat as uncovered (black) */
+        mov byte ptr [rsp + TK_ANY], 0   /* at this point: at least one capturable tile */
         xor edi, edi
         lea rsi, [rbx + SHOT_TILE]
         lea rbp, [rip + g_shot + H_DX]
@@ -1654,7 +1821,9 @@ SFUNC take
         cmp qword ptr [rbp + DUP_TEX], 0
         jne 7f
 8:      mov byte ptr [rbx + SHOT_GAPS], 1
-7:      inc edi
+        jmp 1f
+7:      mov byte ptr [rsp + TK_ANY], 1
+1:      inc edi
         add rsi, TILE_BYTES
         add rbp, DUP_BYTES
         jmp .Ltk_gap
@@ -1665,7 +1834,7 @@ SFUNC take
 9:      call now_ms
         subsd xmm0, qword ptr [rsp + TK_T0]
         movsd qword ptr [rbx + SHOT_GRAB_MS], xmm0
-        mov eax, 1
+        movzx eax, byte ptr [rsp + TK_ANY]
         jmp .Ltk_ret
 .Ltk_false:
         xor eax, eax
@@ -1738,6 +1907,7 @@ FUNC shot_stage
         mov byte ptr [rip + g_shot + H_ON], 0
         lea rdx, [rip + g_shot + H_DX]
         mov r8d, dword ptr [rip + g_shot + H_N]
+        xor r9d, r9d
         call stage_frames
         mov esi, dword ptr [rip + g_shot + H_N]
         lea rdi, [rip + g_shot + H_DX]
@@ -1764,9 +1934,10 @@ FUNC shot_stage
         ret
 ENDF
 
-/* void shot_map(Shot *sh): afterwards every tile has bits, or none (black) */
+/* bool shot_map(Shot *sh): did at least one tile survive read-back? */
 #define SM_MP 48                        /* D3D11_MAPPED_SUBRESOURCE */
 #define SM_HR 64
+#define SM_OK 68
 FUNC shot_map
         PUSHREG rbx
         PUSHREG rsi
@@ -1775,6 +1946,7 @@ FUNC shot_map
         ENDPROLOG
         mov rbx, rcx
         call shot_stage                 /* unless shot_stage queued it already */
+        mov byte ptr [rsp + SM_OK], 0
         xor esi, esi
         lea rdi, [rbx + SHOT_TILE]
 .Lsm_tile:
@@ -1814,14 +1986,59 @@ FUNC shot_map
         jz .Lsm_next
         call gpu_display_changed
 .Lsm_next:
+        cmp qword ptr [rdi + TILE_BITS], 0
+        je 1f
+        mov byte ptr [rsp + SM_OK], 1
+1:
         inc esi
         add rdi, TILE_BYTES
         jmp .Lsm_tile
 .Lsm_ret:
+        movzx eax, byte ptr [rsp + SM_OK]
         add rsp, 80
         pop rdi
         pop rsi
         pop rbx
+        ret
+ENDF
+
+/* bool shot_region_ready(const Shot *sh, RECT r): at least one tile intersects
+ * the region and no intersecting tile is missing. Physical monitor gaps are OK. */
+FUNC shot_region_ready
+        ENDPROLOG
+        xor eax, eax
+        mov r8d, dword ptr [rdx + RC_L]
+        cmp r8d, dword ptr [rdx + RC_R]
+        jge .Lsr_ret
+        mov r8d, dword ptr [rdx + RC_T]
+        cmp r8d, dword ptr [rdx + RC_B]
+        jge .Lsr_ret
+        mov r8d, dword ptr [rcx + SHOT_NTILE]
+        lea r9, [rcx + SHOT_TILE]
+.Lsr_next:
+        dec r8d
+        js .Lsr_ret
+        mov r10d, dword ptr [r9 + TILE_RC + RC_L]
+        cmp r10d, dword ptr [rdx + RC_R]
+        jge .Lsr_skip
+        mov r10d, dword ptr [r9 + TILE_RC + RC_R]
+        cmp r10d, dword ptr [rdx + RC_L]
+        jle .Lsr_skip
+        mov r10d, dword ptr [r9 + TILE_RC + RC_T]
+        cmp r10d, dword ptr [rdx + RC_B]
+        jge .Lsr_skip
+        mov r10d, dword ptr [r9 + TILE_RC + RC_B]
+        cmp r10d, dword ptr [rdx + RC_T]
+        jle .Lsr_skip
+        cmp qword ptr [r9 + TILE_BITS], 0
+        je .Lsr_missing
+        mov eax, 1
+.Lsr_skip:
+        add r9, TILE_BYTES
+        jmp .Lsr_next
+.Lsr_missing:
+        xor eax, eax
+.Lsr_ret:
         ret
 ENDF
 

@@ -51,14 +51,7 @@
 
 /* ---- data ----------------------------------------------------------------------------- */
 
-/* Which of the two orders the toolbar has, and how many entries that is. Set by
- * ocr_refresh (ocr_ui.c) when the module comes or goes, never while capturing. */
         .section .data$ov_base,"dw"
-        .balign 8
-        .globl tb_order
-tb_order:       .quad kTbOrder
-        .globl tb_count
-tb_count:       .long TB_ITEMS
         .balign 8
         .globl ui_pal
 ui_pal:         .quad kPalLight         /* the bars' colors: light until main.c says dark */
@@ -102,14 +95,10 @@ O:      .space OV_BYTES
 
         .globl kTbOrder
 kTbOrder:       .long T_RECT, T_ELLIPSE, T_LINE, T_ARROW, T_PEN, T_MARKER, T_MOSAIC, T_TEXT, T_NUMBER, T_SPOT, T_LENS
-                .long -1, B_UNDO, B_REDO, -1, B_REC, B_LONG, B_OCR, B_OCRCOPY, B_PIN, B_SAVE, B_CLOSE, B_OK
-/* the same without the two text buttons: while the text recognition module is not installed */
-        .globl kTbPlain
-kTbPlain:       .long T_RECT, T_ELLIPSE, T_LINE, T_ARROW, T_PEN, T_MARKER, T_MOSAIC, T_TEXT, T_NUMBER, T_SPOT, T_LENS
-                .long -1, B_UNDO, B_REDO, -1, B_REC, B_LONG, B_PIN, B_SAVE, B_CLOSE, B_OK
+                .long -1, B_UNDO, B_REDO, -1, B_LONG, B_OCR, B_OCRCOPY, B_PIN, B_SAVE, B_CLOSE, B_OK
 .Ltb_end:
-        .if kTbPlain - kTbOrder - 4 * TB_ITEMS || .Ltb_end - kTbPlain - 4 * (TB_ITEMS - 2)
-        .error "TB_ITEMS is not the number of entries of kTbOrder, or kTbPlain has not two less"
+        .if .Ltb_end - kTbOrder - 4 * TB_ITEMS
+        .error "TB_ITEMS is not the number of entries of kTbOrder"
         .endif
 /* the bars' colors, by P_* (ov_layout.inc) */
         .globl kPalLight
@@ -2286,8 +2275,6 @@ FUNC canvas_build
         ENDPROLOG
         mov ebx, ecx
         mov byte ptr o(OV_CANVAS_OK), 0
-        lea rcx, o(OV_CANVAS)
-        call img_destroy
         inc dword ptr o(OV_CANVAS_VER)
         xorps xmm0, xmm0
         test bl, bl
@@ -2355,12 +2342,31 @@ FUNC canvas_build
         STORE_RECT rcx, eax, edx, r8d, r9d
         sub r8d, eax
         sub r9d, edx
+        cmp qword ptr o(OV_CANVAS + IMG_DC), 0
+        je .Lcb_create
+        cmp r8d, dword ptr o(OV_CANVAS + IMG_W)
+        jne .Lcb_resize
+        cmp r9d, dword ptr o(OV_CANVAS + IMG_H)
+        jne .Lcb_resize
+        /* Picking or undoing often keeps the same rectangle. Drain any queued
+         * GDI drawing before shot_copy overwrites the DIB from the CPU. */
+        API GdiFlush
+        jmp .Lcb_pixels
+.Lcb_resize:
+        lea rcx, o(OV_CANVAS)
+        call img_destroy
+        mov r8d, dword ptr [rsp + CB_R + RC_R]
+        sub r8d, dword ptr [rsp + CB_R + RC_L]
+        mov r9d, dword ptr [rsp + CB_R + RC_B]
+        sub r9d, dword ptr [rsp + CB_R + RC_T]
+.Lcb_create:
         mov edx, r8d
         mov r8d, r9d
         lea rcx, o(OV_CANVAS)
         call img_create
         test al, al
         jz .Lcb_false
+.Lcb_pixels:
         movdqa xmm0, xmmword ptr [rsp + CB_R]
         movdqu xmmword ptr o(OV_CRECT), xmm0
         movdqa xmmword ptr [rsp + CB_COPY], xmm0
@@ -2402,6 +2408,8 @@ FUNC canvas_build
         mov eax, 1
         jmp .Lcb_ret
 .Lcb_false:
+        lea rcx, o(OV_CANVAS)
+        call img_destroy
         xor eax, eax
 .Lcb_ret:
         add rsp, 128

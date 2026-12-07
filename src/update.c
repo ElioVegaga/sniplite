@@ -5,6 +5,8 @@
  * WinHTTP is loaded on demand and uses the system proxy settings. */
 #include "update.h"
 #include <winhttp.h>
+#include <wintrust.h>
+#include <softpub.h>
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -34,10 +36,8 @@ static struct {
     PFN_Close close;
 } WH;
 
-static bool wh_load(void)
+static BOOL CALLBACK wh_init(PINIT_ONCE once, void *param, void **context)
 {
-    if (WH.close)
-        return true;
     /* from System32: by name alone the program's folder is searched first */
     HMODULE h = LoadLibraryExW(L"winhttp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!h)
@@ -55,10 +55,18 @@ static bool wh_load(void)
 #undef GET
     PFN_Close close = (PFN_Close)(void *)GetProcAddress(h, "WinHttpCloseHandle");
     if (!WH.open || !WH.connect || !WH.request || !WH.set_option || !WH.timeouts || !WH.send || !WH.receive ||
-        !WH.headers || !WH.read || !close)
+        !WH.headers || !WH.read || !close) {
+        FreeLibrary(h);
         return false;
+    }
     WH.close = close;
     return true;
+}
+
+static bool wh_load(void)
+{
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    return InitOnceExecuteOnce(&once, wh_init, NULL, NULL) != 0;
 }
 
 typedef struct {
@@ -157,7 +165,7 @@ void update_check(UpdateResult *r)
                         n++;
                     memcpy(r->tag, t, (size_t)n * sizeof(WCHAR));
                     r->tag[n] = 0;
-                    if (n > 0)
+                    if (n > 0 && !tag_char_ok(t[n]))
                         r->state = version_cmp(r->tag, SNIPLITE_VERSION) > 0 ? UPD_NEWER : UPD_LATEST;
                 } else {
                     r->state = UPD_NONE; /* sent to /releases: nothing published yet */
@@ -174,17 +182,21 @@ void update_check(UpdateResult *r)
 
 bool update_download(const WCHAR *tag, WCHAR *path, int cap, void (*progress)(int, void *), void *ctx)
 {
-    for (const WCHAR *p = tag; *p; p++)
-        if (!tag_char_ok(*p))
-            return false;
-    if (!*tag || !wh_load())
+    if (!path || cap < MAX_PATH)
         return false;
-    WCHAR tmp[MAX_PATH], part[MAX_PATH + 8], url[256];
+    path[0] = 0;
+    if (!tag)
+        return false;
+    int nch = 0;
+    while (nch < UPDATE_TAG_CAP && tag_char_ok(tag[nch]))
+        nch++;
+    if (!nch || nch >= UPDATE_TAG_CAP || tag[nch] || !wh_load())
+        return false;
+    WCHAR tmp[MAX_PATH], reserved[MAX_PATH], candidate[MAX_PATH];
+    WCHAR url[COUNTOF(UPDATE_REPO L"/releases/download//" SETUP_FILE) + UPDATE_TAG_CAP];
     DWORD n = GetTempPathW(MAX_PATH, tmp);
-    if (!n || n + lstrlenW(SETUP_FILE) + 8 >= MAX_PATH || cap < MAX_PATH)
+    if (!n || n >= MAX_PATH - 16)
         return false;
-    wsprintfW(path, L"%s%s", tmp, SETUP_FILE);
-    wsprintfW(part, L"%s.part", path);
     wsprintfW(url, L"%s/releases/download/%s/%s", UPDATE_REPO, tag, SETUP_FILE);
 
     Http h;
@@ -195,28 +207,35 @@ bool update_download(const WCHAR *tag, WCHAR *path, int cap, void (*progress)(in
         if (!WH.headers(h.r, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &len,
                         &sz, WINHTTP_NO_HEADER_INDEX))
             len = 0;
-        enum { BUF = 64 * 1024 };
-        BYTE *buf = mem_alloc(BUF); /* on the heap: a static buffer would sit in the exe's data */
-        HANDLE f = buf ? CreateFileW(part, GENERIC_WRITE | DELETE, FILE_SHARE_DELETE, NULL, CREATE_ALWAYS,
-                                     FILE_ATTRIBUTE_NORMAL, NULL)
-                       : INVALID_HANDLE_VALUE;
+        enum { BUF = 64 * 1024, MIN_SETUP = 32 * 1024, MAX_SETUP = 64 * 1024 * 1024 };
+        BYTE *buf = !len || (len >= MIN_SETUP && len <= MAX_SETUP) ? mem_alloc(BUF) : NULL;
+        HANDLE f = INVALID_HANDLE_VALUE;
+        if (buf && GetTempFileNameW(tmp, L"snl", 0, reserved)) {
+            lstrcpyW(candidate, reserved);
+            lstrcpyW(candidate + lstrlenW(candidate) - 3, L"exe");
+            f = CreateFileW(candidate, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            DeleteFileW(reserved);
+        }
         if (f != INVALID_HANDLE_VALUE) {
             /* delete on close, so a cancelled or killed download leaves nothing in %TEMP% */
             FILE_DISPOSITION_INFO del = {TRUE};
-            SetFileInformationByHandle(f, FileDispositionInfo, &del, sizeof del);
             DWORD total = 0, got, w;
             BYTE head[2] = {0, 0};
-            ok = true;
-            for (;;) {
+            ok = SetFileInformationByHandle(f, FileDispositionInfo, &del, sizeof del) != 0;
+            while (ok) {
                 if (!WH.read(h.r, buf, BUF, &got)) {
                     ok = false;
                     break;
                 }
                 if (!got)
                     break;
+                if (got > BUF || got > MAX_SETUP - total || (len && got > len - total)) {
+                    ok = false;
+                    break;
+                }
                 if (total < 2)
                     memcpy(head + total, buf, MINI(2 - total, got));
-                if (!WriteFile(f, buf, got, &w, NULL) || w != got || total + got > 64u * 1024 * 1024) {
+                if (!WriteFile(f, buf, got, &w, NULL) || w != got) {
                     ok = false;
                     break;
                 }
@@ -225,21 +244,100 @@ bool update_download(const WCHAR *tag, WCHAR *path, int cap, void (*progress)(in
                     progress(len ? (int)((unsigned long long)total * 100 / len) : -1, ctx);
             }
             /* a Windows executable of plausible size, complete if the size was announced */
-            ok = ok && head[0] == 'M' && head[1] == 'Z' && total >= 32 * 1024 && (!len || total == len);
+            ok = ok && head[0] == 'M' && head[1] == 'Z' && total >= MIN_SETUP && (!len || total == len);
             if (ok) {
                 del.DeleteFile = FALSE; /* keep it */
                 ok = SetFileInformationByHandle(f, FileDispositionInfo, &del, sizeof del) != 0;
             }
-            CloseHandle(f);
-            if (ok)
-                ok = MoveFileExW(part, path, MOVEFILE_REPLACE_EXISTING) != 0;
-            if (!ok)
-                DeleteFileW(part);
+            if (!CloseHandle(f) || !ok) {
+                DeleteFileW(candidate);
+                ok = false;
+            } else {
+                lstrcpyW(path, candidate);
+            }
         }
         mem_free(buf);
     }
     http_close(&h);
     return ok;
+}
+
+typedef LONG(WINAPI *VerifyTrust)(HWND, GUID *, LPVOID);
+typedef CRYPT_PROVIDER_DATA *(WINAPI *TrustData)(HANDLE);
+typedef CRYPT_PROVIDER_SGNR *(WINAPI *TrustSigner)(CRYPT_PROVIDER_DATA *, DWORD, BOOL, DWORD);
+typedef BOOL(WINAPI *SamePublicKey)(DWORD, PCERT_PUBLIC_KEY_INFO, PCERT_PUBLIC_KEY_INFO);
+
+static PCCERT_CONTEXT verify_file(const WCHAR *path, HANDLE file, GUID *policy, WINTRUST_DATA *state,
+                                 WINTRUST_FILE_INFO *info, VerifyTrust verify, TrustData data, TrustSigner signer)
+{
+    *info = (WINTRUST_FILE_INFO){sizeof *info, path, file};
+    *state = (WINTRUST_DATA){sizeof *state};
+    state->dwUIChoice = WTD_UI_NONE;
+    state->fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+    state->dwUnionChoice = WTD_CHOICE_FILE;
+    state->pFile = info;
+    state->dwStateAction = WTD_STATEACTION_VERIFY;
+    state->dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+    if (verify(INVALID_HANDLE_VALUE, policy, state) != ERROR_SUCCESS)
+        return NULL;
+    CRYPT_PROVIDER_DATA *chain = data(state->hWVTStateData);
+    CRYPT_PROVIDER_SGNR *identity = chain ? signer(chain, 0, FALSE, 0) : NULL;
+    return identity && identity->csCertChain ? identity->pasCertChain[0].pCert : NULL;
+}
+
+static bool same_publisher(const WCHAR *path, HANDLE guard)
+{
+    WCHAR self[MAX_PATH];
+    DWORD length = GetModuleFileNameW(NULL, self, COUNTOF(self));
+    if (!length || length >= COUNTOF(self))
+        return false;
+    HMODULE trust = LoadLibraryExW(L"wintrust.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE crypt = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    bool ok = false;
+    if (trust && crypt) {
+        VerifyTrust verify = (VerifyTrust)(void *)GetProcAddress(trust, "WinVerifyTrust");
+        TrustData data = (TrustData)(void *)GetProcAddress(trust, "WTHelperProvDataFromStateData");
+        TrustSigner signer = (TrustSigner)(void *)GetProcAddress(trust, "WTHelperGetProvSignerFromChain");
+        SamePublicKey compare = (SamePublicKey)(void *)GetProcAddress(crypt, "CertComparePublicKeyInfo");
+        if (verify && data && signer && compare) {
+            GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+            WINTRUST_FILE_INFO a_file, b_file;
+            WINTRUST_DATA a, b;
+            PCCERT_CONTEXT expected = verify_file(self, NULL, &policy, &a, &a_file, verify, data, signer);
+            if (expected) {
+                PCCERT_CONTEXT actual = verify_file(path, guard, &policy, &b, &b_file, verify, data, signer);
+                ok = actual && compare(X509_ASN_ENCODING, &expected->pCertInfo->SubjectPublicKeyInfo,
+                                       &actual->pCertInfo->SubjectPublicKeyInfo);
+                b.dwStateAction = WTD_STATEACTION_CLOSE;
+                verify(INVALID_HANDLE_VALUE, &policy, &b);
+            }
+            a.dwStateAction = WTD_STATEACTION_CLOSE;
+            verify(INVALID_HANDLE_VALUE, &policy, &a);
+        }
+    }
+    if (crypt)
+        FreeLibrary(crypt);
+    if (trust)
+        FreeLibrary(trust);
+    return ok;
+}
+
+UpdateLaunch update_launch(const WCHAR *setup, PROCESS_INFORMATION *process)
+{
+    HANDLE guard = CreateFileW(setup, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (guard == INVALID_HANDLE_VALUE)
+        return UPDATE_LAUNCH_FAILED;
+    UpdateLaunch state = UPDATE_UNTRUSTED;
+    if (same_publisher(setup, guard)) {
+        Str cmd = {0};
+        update_setup_cmd(&cmd, setup);
+        STARTUPINFOW si = {sizeof si};
+        state = cmd.p && CreateProcessW(setup, cmd.p, NULL, NULL, FALSE, 0, NULL, NULL, &si, process)
+                    ? UPDATE_STARTED : UPDATE_LAUNCH_FAILED;
+        str_free(&cmd);
+    }
+    CloseHandle(guard);
+    return state;
 }
 
 bool http_fetch(const WCHAR *host, const WCHAR *path, const WCHAR *headers, DWORD *status,

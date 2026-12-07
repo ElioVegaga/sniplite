@@ -8,6 +8,44 @@
 #define MENU_FOLDER L"sniplite"                  /* under the user's Start menu Programs */
 #define MENU_APP_LNK L"sniplite.lnk"
 #define STARTUP_LNK L"sniplite.lnk"              /* under the user's Startup folder (same as the preferences) */
+#define SETUP_TXN L"sniplite.setup-txn"
+
+#ifndef INSTALL_MUTEX
+#define INSTALL_MUTEX L"Local\\sniplite.install-files"
+#endif
+static inline HANDLE install_lock(void)
+{
+    HANDLE mutex = CreateMutexW(NULL, FALSE, INSTALL_MUTEX);
+    if (mutex) {
+        DWORD wait = WaitForSingleObject(mutex, 0);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED)
+            return mutex;
+        CloseHandle(mutex);
+    }
+    return NULL;
+}
+
+static inline void install_unlock(HANDLE mutex)
+{
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+}
+
+/* Original and numbered installer backups. Other .old files belong to the user. */
+static inline bool old_install_image(const WCHAR *name)
+{
+    WCHAR prefix[13];
+    lstrcpynW(prefix, name, COUNTOF(prefix));
+    if (lstrcmpiW(prefix, L"sniplite.exe") && lstrcmpiW(prefix, L"sniplite.com"))
+        return false;
+    const WCHAR *suffix = name + 12;
+    if (*suffix++ != L'.')
+        return false;
+    const WCHAR *digits = suffix;
+    while (*suffix >= L'0' && *suffix <= L'9')
+        suffix++;
+    return (suffix == digits || *suffix++ == L'.') && !lstrcmpiW(suffix, L"old");
+}
 
 /* The uninstaller's shortcut in MENU_FOLDER is named in the installer's language
  * ("Uninstall sniplite.lnk", "卸载 sniplite.lnk"). The installer writes the one of its

@@ -10,6 +10,9 @@
 
 [![version](https://img.shields.io/github/v/tag/MrTangLuyao/sniplite?sort=date&label=version&style=flat-square&color=1677e5)](https://github.com/MrTangLuyao/sniplite/releases) [![système](https://img.shields.io/badge/syst%C3%A8me-Windows%2010%20%2F%2011-3b82f6?style=flat-square)](#télécharger) [![licence](https://img.shields.io/badge/licence-MIT-3b82f6?style=flat-square)](../LICENSE)
 
+<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/weekly?language=Assembly" alt="Trendshift — Classement hebdomadaire Assembly" width="250" height="55"></a>
+<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/daily?language=Assembly" alt="Trendshift — Classement quotidien Assembly" width="250" height="55"></a>
+
 [**Télécharger**](#télécharger) | [Raccourcis par défaut](#raccourcis-par-défaut) | [Questions fréquentes](#questions-fréquentes)
 
 <img src="../pics/demo-edit.png" alt="Sélectionnez une zone et dessinez-y directement des cercles, des flèches, du texte et des numéros" width="66%">
@@ -24,11 +27,10 @@
 
 ## Points forts
 
-- **Rapide** : appuyez sur F1 et la capture est là, plus vite qu'avec 99 % des outils de capture
-- **Léger** : environ 360 Ko, rien d'autre à installer ; le cœur de la capture et du dessin est écrit en assembleur
+- **Rapide** : appuyez sur F1 pour démarrer une capture
+- **Léger** : environ 410 Ko, rien d'autre à installer ; le cœur de la capture et du dessin est écrit en assembleur
 - **Épingles** : épinglez une capture au-dessus de toutes les fenêtres pour la garder sous les yeux pendant que vous travaillez
 - **Complet** : captures, épingles, flèches, texte, mosaïque, projecteur, loupe : tout y est
-- **Mesurer** : une règle d'écran mesure la distance, la taille et l'angle entre deux points ; Maj accroche à 0°/45°/90°, Alt mesure depuis le centre et Entrée copie le relevé ; la règle de bord garde des graduations en haut et à gauche de l'écran, avec un fin réticule qui suit la souris, un cadre de coordonnées et une loupe de pixels à l'arrêt
 - **Reconnaissance de texte** : lit le texte d'une capture, tableaux compris ; un module facultatif qui fonctionne entièrement sur votre ordinateur
 - **Captures défilantes** : la page défile toute seule et elle est assemblée au fur et à mesure
 - **Enregistrement** : sélectionnez une zone et appuyez sur Ctrl+Shift+R pour l'enregistrer avec le pointeur en MP4 (H.264, 30 i/s) ; la barre permet de mettre en pause ; le menu de la zone de notification, ou un raccourci que vous définissez dans l'onglet Raccourcis des préférences, lance l'enregistrement dès que la zone est choisie
@@ -39,7 +41,7 @@
 
 Récupérez le dernier installeur dans [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
-Il existe aussi deux versions portables, sans installation : `sniplite_<version>_portable_x64.exe`, et `sniplite_<version>_portable_with_OCR_x64.exe`, qui contient le module de reconnaissance de texte.
+Il existe aussi deux versions portables, sans installation : `sniplite_<version>_portable_x64.exe`, et `sniplite_<version>_portable_with_OCR_x64.zip`, qui contient le module de reconnaissance de texte.
 
 > [!TIP]
 > L'icône se trouve à droite de la barre des tâches ; si vous ne la voyez pas, cliquez sur la petite flèche. Pour la garder visible, cherchez « Autres icônes de la barre d'état système » dans les paramètres de Windows et activez sniplite.
@@ -50,8 +52,6 @@ Il existe aussi deux versions portables, sans installation : `sniplite_<version>
 | --- | --- |
 | **F1** | Capturer |
 | **Shift+F1** | Capture rapide : l'écran où se trouve la souris, directement dans un fichier (dossier à choisir dans les préférences) |
-| **F2** | Pipette : cliquez pour copier la couleur et continuer ; Maj bascule HEX / RVB ; Échap ou clic droit ferme |
-| **R** (dans la pipette ou la règle) | Passer de la pipette à la règle d'écran, et inversement |
 | **C** (pendant une capture) | Copier la couleur sous le curseur |
 | **F3** | Épingler à l'écran l'image ou le texte copié |
 | **Shift+F3** | Masquer / afficher toutes les épingles |
@@ -67,10 +67,14 @@ Il existe aussi deux versions portables, sans installation : `sniplite_<version>
 | **Ctrl+R** | Saisir la position et la taille de la sélection, ou choisir un préréglage |
 | **Ctrl+Shift+R** | Enregistrer la sélection en vidéo MP4 ; cliquez sur le bouton d'arrêt ou appuyez sur Esc pour terminer |
 | **Bouton pause** | Met l'enregistrement en pause ou le reprend ; le temps en pause n'est pas dans la vidéo |
+| **Shift+F10** | Ouvrir les autres actions après avoir sélectionné une zone |
+| **Tab / Shift+Tab** | Après la sélection, déplacer le focus entre les boutons. Entrée ou Espace active le bouton sélectionné. |
 | **Esc** | Annuler la capture |
 | **Flèches**, **W A S D** | Déplacer le curseur ou la sélection d'un pixel ; de dix avec Shift |
 | **Molette** | Pendant la capture : choisir une fenêtre plus grande ou plus petite ; sur une épingle : zoomer |
 | **Double-clic** | Fermer une épingle |
+
+Les trois points sélectionnent des tailles prédéfinies. Le curseur à droite et la molette règlent la taille au pixel près. Dans l’éditeur, utilisez Ctrl + molette sur l’image.
 
 Un clic sur l'étiquette de taille au-dessus d'une sélection ouvre la même fenêtre : position et taille en pixels, comme les prend `sniplite capture --rect`, et des préréglages comme 1920 × 1080.
 
@@ -78,7 +82,11 @@ Sans outil choisi, tout ce qui est dessiné sur une capture se fait glisser aill
 
 Pendant la saisie d'un texte, les flèches, Début, Fin et un clic déplacent le curseur ; Maj ou un glisser sélectionne, et la frappe remplace la sélection.
 
+Lorsque l’image épinglée a le focus, appuyez sur Espace ou choisissez **Modifier l’image** dans le menu contextuel. Entrée applique les modifications à l’image épinglée et copie le résultat. Ctrl+T applique les modifications à l’image seule. Pendant une capture, Ctrl+T l’épingle directement et préserve le presse-papiers. En dehors d’une capture, F3 épingle le contenu actuel du presse-papiers.
+
 « Capturer et copier » n'a pas de touche tant que vous ne lui en donnez pas une dans l'onglet Raccourcis des préférences : avec elle, la sélection est copiée dès que la souris la relâche, sans barre d'outils. La pipette n'a pas non plus de touche tant que vous ne lui en donnez pas une ; elle est aussi dans le menu de la zone de notification, et `sniplite pick` l'ouvre. Un clic copie la couleur sous le curseur en #RRGGBB, Maj bascule vers R, G, B, et Échap ou un clic droit la ferme.
+
+Pour inclure les contrôles exposés via Windows UI Automation lors de la sélection d’une zone, choisissez **Fenêtres et éléments d'interface** dans **Préférences → Capture → Détection**. Survolez la cible et utilisez la molette pour parcourir les zones détectées.
 
 ## Questions fréquentes
 
@@ -105,19 +113,23 @@ Les parties qui doivent aller vite (capture, composition, dessin et écran de ca
 
 **Comment récupérer le texte d'une capture ?**
 
-Sélectionnez une zone et cliquez sur le bouton de texte (Ctrl+O) : le texte apparaît dans un panneau à côté de la sélection, où vous pouvez le sélectionner, le modifier et le copier. Un tableau garde ses colonnes et se colle dans un tableur cellule par cellule, ou en Markdown si vous préférez. Ctrl+Shift+C copie le texte directement. Il faut le module de reconnaissance de texte (12 Mo ; les modèles PaddleOCR PP-OCRv6 avec ONNX Runtime, entièrement sur votre ordinateur) : installez-le depuis l'onglet OCR des préférences, cochez-le dans l'installeur, ou prenez la version portable avec OCR. Tant qu'il n'est pas installé, les boutons de texte ne sont pas affichés. F4 et Shift+F4 lancent une capture qui lit ou copie le texte aussitôt.
+Sélectionnez une zone, puis choisissez **Reconnaître le texte** ou appuyez sur Ctrl+O : le texte apparaît dans un panneau à côté de la sélection, où vous pouvez le sélectionner, le modifier et le copier. Un tableau garde ses colonnes et se colle dans un tableur cellule par cellule, ou en Markdown si vous préférez. Ctrl+Shift+C copie le texte directement. Il faut le module de reconnaissance de texte (12 Mo ; les modèles PaddleOCR PP-OCRv6 avec ONNX Runtime, entièrement sur votre ordinateur) : installez-le dans Préférences → OCR, cochez-le dans l'installeur, ou prenez la version portable avec OCR. Les commandes de texte apparaissent dans la barre d’outils après installation du module. F4 et Shift+F4 lancent une capture qui lit ou copie le texte aussitôt.
 
 **Comment prélever une couleur ?**
 
-Appuyez sur F2 (ou lancez `sniplite pick`) : une pipette avec loupe apparaît sur l'écran. Cliquez pour copier la couleur et continuer ; Maj bascule entre `#RRGGBB` et `R, G, B` ; Échap ou un clic droit ferme la pipette. Pendant une capture normale, C copie aussi la couleur sous le curseur.
+Ouvrez la pipette depuis le menu de la zone de notification ou lancez `sniplite pick`. Aucun raccourci ne lui est attribué par défaut. Pour utiliser F2, attribuez-le dans **Préférences → Raccourcis**. Cliquez pour copier la couleur et continuer. Maj bascule entre `#RRGGBB` et `R, G, B`. Échap ou un clic droit ferme la pipette. Pendant une capture, C copie la couleur sous le curseur. Les raccourcis de l’éditeur sont modifiables dans les préférences des raccourcis clavier.
 
 **Comment faire une capture défilante ?**
 
 Sélectionnez la zone et appuyez sur Ctrl+L : sniplite fait défiler la page et l'assemble au fur et à mesure. Cliquez sur le texte d'état de la barre pour suspendre ou reprendre, ou faites défiler vous-même. Une bande à côté de la zone montre le résultat. Enter copie et Esc annule ; vous pouvez aussi enregistrer, épingler ou lire le texte.
 
+Cliquez sur le crayon de la barre de capture défilante pour retoucher l'image assemblée. La molette déplace la vue verticalement. Maintenez Maj pour la déplacer horizontalement. Un déplacement fusionne les annotations avec la copie de travail, et l'annulation porte sur la vue actuelle. L'enregistrement conserve les dimensions de l'image entière.
+
 **Comment enregistrer l'écran ?**
 
-Sélectionnez la zone et appuyez sur Ctrl+Shift+R : une petite barre apparaît avec le temps écoulé, un bouton de pause et un bouton d'arrêt ; cliquez sur l'arrêt ou appuyez sur Esc pour terminer, et le MP4 est enregistré là où vont vos captures, avec une notification. Cliquez sur pause (ou appuyez sur Espace quand la barre a le focus) pour mettre en pause, et le temps de pause n'est pas dans la vidéo ; le pointeur de la souris est enregistré aussi. L'enregistrement utilise la carte graphique (duplication de bureau DXGI et Media Foundation), nécessite Windows 10 ou 11 et couvre un seul écran à la fois ; les contenus protégés par le matériel (certains lecteurs, vidéos DRM) apparaissent en noir. La barre d'enregistrement n'apparaît pas dans la vidéo.
+Dans les préférences d’enregistrement, choisissez MP4 (H.264) ou WMV (WMV9) pour le prochain enregistrement.
+
+Sélectionnez la zone et appuyez sur Ctrl+Shift+R : une petite barre apparaît avec le temps écoulé, un bouton de pause et un bouton d'arrêt ; cliquez sur l'arrêt ou appuyez sur Esc pour terminer, et le fichier vidéo est enregistré et une notification s’affiche. Dans **Préférences → Enregistrement → Dossier des enregistrements**, vous pouvez choisir un dossier distinct. Laissez ce champ vide pour utiliser le dossier d’enregistrement par défaut. Cliquez sur pause (ou appuyez sur Espace quand la barre a le focus) pour mettre en pause, et le temps de pause n'est pas dans la vidéo ; le pointeur de la souris est enregistré aussi. L'enregistrement utilise la carte graphique (duplication de bureau DXGI et Media Foundation), nécessite Windows 10 ou 11 et couvre un seul écran à la fois ; les contenus protégés par le matériel (certains lecteurs, vidéos DRM) apparaissent en noir. La barre d'enregistrement n'apparaît pas dans la vidéo.
 
 **Où sont enregistrées les captures ?**
 
@@ -145,7 +157,7 @@ sniplite suit la langue de Windows. Pour en utiliser une autre, ouvrez les préf
 
 **Comment le mettre à jour ?**
 
-Une fois par jour, sniplite demande à GitHub s'il existe une version plus récente. Si oui, une notification apparaît en bas à droite, et un clic suffit pour mettre à jour. Seul le numéro de version est vérifié, rien n'est envoyé ; vous pouvez désactiver cela dans les préférences. Les versions portables ne recherchent pas les mises à jour : téléchargez la nouvelle depuis [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+Une fois par jour, sniplite demande à GitHub s'il existe une version plus récente. Si oui, une notification apparaît en bas à droite, et ouvre la page de mise à jour. L'installation automatique exige un installeur approuvé et signé avec la même clé. Il est aussi disponible dans Releases. Seul le numéro de version est vérifié, rien n'est envoyé ; vous pouvez désactiver cela dans les préférences. Les versions portables ne recherchent pas les mises à jour : téléchargez la nouvelle depuis [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
 **Comment le désinstaller ?**
 
@@ -157,7 +169,7 @@ Oui. Lancez `sniplite help` pour la découvrir.
 
 ## Préférences
 
-<img src="../pics/ui/fr.png" alt="Les six onglets des préférences, la liste des raccourcis et l'installeur">
+<img src="../pics/ui/fr.png" alt="Préférences de la pipette">
 
 ## Le compiler soi-même
 

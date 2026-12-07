@@ -248,6 +248,7 @@ ENDF
  * DWORD WINAPI paint_worker(void *arg): arg = PaintJob {int k, n}, paints the
  * bands k, k + n, k + 2n ... */
 #define PW_H 72                         /* height of the current band */
+#define PW_BAD 76                       /* a device context or blit failed */
 #define PW_OWN 80                       /* Img */
 #define PW_SURF 120                     /* Surf */
 #define PW_RECT 160                     /* RECT, compose_base's copy */
@@ -263,6 +264,7 @@ FUNC paint_worker
         ALLOC PW_FRAME
         ENDPROLOG
         mov rsi, rcx                    /* j */
+        mov dword ptr [rsp + PW_BAD], 0
         lea rbx, OV(OV_BAND)            /* band */
         mov r12d, dword ptr [rcx]       /* b = j->k */
         test r12d, r12d
@@ -278,6 +280,8 @@ FUNC paint_worker
         mov rcx, qword ptr OV(OV_HWND)
         API GetDC
         mov rdi, rax                    /* wdc */
+        test rdi, rdi
+        jz .Lpw_no_dc
         mov eax, dword ptr OV(OV_SHOT + SHOT_VH)
         add eax, BAND_H - 1             /* nb = (vh + BAND_H - 1) / BAND_H */
         cdq
@@ -328,20 +332,33 @@ FUNC paint_worker
         mov r8d, r15d
         mov r9d, dword ptr OV(OV_SHOT + SHOT_VW)
         API BitBlt
+        test eax, eax
+        jz .Lpw_bad_blt
         add r12d, r14d
         cmp r12d, r13d
         jl .Lpw_band
 .Lpw_done:
         API GdiFlush
+        test eax, eax
+        jnz 1f
+        mov dword ptr [rsp + PW_BAD], 1
+1:
         mov rcx, qword ptr OV(OV_HWND)
         mov rdx, rdi
         API ReleaseDC
+        jmp .Lpw_cleanup
+.Lpw_bad_blt:
+        mov dword ptr [rsp + PW_BAD], 1
+        jmp .Lpw_done
+.Lpw_no_dc:
+        mov dword ptr [rsp + PW_BAD], 1
+.Lpw_cleanup:
         cmp dword ptr [rsi], 0
         je .Lpw_ok
         lea rcx, [rsp + PW_OWN]
         call img_destroy
 .Lpw_ok:
-        xor eax, eax
+        mov eax, dword ptr [rsp + PW_BAD]
         jmp .Lpw_ret
 .Lpw_fail:
         mov eax, 1
@@ -361,43 +378,43 @@ ENDF
 #define PA_SI 48                        /* SYSTEM_INFO */
 #define PA_JOBS 96                      /* PaintJob[2] */
 #define PA_CODE 112
+#define PA_BAD 116
 HFUNC paint_all, 32
         PUSHREG rbx
         PUSHREG rsi
         ALLOC 120
         ENDPROLOG
+        mov dword ptr [rsp + PA_JOBS], 0
+        mov dword ptr [rsp + PA_JOBS + 4], 2
+        mov dword ptr [rsp + PA_JOBS + 8], 1
+        mov dword ptr [rsp + PA_JOBS + 12], 2
+        xor esi, esi                    /* worker started */
+        cmp dword ptr OV(OV_SHOT + SHOT_VH), BAND_H
+        jle .Lpa_single
         lea rcx, [rsp + PA_SI]
         API GetSystemInfo
-        xor esi, esi                    /* started */
         cmp dword ptr [rsp + PA_SI + W_SI_NPROC], 2
-        jl .Lpa_jobs                    /* CLAMPI(n, 1, 2) == 1 */
-        mov dword ptr [rsp + PA_JOBS + 8], 1    /* jobs[1].k */
+        jl .Lpa_single
         xor ecx, ecx
         xor edx, edx
         lea r8, [rip + paint_worker]
         lea r9, [rsp + PA_JOBS + 8]
-        mov qword ptr [rsp + 32], W_CREATE_SUSPENDED
+        mov qword ptr [rsp + 32], 0
         mov qword ptr [rsp + 40], 0
         API CreateThread
         mov rbx, rax
         test rax, rax
-        jz .Lpa_jobs
+        jz .Lpa_single
         mov esi, 1
-.Lpa_jobs:
-        lea eax, [rsi + 1]              /* n = started + 1 */
-        mov dword ptr [rsp + PA_JOBS], 0
-        mov dword ptr [rsp + PA_JOBS + 4], eax
-        mov dword ptr [rsp + PA_JOBS + 8], 1
-        mov dword ptr [rsp + PA_JOBS + 12], eax
-        test esi, esi
-        jz .Lpa_own
-        mov rcx, rbx
-        API ResumeThread
+        jmp .Lpa_own
+.Lpa_single:
+        mov dword ptr [rsp + PA_JOBS + 4], 1
 .Lpa_own:
         lea rcx, [rsp + PA_JOBS]
         call paint_worker
+        mov dword ptr [rsp + PA_BAD], eax
         test esi, esi
-        jz .Lpa_ok
+        jz .Lpa_check
         mov rcx, rbx
         mov edx, W_INFINITE
         API WaitForSingleObject
@@ -407,7 +424,10 @@ HFUNC paint_all, 32
         API GetExitCodeThread
         mov rcx, rbx
         API CloseHandle
-        cmp dword ptr [rsp + PA_CODE], 0
+        mov eax, dword ptr [rsp + PA_CODE]
+        or dword ptr [rsp + PA_BAD], eax
+.Lpa_check:
+        cmp dword ptr [rsp + PA_BAD], 0
         je .Lpa_ok
         mov rcx, qword ptr OV(OV_HWND)  /* a worker had no buffer: paint everything normally */
         xor edx, edx
@@ -427,7 +447,140 @@ HFUNC paint_all, 32
         jmp qword ptr [rip + __imp_UpdateWindow]
 ENDF
 
-/* void show_overlay(void). With GDI, and with composition when the window was hidden
+/* Switch windows with the screenshot and the selection still in memory. */
+SFUNC use_gdi_window
+        ALLOC 56
+        ENDPROLOG
+        call release_capture
+        mov rcx, qword ptr OV(OV_HWND)
+        mov edx, TIMER_TIP
+        API KillTimer
+        cmp byte ptr OV(OV_TE_ON), 0
+        je 1f
+        API DestroyCaret
+        mov rcx, qword ptr OV(OV_HWND)
+        mov edx, TIMER_CARET
+        API KillTimer
+        mov rcx, qword ptr OV(OV_HWND)
+        xor edx, edx
+        API ImmAssociateContext
+1:
+        mov rcx, qword ptr OV(OV_HWND)
+        xor edx, edx
+        API ShowWindow
+        mov rcx, qword ptr OV(OV_HWND)
+        xor edx, edx
+        API SetWindowDisplayAffinity
+        mov rcx, qword ptr OV(OV_HWND)
+        xor edx, edx
+        xor r8d, r8d
+        xor r9d, r9d
+        mov qword ptr [rsp + 32], 1
+        mov qword ptr [rsp + 40], 1
+        mov qword ptr [rsp + 48], W_SWP_SHRINK
+        API SetWindowPos
+        call pr_end
+        mov rax, qword ptr OV(OV_HWND_GDI)
+        mov qword ptr OV(OV_HWND), rax
+        mov byte ptr OV(OV_DC), 0
+        mov byte ptr OV(OV_PRESENT_LOST), 0
+        cmp byte ptr OV(OV_TE_ON), 0
+        je 2f
+        mov rcx, rax
+        mov rdx, qword ptr OV(OV_HIMC)
+        mov byte ptr OV(OV_TE_CARET_OFF), 0
+        API ImmAssociateContext
+2:
+        add rsp, 56
+        ret
+ENDF
+
+/* Invoked after a failed drawing commit. A paint handler must first finish its
+ * BeginPaint/EndPaint pair before the window can be hidden or repainted. */
+FUNC ov_queue_gdi
+        ALLOC 40
+        ENDPROLOG
+        cmp byte ptr OV(OV_ACTIVE), 0
+        je .Lqg_ret
+        cmp byte ptr OV(OV_PRESENT_LOST), 0
+        jne .Lqg_ret
+        mov byte ptr OV(OV_PRESENT_LOST), 1
+        mov rcx, qword ptr OV(OV_DAEMON)
+        mov edx, WM_APP_PRESENT_LOST
+        mov r8d, dword ptr OV(OV_SESSION)
+        xor r9d, r9d
+        API PostMessageW
+        test eax, eax
+        jnz .Lqg_ret
+        mov byte ptr OV(OV_PRESENT_LOST), 0
+.Lqg_ret:
+        add rsp, 40
+        ret
+ENDF
+
+/* void ov_recover_gdi(DWORD session): preserve the live selection and editor. */
+FUNC ov_recover_gdi
+        ALLOC 40
+        ENDPROLOG
+        cmp ecx, dword ptr OV(OV_SESSION)
+        jne .Lrg_ret
+        cmp byte ptr OV(OV_PRESENT_LOST), 0
+        je .Lrg_ret
+        cmp byte ptr OV(OV_ACTIVE), 0
+        je .Lrg_ret
+        cmp byte ptr OV(OV_DC), 0
+        je .Lrg_ret
+        cmp byte ptr OV(OV_FINISHING), 0
+        jne .Lrg_ret                   /* show_overlay checks the commit after the dialog */
+        cmp dword ptr OV(OV_DRAG), DR_NONE
+        jne .Lrg_ret                   /* the next refresh retries when the gesture ends */
+        cmp byte ptr OV(OV_LDOWN), 0
+        jne .Lrg_ret
+        mov rcx, qword ptr OV(OV_HWND)
+        call overlay_popup_active       /* modal dialog or an open native menu */
+        test al, al
+        jnz .Lrg_ret
+.Lrg_switch:
+        mov byte ptr OV(OV_PRESENT_LOST), 0
+        call fallback_gdi
+        test al, al
+        jz .Lrg_cancel
+        call show_overlay
+        cmp byte ptr OV(OV_TE_ON), 0
+        je .Lrg_ret
+        call text_caret_create
+        jmp .Lrg_ret
+.Lrg_cancel:
+        call ov_cancel
+.Lrg_ret:
+        add rsp, 40
+        ret
+ENDF
+
+SFUNC fallback_gdi
+        ALLOC 40
+        ENDPROLOG
+        cmp byte ptr OV(OV_PICK_SMALL), 0
+        jne .Lfg_bad                     /* a small picker tile has no full-screen background */
+        cmp byte ptr OV(OV_PIXELS), 0
+        jne .Lfg_switch
+        lea rcx, OV(OV_SHOT)
+        call shot_map
+        test al, al
+        jz .Lfg_bad
+        mov byte ptr OV(OV_PIXELS), 1
+.Lfg_switch:
+        call use_gdi_window
+        mov eax, 1
+        jmp .Lfg_ret
+.Lfg_bad:
+        xor eax, eax
+.Lfg_ret:
+        add rsp, 40
+        ret
+ENDF
+
+/* bool show_overlay(void). With GDI, and with composition when the window was hidden
  * meanwhile (the save dialog was cancelled), the window is shown cloaked and
  * uncloaked once its content is there (a hidden window is not painted). */
 #define SO_VAL 56                       /* BOOL for DWM, or RECT for pr_dim */
@@ -492,7 +645,13 @@ FUNC show_overlay
         mov rcx, qword ptr OV(OV_HWND)
         API UpdateWindow
         call pr_commit                  /* also when nothing needed painting */
-        jmp .Lso_uncloak
+        test al, al
+        jnz .Lso_uncloak
+        call fallback_gdi
+        test al, al
+        jz .Lso_ret
+        mov ebx, 1
+        jmp .Lso_show
 .Lso_gdi:
         call now_ms
         movsd qword ptr [rsp + SO_T1], xmm0
@@ -528,6 +687,8 @@ FUNC show_overlay
         movsd qword ptr OV(OV_T + OVT_FOCUS), xmm0
         subsd xmm1, qword ptr [rsp + SO_T1]
         movsd qword ptr OV(OV_T + OVT_PAINT), xmm1
+        mov eax, 1
+.Lso_ret:
         add rsp, 80
         pop rbx
         ret
@@ -576,9 +737,7 @@ FUNC ov_cancel
         API SetWindowDisplayAffinity
 .Lca_wda:
         mov byte ptr OV(OV_PICKER), 0
-        mov byte ptr OV(OV_RULER), 0
-        mov byte ptr OV(OV_RULER_ON), 0
-        mov dword ptr OV(OV_RULER_DRAG), 0
+        mov byte ptr [rip+picker_feedback],0
         mov byte ptr OV(OV_PICK_SKIP), 0
         mov byte ptr OV(OV_PICK_SMALL), 0
         SNAP_END
@@ -648,6 +807,9 @@ FUNC ov_cancel
         call draw_release
         mov byte ptr [rip + ov_auto_copy], 0
         mov byte ptr OV(OV_ACTIVE), 0
+        cmp byte ptr [rip + image_editing], 0
+        je .Lca_ret
+        call image_edit_cancel
 .Lca_ret:
         add rsp, 56
         ret
@@ -657,6 +819,7 @@ ENDF
 FUNC ov_active
         ENDPROLOG
         movzx eax, byte ptr OV(OV_ACTIVE)
+        or al, byte ptr OV(OV_STARTING)
         ret
 ENDF
 
@@ -705,9 +868,7 @@ ENDF
  * composition transparent (nothing committed yet), and its appearance is what
  * makes DWM present the frame; with GDI cloaked (cloaked windows are not
  * composed). The window enumeration runs on a thread meanwhile. mode 1 is the
- * picker, mode 2 the screen ruler, mode 3 a recording: the picked area is recorded
- * at once. 1 and 2 stay open without a selection or editing.
- * The ruler always uses GDI: its line and guides need the whole picture. */
+ * picker, which stays open without a selection. In mode 2 the picked area is recorded at once. */
 #define BG_CLOAK 56
 #define BG_SHOW 64                      /* ShotShow */
 #define BG_T0 96
@@ -724,24 +885,15 @@ FUNC ov_begin_ex
         ENDPROLOG
         xor eax, eax
         cmp byte ptr OV(OV_ACTIVE), 0
-        jne .Lbg_ret
-        mov byte ptr OV(OV_RULER), 0
-        mov byte ptr OV(OV_PICKER), 0
-        mov byte ptr OV(OV_RECORD), 0
-        cmp ecx, 3
-        je .Lbg_record_mode
+        jne .Lbg_stack
+        cmp byte ptr OV(OV_STARTING), 0
+        jne .Lbg_stack
+        mov byte ptr OV(OV_STARTING), 1
         cmp ecx, 1
-        jb .Lbg_flags
+        sete byte ptr OV(OV_PICKER)
         cmp ecx, 2
-        je .Lbg_ruler_mode
-        mov byte ptr OV(OV_PICKER), 1
-        jmp .Lbg_flags
-.Lbg_record_mode:
-        mov byte ptr OV(OV_RECORD), 1
-        jmp .Lbg_flags
-.Lbg_ruler_mode:
-        mov byte ptr OV(OV_RULER), 1
-.Lbg_flags:
+        sete byte ptr OV(OV_RECORD)
+        mov byte ptr [rip+picker_feedback],0
         mov byte ptr OV(OV_PICK_SKIP), 0
         call now_ms
         movsd qword ptr [rsp + BG_T0], xmm0
@@ -760,7 +912,7 @@ FUNC ov_begin_ex
         /* composition when a GPU is there: the frame goes straight to the screen and
          * is read back only after the overlay is visible; otherwise GDI painting */
         xor edi, edi                    /* O.dc */
-        cmp byte ptr OV(OV_RULER), 0    /* the ruler needs the whole picture in one surface */
+        cmp byte ptr [rip + image_editing], 0
         jne .Lbg_mode
         mov rcx, qword ptr OV(OV_HWND_DC)
         test rcx, rcx
@@ -771,6 +923,8 @@ FUNC ov_begin_ex
         mov ecx, r14d
         mov edx, r15d
         cmp byte ptr OV(OV_PICKER), 0
+        je .Lbg_pr
+        cmp byte ptr [rip+picker_live],0
         je .Lbg_pr
         call pr_pick_begin
         jmp .Lbg_pred
@@ -792,9 +946,13 @@ FUNC ov_begin_ex
         movups xmmword ptr OV(OV_TILE_GPU), xmm0
         mov qword ptr OV(OV_WIN), 0
         mov dword ptr OV(OV_NWIN), 0
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lbg_image
         /* the picker does not grab the whole screen: one small BitBlt tile follows
          * the cursor. Its overlay is hidden from capture, so the tile is the desktop. */
         cmp byte ptr OV(OV_PICKER), 0
+        je .Lbg_full
+        cmp byte ptr [rip+picker_live],0
         je .Lbg_full
         test edi, edi
         jz .Lbg_full
@@ -814,13 +972,23 @@ FUNC ov_begin_ex
         mov edx, r15d
         call pr_begin
         test al, al
-        jz .Lbg_fail
+        jnz 1f
+        call use_gdi_window
+        xor edi, edi
+        jmp .Lbg_full
+1:
         movzx edi, al
         jmp .Lbg_full
 .Lbg_picksmall:
         mov byte ptr OV(OV_PICK_SMALL), 1
         mov esi, 1
         xor ebx, ebx
+        jmp .Lbg_check
+.Lbg_image:
+        lea rcx, OV(OV_SHOT)
+        call image_edit_shot
+        movzx esi, al
+        mov byte ptr OV(OV_PIXELS), al
         jmp .Lbg_check
 .Lbg_full:
         xor ecx, ecx
@@ -877,16 +1045,32 @@ FUNC ov_begin_ex
         lea rcx, OV(OV_SHOT)
         call shot_map
 2:
+        cmp qword ptr [r13 + TILE_BITS], 0
+        je .Lbg_next
         mov ecx, r12d
         mov rdx, r13
         call pr_tile_cpu
+        test al, al
+        jnz .Lbg_next
+        call fallback_gdi
+        movzx esi, al
+        test esi, esi
+        jnz .Lbg_wait
+        lea rcx, OV(OV_SHOT)
+        call shot_free
+        jmp .Lbg_wait
 .Lbg_next:
         inc r12d
         jmp .Lbg_tile
 .Lbg_map:
         lea rcx, OV(OV_SHOT)
         call shot_map
-        mov byte ptr OV(OV_PIXELS), 1
+        mov byte ptr OV(OV_PIXELS), al
+        movzx esi, al
+        test esi, esi
+        jnz .Lbg_wait
+        lea rcx, OV(OV_SHOT)
+        call shot_free
 .Lbg_wait:
         test rbx, rbx
         jz .Lbg_enum
@@ -912,9 +1096,6 @@ FUNC ov_begin_ex
         call shot_free
 .Lbg_fail:
         mov byte ptr OV(OV_PICKER), 0
-        mov byte ptr OV(OV_RULER), 0
-        mov byte ptr OV(OV_RULER_ON), 0
-        mov dword ptr OV(OV_RULER_DRAG), 0
         mov byte ptr OV(OV_PICK_SMALL), 0
         mov rcx, qword ptr OV(OV_HWND)
         xor edx, edx
@@ -942,14 +1123,19 @@ FUNC ov_begin_ex
         movsd qword ptr OV(OV_T + OVT_GRAB), xmm0
         movsd xmm0, qword ptr OV(OV_T_ENUM)
         movsd qword ptr OV(OV_T + OVT_WINDOWS), xmm0
+        inc dword ptr OV(OV_SESSION)
+        mov byte ptr OV(OV_FINISHING), 0
+        mov byte ptr OV(OV_PRESENT_LOST), 0
         mov byte ptr OV(OV_ACTIVE), 1
         mov dword ptr OV(OV_PHASE), PH_SELECT
         mov word ptr OV(OV_LDOWN), 0    /* ldown, rubber */
         mov dword ptr OV(OV_DRAG), DR_NONE
         mov dword ptr OV(OV_TOOL), T_NONE
+        call size_reset
         mov dword ptr OV(OV_SIZE_IDX), 1
         mov dword ptr OV(OV_COLOR_IDX), 0
         mov qword ptr OV(OV_HOVER), 0   /* hover, tip */
+        mov dword ptr OV(OV_KEY_FOCUS), 0
         mov dword ptr OV(OV_LEVEL), 0
         mov byte ptr OV(OV_HAS_ACT), 0
         mov dword ptr OV(OV_PICK), -1
@@ -963,42 +1149,42 @@ FUNC ov_begin_ex
         mov eax, dword ptr [rsp + BG_PT + PT_Y]
         sub eax, dword ptr OV(OV_SHOT + SHOT_VY)
         mov dword ptr OV(OV_CUR + PT_Y), eax
-        cmp byte ptr OV(OV_RULER), 0
-        je .Lbg_scale
-        mov eax, dword ptr OV(OV_CUR + PT_X)
-        mov dword ptr OV(OV_RULER_AX), eax
-        mov dword ptr OV(OV_RULER_BX), eax
-        mov dword ptr OV(OV_RULER_CX), eax
-        mov dword ptr OV(OV_RULER_PX), eax
-        mov eax, dword ptr OV(OV_CUR + PT_Y)
-        mov dword ptr OV(OV_RULER_AY), eax
-        mov dword ptr OV(OV_RULER_BY), eax
-        mov dword ptr OV(OV_RULER_CY), eax
-        mov dword ptr OV(OV_RULER_PY), eax
-        mov dword ptr OV(OV_RULER_DRAG), 0
-        mov byte ptr OV(OV_RULER_ON), 0
-.Lbg_scale:
         cmp byte ptr OV(OV_PICK_SMALL), 0
         je .Lbg_scale2
         call pick_track
         mov byte ptr OV(OV_PIXELS), 1
 .Lbg_scale2:
+        cmp byte ptr [rip + image_editing], 0
+        je .Lbg_capture_scale
+        lea rcx, [rip + image_edit_view]
+        call enter_edit
+        jmp 4f
+.Lbg_capture_scale:
         call update_scale
         cmp byte ptr OV(OV_PICKER), 0
         jne 4f
-        cmp byte ptr OV(OV_RULER), 0
-        jne 4f
         call update_chain
 4:
-        call show_overlay
+        cmp byte ptr OV(OV_PICKER),0
+        je 9f
+        cmp byte ptr OV(OV_PIXELS),0
+        jne 9f
+        lea rcx,OV(OV_SHOT)
+        call shot_map
+        test al,al
+        jz .Lbg_cancel
+        mov byte ptr OV(OV_PIXELS),1
+9:      call show_overlay
+        test al, al
+        jz .Lbg_cancel
         movsd xmm0, qword ptr OV(OV_T_VISIBLE)
         subsd xmm0, qword ptr [rsp + BG_T0]
         movsd qword ptr OV(OV_T + OVT_TOTAL), xmm0
+        cmp byte ptr [rip + image_editing], 0
+        jne 5f
         cmp byte ptr OV(OV_DETECT), DETECT_ELEMENTS
         jne 5f
         cmp byte ptr OV(OV_PICKER), 0
-        jne 5f
-        cmp byte ptr OV(OV_RULER), 0
         jne 5f
         call snap_begin                 /* its thread starts now, not on the way to visible */
 5:
@@ -1007,13 +1193,15 @@ FUNC ov_begin_ex
         /* visible already; now wait for the pixels (magnifier, output) */
         lea rcx, OV(OV_SHOT)
         call shot_map
+        test al, al
+        jnz .Lbg_mapped
+.Lbg_cancel:
+        call ov_cancel
+        xor eax, eax
+        jmp .Lbg_ret
+.Lbg_mapped:
         mov byte ptr OV(OV_PIXELS), 1
-        cmp byte ptr OV(OV_RULER), 0
-        je 8f
-        INV_VIS VIS_MAG
-        INV_VIS VIS_LABEL
-        jmp 7f
-8:      cmp byte ptr OV(OV_PICKER), 0
+        cmp byte ptr OV(OV_PICKER), 0
         je 6f
         INV_VIS VIS_MAG                 /* the magnifier can show the screenshot now */
         jmp 7f
@@ -1023,6 +1211,8 @@ FUNC ov_begin_ex
 .Lbg_true:
         mov eax, 1
 .Lbg_ret:
+        mov byte ptr OV(OV_STARTING), 0
+.Lbg_stack:
         add rsp, 112
         pop r15
         pop r14
@@ -1048,17 +1238,10 @@ FUNC ov_begin_pick
         jmp ov_begin_ex
 ENDF
 
-/* bool ov_begin_ruler(void): the screen ruler. */
-FUNC ov_begin_ruler
-        ENDPROLOG
-        mov ecx, 2
-        jmp ov_begin_ex
-ENDF
-
 /* bool ov_begin_record(void): choose an area, then record it. */
 FUNC ov_begin_record
         ENDPROLOG
-        mov ecx, 3
+        mov ecx, 2
         jmp ov_begin_ex
 ENDF
 
@@ -1067,6 +1250,8 @@ ENDF
 FUNC ov_gpu_changed
         ENDPROLOG
         cmp byte ptr OV(OV_ACTIVE), 0
+        jne .Lgc_ret
+        cmp byte ptr OV(OV_STARTING), 0
         jne .Lgc_ret
         mov rcx, qword ptr OV(OV_HWND_DC)
         test rcx, rcx
@@ -1089,6 +1274,25 @@ FUNC output_image
         ALLOC 56
         ENDPROLOG
         mov rbx, rcx
+        cmp byte ptr OV(OV_SHOT + SHOT_GAPS), 0
+        je .Loi_canvas_check
+        lea rcx, OV(OV_SHOT)
+        movups xmm0, xmmword ptr OV(OV_SEL)
+        movups xmmword ptr [rsp + 32], xmm0
+        lea rdx, [rsp + 32]
+        call shot_region_ready
+        test al, al
+        jz .Loi_ret
+.Loi_canvas_check:
+        cmp byte ptr OV(OV_CANVAS_OK), 0
+        jne .Loi_allocate
+        cmp dword ptr OV(OV_NANN), 0
+        je .Loi_allocate
+        call canvas_rebuild             /* don't silently export the raw shot after a failed canvas allocation */
+        test al, al
+        jz .Loi_ret
+.Loi_allocate:
+        mov rcx, rbx
         mov r12d, dword ptr OV(OV_SEL + RC_R)
         sub r12d, dword ptr OV(OV_SEL + RC_L)   /* w */
         mov edx, r12d
@@ -1192,7 +1396,8 @@ ENDF
 /* void finish(int act): ACT_COPY, ACT_SAVE or ACT_PIN the selection, ACT_OCR its text,
  * ACT_LONG a long screenshot that begins with it, ACT_RECORD a screen recording */
 #define FI_OUT 48                       /* Img */
-#define FI_PATH 96                      /* WCHAR[MAX_PATH * 2] */
+#define FI_SESSION (FI_OUT + IMG_SIZE)
+#define FI_PATH ((FI_SESSION + 4 + 15) & ~15) /* WCHAR[MAX_PATH * 2], aligned */
 #define FI_FRAME (FI_PATH + 2 * W_PATH_CAP)
 FUNC finish
         PUSHREG rbx
@@ -1200,7 +1405,14 @@ FUNC finish
         PUSHREG rdi
         ALLOC FI_FRAME
         ENDPROLOG
+        cmp byte ptr OV(OV_ACTIVE), 0
+        je .Lfi_stack
+        cmp byte ptr OV(OV_FINISHING), 0
+        jne .Lfi_stack
+        mov byte ptr OV(OV_FINISHING), 1
         mov ebx, ecx
+        mov eax, dword ptr OV(OV_SESSION)
+        mov dword ptr [rsp + FI_SESSION], eax
         cmp dword ptr OV(OV_PHASE), PH_SELECT
         jne .Lfi_edit
         mov eax, dword ptr OV(OV_HL + RC_R)
@@ -1215,15 +1427,26 @@ FUNC finish
         SNAP_END
         call canvas_free
 .Lfi_edit:
+        cmp byte ptr [rip + image_editing], 0
+        je 5f
+        cmp ebx, ACT_LONG
+        je .Lfi_ret
+        cmp ebx, ACT_RECORD
+        je .Lfi_ret
+5:
         call ocr_hide                   /* the text panel belongs to the capture window */
         cmp ebx, ACT_OCR
         jne .Lfi_notocr
         call ocr_copy                   /* the text of the selection to the clipboard (ocr_ui.c) */
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lfi_ret                     /* copying OCR text keeps the edited picture open */
         jmp .Lfi_cancel
 .Lfi_notocr:
         cmp ebx, ACT_LONG
         jne .Lfi_notlong
         call long_begin                 /* the selection, growing as the user scrolls (scroll.c) */
+        test al, al
+        jz .Lfi_retry
         jmp .Lfi_cancel
 .Lfi_notlong:
         cmp ebx, ACT_RECORD
@@ -1240,6 +1463,8 @@ FUNC finish
         mov r9d, dword ptr OV(OV_SEL + RC_B)
         sub r9d, dword ptr OV(OV_SEL + RC_T)
         call record_begin               /* starts the recording helper (main.c) */
+        test al, al
+        jz .Lfi_restore
         jmp .Lfi_cancel
 .Lfi_picture:
         /* gone from the screen first: nothing is painted until the next message */
@@ -1256,7 +1481,14 @@ FUNC finish
         lea rcx, [rsp + FI_OUT]
         call output_image
         test al, al
-        jz .Lfi_cancel
+        jz .Lfi_retry
+        cmp byte ptr [rip + image_editing], 0
+        je .Lfi_screen
+        mov ecx, ebx
+        lea rdx, [rsp + FI_OUT]
+        call image_edit_done
+        jmp .Lfi_ret
+.Lfi_screen:
         mov esi, dword ptr OV(OV_SHOT + SHOT_VX)
         add esi, dword ptr OV(OV_SEL + RC_L)    /* sx */
         mov edi, dword ptr OV(OV_SHOT + SHOT_VY)
@@ -1270,7 +1502,13 @@ FUNC finish
         mov r8d, dword ptr [rsp + FI_OUT + IMG_W]
         mov r9d, r8d
         call capture_copy               /* clip_put_image, or what `capture` asked for instead (main.c) */
-        call ov_cancel                  /* the capture is over before its file is thought of */
+        test al, al
+        jnz .Lfi_copy_ok
+        mov ecx, 0x30                   /* MB_ICONWARNING */
+        API MessageBeep
+        jmp .Lfi_back                    /* clipboard held by another program: leave the work in place */
+.Lfi_copy_ok:
+        call ov_cancel
         mov rcx, qword ptr [rsp + FI_OUT + IMG_PX]
         mov edx, dword ptr [rsp + FI_OUT + IMG_W]
         mov r8d, dword ptr [rsp + FI_OUT + IMG_H]
@@ -1288,14 +1526,14 @@ FUNC finish
 .Lfi_notcopy:
         cmp ebx, ACT_PIN
         jne .Lfi_save
-        call ov_cancel
         lea rcx, [rsp + FI_OUT]
         mov edx, esi
         mov r8d, edi
         xor r9d, r9d
         call capture_pin                /* pin_add (main.c) */
         test al, al
-        jz .Lfi_ret
+        jz .Lfi_retry
+        call ov_cancel
         mov ecx, esi
         mov edx, edi
         call pin_also_save              /* into a file too, while the settings say so (pin.c) */
@@ -1313,6 +1551,9 @@ FUNC finish
         movzx esi, al
         cmp byte ptr OV(OV_ACTIVE), 0
         je .Lfi_drop                    /* quit while the dialog was open */
+        mov eax, dword ptr [rsp + FI_SESSION]
+        cmp eax, dword ptr OV(OV_SESSION)
+        jne .Lfi_drop                   /* a new capture started during the dialog */
         test esi, esi
         jz .Lfi_back
         mov eax, dword ptr [rsp + FI_OUT + IMG_H]
@@ -1329,6 +1570,7 @@ FUNC finish
         lea r8, [rip + .Lw_title]
         mov r9d, W_MB_SAVEFAIL
         API MessageBoxW
+        jmp .Lfi_back
 .Lfi_saved:
         lea rcx, [rsp + FI_OUT]
         call img_destroy
@@ -1336,8 +1578,20 @@ FUNC finish
 .Lfi_back:                              /* cancelled: back to editing */
         lea rcx, [rsp + FI_OUT]
         call img_destroy
+.Lfi_restore:
+        cmp byte ptr OV(OV_ACTIVE), 0
+        je .Lfi_ret
+        mov eax, dword ptr [rsp + FI_SESSION]
+        cmp eax, dword ptr OV(OV_SESSION)
+        jne .Lfi_ret
         call show_overlay
+        test al, al
+        jz .Lfi_cancel
         jmp .Lfi_ret
+.Lfi_retry:                             /* a failed allocation or pin has no output to free */
+        mov ecx, 0x30                   /* MB_ICONWARNING */
+        API MessageBeep
+        jmp .Lfi_restore
 .Lfi_drop:
         lea rcx, [rsp + FI_OUT]
         call img_destroy
@@ -1345,6 +1599,11 @@ FUNC finish
 .Lfi_cancel:
         call ov_cancel
 .Lfi_ret:
+        mov eax, dword ptr [rsp + FI_SESSION]
+        cmp eax, dword ptr OV(OV_SESSION)
+        jne .Lfi_stack
+        mov byte ptr OV(OV_FINISHING), 0
+.Lfi_stack:
         add rsp, FI_FRAME
         pop rdi
         pop rsi
@@ -1357,8 +1616,6 @@ FUNC ov_pin_hotkey
         ENDPROLOG
         cmp byte ptr OV(OV_ACTIVE), 0
         je .Lph_ret
-        cmp byte ptr OV(OV_RULER), 0    /* the ruler has no picture to pin: take the readout */
-        jne ruler_copy
         cmp byte ptr OV(OV_PICKER), 0  /* the picker has nothing to pin: take the color */
         jne copy_color
         mov ecx, ACT_PIN
@@ -1481,31 +1738,13 @@ FUNC copy_color
         mov rcx, qword ptr OV(OV_DAEMON)
         lea rdx, [rsp + CC_TEXT]
         call clip_put_text
-        xor ecx, ecx                    /* MB_OK */
-        API MessageBeep
+        test al,al
+        jz 8f
+        lea rcx,[rsp+CC_TEXT]
+        call picker_copied
+8:
         add rsp, 120
         jmp refresh
-ENDF
-
-/* void ruler_copy(void): the measurement as text; the ruler stays open. */
-#define RL_TEXT 48                      /* WCHAR[40] */
-FUNC ruler_copy
-        ALLOC 136
-        ENDPROLOG
-        cmp byte ptr OV(OV_RULER_ON), 0
-        je .Lrulerc_ret
-        lea rcx, [rsp + RL_TEXT]
-        mov edx, 40
-        lea r8, OV(OV_RULER_AX)
-        call ruler_label
-        mov rcx, qword ptr OV(OV_DAEMON)
-        lea rdx, [rsp + RL_TEXT]
-        call clip_put_text
-        xor ecx, ecx                    /* MB_OK */
-        API MessageBeep
-.Lrulerc_ret:
-        add rsp, 136
-        ret
 ENDF
 
 /* ---- state transitions --------------------------------------------------------------- */
@@ -1586,30 +1825,6 @@ FUNC enter_copy
 .Lec_ret:
         add rsp, 40
         ret
-ENDF
-
-/* void back_to_select(void) */
-FUNC back_to_select
-        ALLOC 40
-        ENDPROLOG
-        xor ecx, ecx
-        call text_end
-        call annos_reset
-        call canvas_free
-        mov dword ptr OV(OV_PHASE), PH_SELECT
-        mov dword ptr OV(OV_TOOL), T_NONE
-        mov dword ptr OV(OV_DRAG), DR_NONE
-        mov qword ptr OV(OV_HOVER), 0   /* hover, tip */
-        mov rcx, qword ptr OV(OV_HWND)
-        mov edx, TIMER_TIP
-        API KillTimer
-        call update_scale
-        cmp byte ptr OV(OV_DETECT), DETECT_ELEMENTS
-        jne 1f
-        call snap_begin
-1:      call update_chain
-        add rsp, 40
-        jmp refresh
 ENDF
 
 /* void sel_changed(void): the selection moved or changed size. Annotations stay
@@ -2015,7 +2230,7 @@ HFUNC cursor_for, 48
         ENDPROLOG
         mov rbx, rcx
         cmp byte ptr OV(OV_PICKER), 0
-        jne .Lcf_cross
+        jne .Lcf_picker
         cmp dword ptr OV(OV_PHASE), PH_EDIT
         jne .Lcf_cross
         mov eax, dword ptr OV(OV_DRAG)
@@ -2029,19 +2244,25 @@ HFUNC cursor_for, 48
         je .Lcf_agrab
         cmp eax, DR_DRAW
         je .Lcf_cross
+        cmp eax, DR_BAR
+        je .Lcf_move
         cmp eax, DR_BUTTON
         je .Lcf_arrow
         call tb_hit                     /* rcx = p */
         test eax, eax
+        js .Lcf_move
         jnz .Lcf_arrow
         mov rcx, rbx
         call pick_grab_at
         test eax, eax
         jnz .Lcf_edge
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lcf_active_tool
         mov rcx, rbx
         call hit_edges
         test eax, eax
         jnz .Lcf_edge
+.Lcf_active_tool:
         mov eax, dword ptr OV(OV_TOOL)
         cmp eax, T_TEXT
         je .Lcf_text
@@ -2055,6 +2276,8 @@ HFUNC cursor_for, 48
         call pick_body_has
         test al, al
         jnz .Lcf_move
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lcf_arrow
         mov rax, qword ptr OV(OV_C_MOVE)
         jmp .Lcf_in
 .Lcf_text:                              /* the text tool: a text not being typed can be dragged */
@@ -2094,6 +2317,9 @@ HFUNC cursor_for, 48
         js .Lcf_cross
 .Lcf_move:
         mov rax, qword ptr OV(OV_C_MOVE)
+        jmp .Lcf_ret
+.Lcf_picker:
+        call picker_cursor
         jmp .Lcf_ret
 .Lcf_cross:
         mov rax, qword ptr OV(OV_C_CROSS)
@@ -2226,8 +2452,8 @@ FUNC begin_draw
         lea rdx, [rip + kColors]
         mov eax, dword ptr [rdx + rax*4]
         mov dword ptr OV(OV_ACT + AN_COLOR), eax
-        mov edx, dword ptr OV(OV_SIZE_IDX)
-        call tool_px
+        lea rdx, OV(OV_ACT + AN_CUSTOM)
+        call size_new
         mov dword ptr OV(OV_ACT + AN_SIZE), eax
         lea rcx, OV(OV_ACT)
         mov rdx, rbx
@@ -2392,9 +2618,12 @@ FUNC begin_grab
         mov rsi, rdx
         lea rcx, OV(OV_ORIG)
         call anno_free
-        movsxd rax, dword ptr OV(OV_PICK)
-        test eax, eax
+        cmp dword ptr OV(OV_PICK), 0
         js .Lbr_ret
+        call ops_reserve
+        test al, al
+        jz .Lbr_ret
+        movsxd rax, dword ptr OV(OV_PICK)
         imul rdx, rax, AN_BYTES
         add rdx, qword ptr OV(OV_ANN)
         lea rcx, OV(OV_ORIG)
@@ -2678,6 +2907,20 @@ FUNC on_button
         ALLOC 32
         ENDPROLOG
         mov ebx, ecx
+        cmp ebx, B_MORE
+        jne .Lob_text
+        call overlay_more
+        mov ebx, eax
+        test ebx, ebx
+        jz .Lob_refresh
+.Lob_text:
+        lea ecx, [rbx - B_SIZE]
+        cmp ecx, 2
+        ja 88f
+        call size_preset
+        test al, al
+        jnz .Lob_refresh
+88:
         cmp byte ptr OV(OV_TE_ON), 0
         je .Lob_normal
         lea eax, [rbx - B_SIZE]

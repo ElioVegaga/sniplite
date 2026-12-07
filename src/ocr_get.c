@@ -61,6 +61,33 @@ static const Part kParts[] = {
 
 static const WCHAR *const kNotes[] = {L"NOTICE.txt", L"LICENSE-onnxruntime.txt", L"LICENSE-PaddleOCR.txt",
                                       L"ThirdPartyNotices-onnxruntime.txt"};
+enum { OCR_FILE_COUNT = COUNTOF(kParts) + COUNTOF(kNotes) };
+
+static const WCHAR *file_name(int i)
+{
+    return i < COUNTOF(kParts) ? kParts[i].name : kNotes[i - COUNTOF(kParts)];
+}
+
+#ifndef OCR_FILES_MUTEX
+#define OCR_FILES_MUTEX L"Local\\sniplite.ocr-files"
+#endif
+static HANDLE files_lock(void)
+{
+    HANDLE mutex = CreateMutexW(NULL, FALSE, OCR_FILES_MUTEX);
+    if (mutex) {
+        DWORD wait = WaitForSingleObject(mutex, 0);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED)
+            return mutex;
+        CloseHandle(mutex);
+    }
+    return NULL;
+}
+
+static void files_unlock(HANDLE mutex)
+{
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+}
 
 /* ---- SHA-256 ---- */
 
@@ -314,6 +341,17 @@ static bool inflate(const uint8_t *in, size_t inlen, uint8_t *out, size_t outlen
 static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint32_t rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
 
+static uint32_t crc32(const uint8_t *p, uint32_t n)
+{
+    uint32_t crc = ~(uint32_t)0;
+    while (n--) {
+        crc ^= *p++;
+        for (int bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
+    }
+    return ~crc;
+}
+
 static bool part_path(const WCHAR *name, const WCHAR *suffix, WCHAR *path, int cap)
 {
     WCHAR dir[MAX_PATH * 2];
@@ -324,22 +362,77 @@ static bool part_path(const WCHAR *name, const WCHAR *suffix, WCHAR *path, int c
     return true;
 }
 
-/* one file into the module's folder: written under another name, then given its own */
-static bool file_write(const WCHAR *name, const uint8_t *data, uint32_t n)
+static bool remove_file(const WCHAR *path)
 {
-    WCHAR path[MAX_PATH * 2], tmp[MAX_PATH * 2];
-    if (!part_path(name, L"", path, COUNTOF(path)) || !part_path(name, L".part", tmp, COUNTOF(tmp)))
+    if (DeleteFileW(path))
+        return true;
+    DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+}
+
+static bool file_stage(const WCHAR *name, const uint8_t *data, uint32_t n)
+{
+    WCHAR tmp[MAX_PATH * 2];
+    if (!part_path(name, L".part", tmp, COUNTOF(tmp)))
         return false;
     HANDLE h = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
     DWORD wrote = 0;
-    bool ok = h != INVALID_HANDLE_VALUE && WriteFile(h, data, n, &wrote, NULL) && wrote == n;
-    if (h != INVALID_HANDLE_VALUE)
-        CloseHandle(h);
-    if (!ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+    bool ok = WriteFile(h, data, n, &wrote, NULL) && wrote == n && FlushFileBuffers(h);
+    if (!CloseHandle(h) || !ok) {
         DeleteFileW(tmp);
         return false;
     }
     return true;
+}
+
+static bool part_paths(int i, WCHAR *path, WCHAR *tmp, WCHAR *backup)
+{
+    const WCHAR *name = file_name(i);
+    return part_path(name, L"", path, MAX_PATH * 2) && part_path(name, L".part", tmp, MAX_PATH * 2) &&
+           part_path(name, L".previous", backup, MAX_PATH * 2);
+}
+
+/* All entries have been validated before activation. Preserve the previous
+ * files until all renames succeed and restore them if a file is in use. */
+static bool activate(unsigned files)
+{
+    unsigned old = 0, added = 0;
+    for (int i = 0; i < OCR_FILE_COUNT; i++) {
+        if (!(files & (1u << i)))
+            continue;
+        WCHAR path[MAX_PATH * 2], tmp[MAX_PATH * 2], backup[MAX_PATH * 2];
+        if (!part_paths(i, path, tmp, backup))
+            break;
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs == INVALID_FILE_ATTRIBUTES && GetLastError() != ERROR_FILE_NOT_FOUND)
+            break;
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || !remove_file(backup) ||
+                !MoveFileExW(path, backup, MOVEFILE_WRITE_THROUGH))
+                break;
+            old |= 1u << i;
+        }
+        if (!MoveFileExW(tmp, path, MOVEFILE_WRITE_THROUGH))
+            break;
+        added |= 1u << i;
+    }
+    bool ok = added == files;
+    for (int i = OCR_FILE_COUNT; i-- > 0;) {
+        if (!((old | added) & (1u << i)))
+            continue;
+        WCHAR path[MAX_PATH * 2], tmp[MAX_PATH * 2], backup[MAX_PATH * 2];
+        if (!part_paths(i, path, tmp, backup))
+            continue;
+        if (ok)
+            remove_file(backup);
+        else if (old & (1u << i))
+            MoveFileExW(backup, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        else
+            remove_file(path);
+    }
+    return ok;
 }
 
 /* The zip, whole in memory, taken apart into the module's folder: OCR_GET_OK, _CHECK or
@@ -347,23 +440,30 @@ static bool file_write(const WCHAR *name, const uint8_t *data, uint32_t n)
  * writes none). Only plain files right in "ocr/" are looked at: the module's own, each
  * with the size and the SHA-256 it must have, and its four texts (the notice, the licenses).
  * Nothing else is written, so nothing can land outside the folder or be loaded from it. */
-static int zip_unpack(const uint8_t *zip, size_t n)
+static int zip_stage(const uint8_t *zip, size_t n, bool runtime, volatile LONG *cancel, unsigned *staged)
 {
     WCHAR dir[MAX_PATH * 2];
     if (n < 22 || rd32(zip + n - 22) != 0x06054b50)
         return OCR_GET_CHECK;
     const uint8_t *end = zip + n - 22;
     uint32_t count = rd16(end + 10), dir_bytes = rd32(end + 12), dir_at = rd32(end + 16);
-    if ((uint64_t)dir_at + dir_bytes > n - 22)
+    if (rd16(end + 4) || rd16(end + 6) || rd16(end + 8) != count || rd16(end + 20) ||
+        (uint64_t)dir_at + dir_bytes != n - 22)
         return OCR_GET_CHECK;
     ocr_dir(dir, COUNTOF(dir));
     if (!CreateDirectoryW(dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
         return OCR_GET_WRITE;
     const uint8_t *e = zip + dir_at, *dir_end = e + dir_bytes;
+    const unsigned required = runtime ? (1u << (COUNTOF(kParts) + 1)) - (1u << (COUNTOF(kParts) - RUNTIME_PARTS))
+                                      : (1u << OCR_FILE_COUNT) - 1;
     for (uint32_t i = 0; i < count; i++) {
+        if (cancel && *cancel)
+            return OCR_GET_CANCEL;
         if (dir_end - e < 46 || rd32(e) != 0x02014b50)
             return OCR_GET_CHECK;
-        uint32_t method = rd16(e + 10), csize = rd32(e + 20), usize = rd32(e + 24), nlen = rd16(e + 28), at = rd32(e + 42);
+        uint32_t flags = rd16(e + 8), method = rd16(e + 10), csize = rd32(e + 20), usize = rd32(e + 24),
+                 nlen = rd16(e + 28), at = rd32(e + 42);
+        uint32_t checksum = rd32(e + 16);
         const char *name = (const char *)e + 46;
         if ((size_t)(dir_end - e) < 46 + (size_t)nlen + rd16(e + 30) + rd16(e + 32))
             return OCR_GET_CHECK;
@@ -378,20 +478,21 @@ static int zip_unpack(const uint8_t *zip, size_t n)
         if (!plain)
             continue; /* the folder's own entry, or something not expected here */
         file[nlen - 4] = 0;
-        const Part *part = NULL;
-        bool note = false;
-        for (int k = 0; k < COUNTOF(kParts); k++)
-            if (!lstrcmpiW(file, kParts[k].name))
-                part = &kParts[k];
-        for (int k = 0; k < COUNTOF(kNotes); k++)
-            note |= !lstrcmpiW(file, kNotes[k]);
-        if (!part && !note)
+        int index = 0;
+        while (index < OCR_FILE_COUNT && lstrcmpiW(file, file_name(index)))
+            index++;
+        if (index == OCR_FILE_COUNT || !(required & (1u << index)))
             continue;
-        if ((part && usize != part->size) || (uint64_t)at + 30 > dir_at || rd32(zip + at) != 0x04034b50)
+        const Part *part = index < COUNTOF(kParts) ? &kParts[index] : NULL;
+        if ((*staged & (1u << index)) || (flags & 1) || (part ? usize != part->size : !usize || usize > 4 * 1024 * 1024) ||
+            (uint64_t)at + 30 > dir_at || rd32(zip + at) != 0x04034b50)
             return OCR_GET_CHECK;
-        const uint8_t *data = zip + at + 30 + rd16(zip + at + 26) + rd16(zip + at + 28);
-        if (data > zip + dir_at || (size_t)(zip + dir_at - data) < csize)
+        const uint8_t *local = zip + at;
+        uint64_t start = (uint64_t)at + 30 + rd16(local + 26) + rd16(local + 28);
+        if (start + csize > dir_at || rd16(local + 26) != nlen || rd16(local + 8) != method ||
+            rd16(local + 6) != flags || memcmp(local + 30, name, nlen))
             return OCR_GET_CHECK;
+        const uint8_t *data = zip + start;
         uint8_t *mem = method == 8 ? mem_alloc(usize ? usize : 1) : NULL, sha[32];
         const uint8_t *out = mem ? mem : data;
         int result = method == 8 ? (mem && inflate(data, csize, mem, usize) ? OCR_GET_OK : OCR_GET_CHECK)
@@ -400,14 +501,42 @@ static int zip_unpack(const uint8_t *zip, size_t n)
             sha256(out, usize, sha);
             if (memcmp(sha, part->sha, 32))
                 result = OCR_GET_CHECK;
+        } else if (result == OCR_GET_OK && crc32(out, usize) != checksum)
+            result = OCR_GET_CHECK;
+        if (result == OCR_GET_OK) {
+            if (file_stage(file_name(index), out, usize))
+                *staged |= 1u << index;
+            else
+                result = OCR_GET_WRITE;
         }
-        if (result == OCR_GET_OK && !file_write(file, out, usize))
-            result = OCR_GET_WRITE;
         mem_free(mem);
         if (result != OCR_GET_OK)
             return result;
     }
-    return ocr_installed() ? OCR_GET_OK : OCR_GET_CHECK;
+    return e == dir_end && *staged == required ? OCR_GET_OK : OCR_GET_CHECK;
+}
+
+static int zip_unpack(const uint8_t *zip, size_t n, bool runtime, volatile LONG *cancel)
+{
+    HANDLE mutex = files_lock();
+    if (!mutex)
+        return OCR_GET_WRITE;
+    unsigned staged = 0;
+    int result = runtime && !ocr_installed() ? OCR_GET_CHECK : zip_stage(zip, n, runtime, cancel, &staged);
+    if (result == OCR_GET_OK) {
+        if (cancel && *cancel)
+            result = OCR_GET_CANCEL;
+        else if (!activate(staged))
+            result = OCR_GET_WRITE;
+    }
+    if (result != OCR_GET_OK)
+        for (int i = 0; i < OCR_FILE_COUNT; i++) {
+            WCHAR tmp[MAX_PATH * 2];
+            if ((staged & (1u << i)) && part_path(file_name(i), L".part", tmp, COUNTOF(tmp)))
+                remove_file(tmp);
+        }
+    files_unlock(mutex);
+    return result;
 }
 
 /* ---- downloaded ---- */
@@ -435,21 +564,22 @@ static bool fetch_sink(const void *data, DWORD n, void *ctx)
 }
 
 /* one of the published zips, which has that many bytes, into the module's folder */
-static int get(const WCHAR *path, uint32_t bytes, volatile LONG *cancel, void (*progress)(int percent, void *ctx), void *ctx)
+static int get(const WCHAR *path, uint32_t bytes, bool runtime, volatile LONG *cancel,
+               void (*progress)(int percent, void *ctx), void *ctx)
 {
     Fetch f = {mem_alloc(bytes), 0, bytes, cancel, progress, ctx, -1};
     DWORD status;
     if (!f.buf)
         return OCR_GET_WRITE;
-    bool whole = http_fetch(UPDATE_HOST, path, NULL, &status, fetch_sink, &f) && f.have == bytes;
-    int result = *cancel ? OCR_GET_CANCEL : !whole ? OCR_GET_NET : zip_unpack(f.buf, f.have);
+    bool whole = http_fetch(UPDATE_HOST, path, NULL, &status, fetch_sink, &f) && status == 200 && f.have == bytes;
+    int result = *cancel ? OCR_GET_CANCEL : !whole ? OCR_GET_NET : zip_unpack(f.buf, f.have, runtime, cancel);
     mem_free(f.buf);
     return result;
 }
 
 int ocr_get(volatile LONG *cancel, void (*progress)(int percent, void *ctx), void *ctx)
 {
-    return get(MODULE_PATH, MODULE_BYTES, cancel, progress, ctx);
+    return get(MODULE_PATH, MODULE_BYTES, false, cancel, progress, ctx);
 }
 
 /* ---- carried by the program itself ----
@@ -480,7 +610,8 @@ static bool pack_open(Pack *k)
     WCHAR exe[MAX_PATH * 2];
     LARGE_INTEGER size;
     uint8_t end[22];
-    k->f = GetModuleFileNameW(NULL, exe, COUNTOF(exe))
+    DWORD length = GetModuleFileNameW(NULL, exe, COUNTOF(exe));
+    k->f = length && length < COUNTOF(exe)
                ? CreateFileW(exe, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL)
                : INVALID_HANDLE_VALUE;
     if (k->f == INVALID_HANDLE_VALUE)
@@ -490,7 +621,7 @@ static bool pack_open(Pack *k)
         uint64_t zip = (uint64_t)rd32(end + 16) + rd32(end + 12) + 22; /* all of it: up to its directory, that, the last record */
         k->at = (uint64_t)size.QuadPart - zip;
         k->bytes = (uint32_t)zip;
-        if (zip < (uint64_t)size.QuadPart && zip < 0x40000000)
+        if (zip < (uint64_t)size.QuadPart && zip <= 64u * 1024 * 1024)
             return true;
     }
     CloseHandle(k->f);
@@ -515,7 +646,7 @@ bool ocr_unpack(void)
     if (!pack_open(&k))
         return false;
     uint8_t *zip = mem_alloc(k.bytes);
-    bool ok = zip && read_at(k.f, k.at, zip, k.bytes) && zip_unpack(zip, k.bytes) == OCR_GET_OK;
+    bool ok = zip && read_at(k.f, k.at, zip, k.bytes) && zip_unpack(zip, k.bytes, false, NULL) == OCR_GET_OK;
     mem_free(zip);
     CloseHandle(k.f);
     return ok;
@@ -550,27 +681,32 @@ bool ocr_mend(void)
         return false; /* no module to complete, or something else keeps it from loading */
     if (ocr_packed())
         return ocr_unpack();
-    return update_installed_copy() && get(RUNTIME_PATH, RUNTIME_BYTES, &never, NULL, NULL) == OCR_GET_OK;
+    return update_installed_copy() && get(RUNTIME_PATH, RUNTIME_BYTES, true, &never, NULL, NULL) == OCR_GET_OK;
 }
 
 /* ---- removed ---- */
 
 bool ocr_remove(void)
 {
+    HANDLE mutex = files_lock();
+    if (!mutex)
+        return false;
     WCHAR dir[MAX_PATH * 2], path[MAX_PATH * 2];
     ocr_dir(dir, COUNTOF(dir));
-    for (int i = COUNTOF(kParts) - 1; i >= 0; i--) { /* the DLLs first: a helper still there holds them, and then nothing goes */
-        if (part_path(kParts[i].name, L"", path, COUNTOF(path)) && !DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND &&
-            GetLastError() != ERROR_PATH_NOT_FOUND) /* neither the file nor the folder there: nothing to remove */
-            return false;
-        if (part_path(kParts[i].name, L".part", path, COUNTOF(path)))
-            DeleteFileW(path);
+    bool ok = true;
+    for (int i = COUNTOF(kParts); ok && i-- > 0;) { /* DLLs first: a helper can still have one loaded */
+        ok = part_path(file_name(i), L"", path, COUNTOF(path)) && remove_file(path);
     }
-    for (int i = 0; i < COUNTOF(kNotes); i++)
-        if (part_path(kNotes[i], L"", path, COUNTOF(path)))
-            DeleteFileW(path);
-    RemoveDirectoryW(dir); /* stays when something else is in it */
-    return true;
+    if (ok) {
+        static const WCHAR *const suffix[] = {L"", L".part", L".previous"};
+        for (int i = 0; i < OCR_FILE_COUNT; i++)
+            for (int j = i < COUNTOF(kParts); j < COUNTOF(suffix); j++)
+                ok &= part_path(file_name(i), suffix[j], path, COUNTOF(path)) && remove_file(path);
+    }
+    if (ok)
+        RemoveDirectoryW(dir); /* stays when something else is in it */
+    files_unlock(mutex);
+    return ok;
 }
 
 int ocr_size_mb(void)

@@ -1,14 +1,16 @@
 /* Recording: one monitor's desktop through DXGI duplication, converted to NV12
- * and written by Media Foundation's Sink Writer as H.264 in an MP4 file.
+ * and written by Media Foundation's Sink Writer as H.264/MP4 or WMV9/ASF.
  *
  * Everything is loaded at run time: the background program must not carry MF,
  * DXGI or D3D11 in its import table, and only the short-lived --record process
  * needs them. The interface calls are the C macros of the Windows headers. */
 #include "common.h"
+#include "draw.h"
 #include "rec.h"
 #include "lang.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <emmintrin.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -16,9 +18,12 @@
 #include <windowsx.h>
 
 #define REC_FPS 30
+#define REC_ENCODER_THREADS 4
 #define REC_MF_VERSION 0x00020070
-#define REC_ENC_H264 0x34363248u /* 'H264' */
 #define REC_ENC_NV12 0x3231564Eu /* 'NV12' */
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 static const GUID k_iid_factory1 = {0x770aae78, 0xf26f, 0x4dba,
                                     {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
@@ -47,10 +52,17 @@ static const GUID k_mt_indep = {0xc9173739, 0x5e56, 0x461c,
                                 {0xb7, 0x13, 0x46, 0xfb, 0x99, 0x5c, 0xb9, 0x5f}};
 static const GUID k_mt_fixed = {0xb8ebefaf, 0xb718, 0x4e04,
                                 {0xb0, 0xa9, 0x11, 0x67, 0x75, 0xe3, 0x32, 0x1b}};
+static const GUID k_mt_yuv_matrix = {0x3e23d450, 0x2c75, 0x4d25,
+                                     {0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27}};
+static const GUID k_mt_nominal_range = {0xc21b8ee5, 0xb956, 0x4071,
+                                        {0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11}};
+/* CODECAPI_AVEncNumWorkerThreads */
+static const GUID k_enc_threads = {0xb0c8bf60, 0x16f7, 0x4951,
+                                   {0xa3, 0x0b, 0x1d, 0xb1, 0x60, 0x92, 0x93, 0xd6}};
 static const GUID k_mt_video = {0x73646976, 0x0000, 0x0010,
                                 {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
-static const GUID k_fmt_h264 = {0x34363248, 0x0000, 0x0010,
-                                {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static const GUID k_fmt_h264 = {0x34363248, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+static const GUID k_fmt_wmv3 = {0x33564d57, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 static const GUID k_fmt_nv12 = {0x3231564e, 0x0000, 0x0010,
                                 {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
 
@@ -69,15 +81,13 @@ typedef HRESULT(WINAPI *PFN_MFCreateSinkWriterFromURL)(const WCHAR *, IMFByteStr
 typedef HRESULT(WINAPI *PFN_CoInitializeEx)(void *, DWORD);
 typedef void(WINAPI *PFN_CoUninitialize)(void);
 
-/* The mouse pointer is not part of a duplicated desktop frame: it is read here and
- * drawn into the staging texture before the pixels are converted. */
+/* Only the hardware pointer that DXGI reports separately needs to be composited. */
 typedef struct {
-    HCURSOR handle;
-    int w, h, hot_x, hot_y; /* the size and hotspot in the pixels of the screen */
-    uint32_t *px;           /* 0x00RRGGBB, top-down */
-    uint8_t *alpha;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shape;
+    uint8_t *data;
+    UINT capacity;
     bool visible;
-    int x, y; /* top-left in the monitor, after the hotspot */
+    int x, y; /* top-left in the cropped frame */
 } RecCursor;
 
 typedef struct {
@@ -86,6 +96,7 @@ typedef struct {
     PFN_CoUninitialize co_uninit;
     PFN_CreateDXGIFactory1 create_factory;
     PFN_D3D11CreateDevice create_device;
+    PFN_MFCreateAttributes create_attributes;
     PFN_MFCreateMediaType create_media_type;
     PFN_MFCreateMemoryBuffer create_memory_buffer;
     PFN_MFCreateSample create_sample;
@@ -96,19 +107,17 @@ typedef struct {
     ID3D11DeviceContext *ctx;
     IDXGIOutputDuplication *dupl;
     ID3D11Texture2D *staging;
-    int tex_w, tex_h; /* the monitor, in pixels */
-    int mon_x, mon_y; /* its top-left on the virtual desktop */
-    float scale;      /* its DPI */
     int src_x, src_y; /* crop inside it */
     int out_w, out_h; /* video size, even */
-    HMONITOR mon;     /* the monitor and the area asked for, to find them again (rec_reopen) */
+    DXGI_MODE_ROTATION rotation;
+    D3D11_BOX crop;    /* the selected region in the duplication texture's orientation */
     RECT region;
     uint8_t *nv12;
+    bool staging_ready;
+    RECT cursor_patch;
 
     IMFSinkWriter *writer;
     DWORD stream;
-    IMFSample *sample;
-    IMFMediaBuffer *buffer;
     RecCursor cur;
 } Rec;
 
@@ -131,18 +140,33 @@ static void rec_log(const WCHAR *stage, HRESULT hr)
     CloseHandle(f);
 }
 
-static int parse_int(const WCHAR *s)
+static bool rec_int(const WCHAR *s, int *out)
 {
-    int sign = 1, v = 0;
-    if (*s == L'-') {
-        sign = -1;
+    bool negative = *s == L'-';
+    if (negative)
         s++;
+    if (*s < L'0' || *s > L'9')
+        return false;
+    int64_t value = 0, limit = (int64_t)INT32_MAX + negative;
+    while (*s) {
+        if (*s < L'0' || *s > L'9')
+            return false;
+        value = value * 10 + (*s++ - L'0');
+        if (value > limit)
+            return false;
     }
-    while (*s >= L'0' && *s <= L'9') {
-        v = v * 10 + (*s - L'0');
-        s++;
-    }
-    return v * sign;
+    *out = (int)(negative ? -value : value);
+    return true;
+}
+
+static bool rec_region(WCHAR **args, RECT *region)
+{
+    int x, y, w, h;
+    if (!rec_int(args[0], &x) || !rec_int(args[1], &y) || !rec_int(args[2], &w) || !rec_int(args[3], &h) ||
+        w < 2 || h < 2 || (int64_t)x + w > INT32_MAX || (int64_t)y + h > INT32_MAX)
+        return false;
+    *region = (RECT){x, y, x + w, y + h};
+    return true;
 }
 
 /* ---- pixels --------------------------------------------------------------------- */
@@ -154,217 +178,280 @@ static inline uint8_t rec_y(uint32_t c)
     return (uint8_t)CLAMPI(v, 0, 255);
 }
 
-static void bgra_to_nv12(Rec *r, const uint8_t *src, int pitch)
+static inline void nv12_pair(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+                             uint32_t p00, uint32_t p01, uint32_t p10, uint32_t p11)
+{
+    y0[0] = rec_y(p00);
+    y0[1] = rec_y(p01);
+    y1[0] = rec_y(p10);
+    y1[1] = rec_y(p11);
+    int r = (((p00 >> 16) & 255) + ((p01 >> 16) & 255) + ((p10 >> 16) & 255) + ((p11 >> 16) & 255) + 2) >> 2;
+    int g = (((p00 >> 8) & 255) + ((p01 >> 8) & 255) + ((p10 >> 8) & 255) + ((p11 >> 8) & 255) + 2) >> 2;
+    int b = ((p00 & 255) + (p01 & 255) + (p10 & 255) + (p11 & 255) + 2) >> 2;
+    uv[0] = (uint8_t)(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+    uv[1] = (uint8_t)(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+}
+
+/* Each dot product is two signed 32-bit sums after PMADDWD. Keep the same
+ * coefficients and rounding as nv12_pair, including the 2x2 RGB average. */
+static inline __m128i sum_pairs(__m128i lo, __m128i hi)
+{
+    __m128 p = _mm_castsi128_ps(lo), q = _mm_castsi128_ps(hi);
+    return _mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(p, q, _MM_SHUFFLE(2, 0, 2, 0))),
+                         _mm_castps_si128(_mm_shuffle_ps(p, q, _MM_SHUFFLE(3, 1, 3, 1))));
+}
+
+static inline void store_bytes(uint8_t *dst, __m128i pixels)
+{
+    __m128i words = _mm_packs_epi32(pixels, pixels);
+    uint32_t packed = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(words, words));
+    memcpy(dst, &packed, sizeof packed);
+}
+
+typedef struct { const uint32_t *base; ptrdiff_t dx, dy; } RecPixels;
+
+/* DXGI provides the surface in one orientation. Make its crop addressable in
+ * screen coordinates without allocating and rotating a second full frame. */
+static RecPixels screen_pixels(const Rec *r, const uint8_t *src, int pitch)
+{
+    const uint32_t *p = (const uint32_t *)src;
+    ptrdiff_t stride = pitch / 4;
+    switch (r->rotation) {
+    case DXGI_MODE_ROTATION_ROTATE90:
+        return (RecPixels){p + (r->out_w - 1) * stride, -stride, 1};
+    case DXGI_MODE_ROTATION_ROTATE180:
+        return (RecPixels){p + (r->out_h - 1) * stride + r->out_w - 1, -1, -stride};
+    case DXGI_MODE_ROTATION_ROTATE270:
+        return (RecPixels){p + r->out_h - 1, stride, -1};
+    default:
+        return (RecPixels){p, 1, stride};
+    }
+}
+
+static void bgra_to_nv12(Rec *r, const uint8_t *src, int pitch, RECT rect)
 {
     const int w = r->out_w, h = r->out_h;
-    uint8_t *y = r->nv12, *uv = r->nv12 + (size_t)w * (size_t)h;
-    for (int j = 0; j < h; j += 2) {
-        const uint32_t *p0 = (const uint32_t *)(src + (size_t)(r->src_y + j) * (size_t)pitch) + r->src_x;
-        const uint32_t *p1 = (const uint32_t *)(src + (size_t)(r->src_y + j + 1) * (size_t)pitch) + r->src_x;
-        uint8_t *y0 = y + (size_t)j * (size_t)w;
-        uint8_t *y1 = y0 + w;
-        uint8_t *u = uv + (size_t)(j / 2) * (size_t)w;
-        for (int i = 0; i < w; i += 2) {
-            const uint32_t c00 = p0[i], c01 = p0[i + 1], c10 = p1[i], c11 = p1[i + 1];
-            y0[i] = rec_y(c00);
-            y0[i + 1] = rec_y(c01);
-            y1[i] = rec_y(c10);
-            y1[i + 1] = rec_y(c11);
-            int r = (((c00 >> 16) & 255) + ((c01 >> 16) & 255) + ((c10 >> 16) & 255) + ((c11 >> 16) & 255) + 2) >> 2;
-            int g = (((c00 >> 8) & 255) + ((c01 >> 8) & 255) + ((c10 >> 8) & 255) + ((c11 >> 8) & 255) + 2) >> 2;
-            int b = ((c00 & 255) + (c01 & 255) + (c10 & 255) + (c11 & 255) + 2) >> 2;
-            u[i] = (uint8_t)CLAMPI(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128, 0, 255);
-            u[i + 1] = (uint8_t)CLAMPI(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128, 0, 255);
+    const __m128i zero = _mm_setzero_si128(), y_bias = _mm_set1_epi32(128 + 16 * 256);
+    const __m128i y_weight = _mm_setr_epi16(16, 157, 47, 0, 16, 157, 47, 0);
+    const __m128i u_weight = _mm_setr_epi16(112, -87, -26, 0, 112, -87, -26, 0);
+    const __m128i v_weight = _mm_setr_epi16(-10, -102, 112, 0, -10, -102, 112, 0);
+    const __m128i chroma_bias = _mm_set1_epi32(128 + 128 * 256);
+    RecPixels pixels = screen_pixels(r, src, pitch);
+    for (int j = rect.top; j < rect.bottom; j += 2) {
+        const uint32_t *p0 = pixels.base + j * pixels.dy, *p1 = p0 + pixels.dy;
+        uint8_t *y0 = r->nv12 + (size_t)j * w, *y1 = y0 + w;
+        uint8_t *uv = r->nv12 + ((size_t)w * h + (size_t)(j / 2) * w);
+        int i = rect.left;
+        for (; pixels.dx == 1 && i + 4 <= rect.right; i += 4) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(p0 + i));
+            __m128i b = _mm_loadu_si128((const __m128i *)(p1 + i));
+            __m128i al = _mm_unpacklo_epi8(a, zero), ah = _mm_unpackhi_epi8(a, zero);
+            __m128i bl = _mm_unpacklo_epi8(b, zero), bh = _mm_unpackhi_epi8(b, zero);
+            __m128i ly = sum_pairs(_mm_madd_epi16(al, y_weight), _mm_madd_epi16(ah, y_weight));
+            __m128i hy = sum_pairs(_mm_madd_epi16(bl, y_weight), _mm_madd_epi16(bh, y_weight));
+            store_bytes(y0 + i, _mm_srli_epi32(_mm_add_epi32(ly, y_bias), 8));
+            store_bytes(y1 + i, _mm_srli_epi32(_mm_add_epi32(hy, y_bias), 8));
+
+            __m128i lo = _mm_add_epi16(al, bl), hi = _mm_add_epi16(ah, bh);
+            lo = _mm_add_epi16(lo, _mm_srli_si128(lo, 8));
+            hi = _mm_add_epi16(hi, _mm_srli_si128(hi, 8));
+            __m128i rgb = _mm_srli_epi16(_mm_add_epi16(_mm_unpacklo_epi64(lo, hi), _mm_set1_epi16(2)), 2);
+            __m128i u = _mm_madd_epi16(rgb, u_weight), v = _mm_madd_epi16(rgb, v_weight);
+            u = _mm_add_epi32(u, _mm_srli_si128(u, 4));
+            v = _mm_add_epi32(v, _mm_srli_si128(v, 4));
+            __m128i interleaved = _mm_unpacklo_epi32(_mm_shuffle_epi32(u, _MM_SHUFFLE(2, 0, 2, 0)),
+                                                      _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 0, 2, 0)));
+            store_bytes(uv + i, _mm_srai_epi32(_mm_add_epi32(interleaved, chroma_bias), 8));
+        }
+        for (; i < rect.right; i += 2) {
+            ptrdiff_t a = i * pixels.dx, b = a + pixels.dx;
+            nv12_pair(y0 + i, y1 + i, uv + i, p0[a], p0[b], p1[a], p1[b]);
         }
     }
 }
 
 /* ---- the pointer ----------------------------------------------------------------- */
 
-static void rec_cursor_free(RecCursor *c)
-{
-    mem_free(c->px);
-    mem_free(c->alpha);
-    c->px = NULL;
-    c->alpha = NULL;
-    c->w = c->h = 0;
-    c->visible = false;
-}
-
-static void rec_cursor_load(Rec *r, HCURSOR hcur)
+static bool rec_cursor_shape(Rec *r, UINT bytes)
 {
     RecCursor *c = &r->cur;
-    rec_cursor_free(c);
-    c->handle = hcur;
-    ICONINFO ii;
-    if (!GetIconInfo(hcur, &ii))
-        return;
-    BITMAP bm = {0};
-    int w = 0, h = 0;
-    bool ok = false;
-    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof bm, &bm)) {
-        w = bm.bmWidth;
-        h = bm.bmHeight;
-        if (w > 0 && h > 0 && w <= 256 && h <= 256) {
-            uint32_t *px = mem_alloc((size_t)w * (size_t)h * 4);
-            uint8_t *a = mem_alloc((size_t)w * (size_t)h);
-            if (px && a) {
-                BITMAPINFO bi = {0};
-                bi.bmiHeader.biSize = sizeof bi.bmiHeader;
-                bi.bmiHeader.biWidth = w;
-                bi.bmiHeader.biHeight = -h; /* top-down */
-                bi.bmiHeader.biPlanes = 1;
-                bi.bmiHeader.biBitCount = 32;
-                bi.bmiHeader.biCompression = BI_RGB;
-                HDC dc = GetDC(NULL);
-                int got = dc && GetDIBits(dc, ii.hbmColor, 0, h, px, &bi, DIB_RGB_COLORS);
-                if (dc)
-                    ReleaseDC(NULL, dc);
-                if (got) {
-                    bool any = false;
-                    for (int i = 0; i < w * h; i++) {
-                        a[i] = (uint8_t)(px[i] >> 24);
-                        any |= a[i] != 0;
-                    }
-                    if (!any && ii.hbmMask) { /* an old-style cursor: the mask says what is opaque */
-                        BITMAP mb = {0};
-                        if (GetObjectW(ii.hbmMask, sizeof mb, &mb) && mb.bmWidth == w && mb.bmHeight >= h * 2) {
-                            int stride = ((w + 31) / 32) * 4;
-                            uint8_t *bits = mem_alloc((size_t)stride * (size_t)h * 2);
-                            if (bits) {
-                                BITMAPINFO mi = {0};
-                                mi.bmiHeader.biSize = sizeof mi.bmiHeader;
-                                mi.bmiHeader.biWidth = w;
-                                mi.bmiHeader.biHeight = -2 * h;
-                                mi.bmiHeader.biPlanes = 1;
-                                mi.bmiHeader.biBitCount = 1;
-                                mi.bmiHeader.biCompression = BI_RGB;
-                                HDC dc2 = GetDC(NULL);
-                                int got2 = dc2 && GetDIBits(dc2, ii.hbmMask, 0, 2 * h, bits, &mi, DIB_RGB_COLORS);
-                                if (dc2)
-                                    ReleaseDC(NULL, dc2);
-                                if (got2)
-                                    for (int j = 0; j < h; j++)
-                                        for (int i = 0; i < w; i++) {
-                                            int byte = i >> 3, bit = 7 - (i & 7);
-                                            int and_bit = (bits[j * stride + byte] >> bit) & 1;
-                                            int xor_bit = (bits[(h + j) * stride + byte] >> bit) & 1;
-                                            int k = j * w + i;
-                                            if (and_bit) {
-                                                a[k] = 0;
-                                            } else {
-                                                px[k] = xor_bit ? 0x00FFFFFF : 0;
-                                                a[k] = 255;
-                                            }
-                                        }
-                                mem_free(bits);
-                            }
-                        }
-                    }
-                    c->px = px;
-                    c->alpha = a;
-                    c->w = w;
-                    c->h = h;
-                    ok = true;
-                }
-            }
-            if (!ok) {
-                mem_free(px);
-                mem_free(a);
-            }
-        }
+    c->shape.Width = 0;
+    if (!bytes || bytes > 1u << 20)
+        return false;
+    if (bytes > c->capacity) {
+        uint8_t *data = mem_grow(c->data, bytes);
+        if (!data)
+            return false;
+        c->data = data;
+        c->capacity = bytes;
     }
-    if (ii.hbmColor)
-        DeleteObject(ii.hbmColor);
-    if (ii.hbmMask)
-        DeleteObject(ii.hbmMask);
-    if (!ok)
-        return;
-
-    int ow = w, oh = h;
-    UINT dpi = (UINT)(96.f * r->scale + 0.5f);
-    int tw = GetSystemMetricsForDpi(SM_CXCURSOR, dpi);
-    if (tw < 8 || tw > 256)
-        tw = ow;
-    int th = oh * tw / ow;
-    if (th < 1)
-        th = 1;
-    if (tw != ow || th != oh) { /* the cursor is drawn at the size Windows shows it */
-        uint32_t *np = mem_alloc((size_t)tw * (size_t)th * 4);
-        uint8_t *na = mem_alloc((size_t)tw * (size_t)th);
-        if (np && na) {
-            for (int j = 0; j < th; j++)
-                for (int i = 0; i < tw; i++) {
-                    int sx = i * ow / tw, sy = j * oh / th;
-                    np[j * tw + i] = c->px[sy * ow + sx];
-                    na[j * tw + i] = c->alpha[sy * ow + sx];
-                }
-            mem_free(c->px);
-            mem_free(c->alpha);
-            c->px = np;
-            c->alpha = na;
-            c->w = tw;
-            c->h = th;
-        } else {
-            mem_free(np);
-            mem_free(na);
-        }
-    }
-    c->hot_x = (int)((int64_t)ii.xHotspot * c->w / ow);
-    c->hot_y = (int)((int64_t)ii.yHotspot * c->h / oh);
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shape = {0};
+    UINT used = 0;
+    HRESULT hr = IDXGIOutputDuplication_GetFramePointerShape(r->dupl, c->capacity, c->data, &used, &shape);
+    if (FAILED(hr) || !shape.Width || !shape.Height || used > c->capacity ||
+        (uint64_t)shape.Pitch * shape.Height > used || shape.Width > 1024 || shape.Height > 2048)
+        return false;
+    if (shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        if ((shape.Height & 1) || shape.Pitch < (shape.Width + 7) / 8)
+            return false;
+    } else if ((shape.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR &&
+                shape.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) || shape.Pitch < shape.Width * 4)
+        return false;
+    c->shape = shape;
+    return true;
 }
 
-static void rec_cursor_update(Rec *r)
+/* A visible DXGI pointer is separate from the desktop. If the adapter already
+ * included it, leave the desktop pixels alone. Position is the shape's top-left
+ * in this output, including for pointer-only updates. */
+static bool rec_cursor_update(Rec *r, const DXGI_OUTDUPL_FRAME_INFO *frame)
 {
     RecCursor *c = &r->cur;
-    CURSORINFO ci = {sizeof ci};
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) {
-        c->visible = false;
-        return;
+    bool changed = false;
+    if (frame->LastMouseUpdateTime.QuadPart) {
+        bool visible = frame->PointerPosition.Visible != FALSE;
+        int x = (int)frame->PointerPosition.Position.x - r->src_x;
+        int y = (int)frame->PointerPosition.Position.y - r->src_y;
+        changed = visible != c->visible || (visible && (x != c->x || y != c->y));
+        c->visible = visible;
+        c->x = x;
+        c->y = y;
     }
-    if (ci.hCursor != c->handle)
-        rec_cursor_load(r, ci.hCursor);
-    c->visible = c->px != NULL;
-    c->x = (int)ci.ptScreenPos.x - r->mon_x - c->hot_x;
-    c->y = (int)ci.ptScreenPos.y - r->mon_y - c->hot_y;
+    if (frame->PointerShapeBufferSize) {
+        rec_cursor_shape(r, frame->PointerShapeBufferSize);
+        changed |= c->visible;
+    }
+    return changed;
 }
 
-static void rec_cursor_draw(Rec *r, uint8_t *base, int pitch)
+static int cursor_height(const RecCursor *c)
 {
-    RecCursor *c = &r->cur;
-    if (!c->visible || !c->px)
-        return;
-    for (int j = 0; j < c->h; j++) {
-        int y = c->y + j;
-        if (y < 0 || y >= r->tex_h)
-            continue;
-        uint32_t *row = (uint32_t *)(base + (size_t)y * (size_t)pitch);
-        for (int i = 0; i < c->w; i++) {
-            int x = c->x + i;
-            if (x < 0 || x >= r->tex_w)
-                continue;
-            uint8_t a = c->alpha[j * c->w + i];
-            if (!a)
-                continue;
-            uint32_t fg = c->px[j * c->w + i], bg = row[x];
-            if (a == 255) {
-                row[x] = fg & 0xFFFFFF;
-            } else {
-                int nb = 255 - a;
-                int rr = (((fg >> 16) & 255) * a + ((bg >> 16) & 255) * nb + 127) / 255;
-                int gg = (((fg >> 8) & 255) * a + ((bg >> 8) & 255) * nb + 127) / 255;
-                int bb = ((fg & 255) * a + (bg & 255) * nb + 127) / 255;
-                row[x] = ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
-            }
+    return c->shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME ?
+        (int)c->shape.Height / 2 : (int)c->shape.Height;
+}
+
+static RECT cursor_rect(const Rec *r)
+{
+    const RecCursor *c = &r->cur;
+    RECT rect = {0};
+    if (!c->visible || !c->shape.Width || c->x >= r->out_w || c->y >= r->out_h ||
+        c->x <= -(int)c->shape.Width || c->y <= -cursor_height(c))
+        return rect;
+    rect.left = MAXI(c->x, 0) & ~1;
+    rect.top = MAXI(c->y, 0) & ~1;
+    rect.right = MINI((c->x + (int)c->shape.Width + 1) & ~1, r->out_w);
+    rect.bottom = MINI((c->y + cursor_height(c) + 1) & ~1, r->out_h);
+    return rect;
+}
+
+static uint32_t cursor_pixel(const RecCursor *c, int x, int y, uint32_t bg)
+{
+    x -= c->x;
+    y -= c->y;
+    if ((UINT)x >= c->shape.Width || (UINT)y >= (UINT)cursor_height(c))
+        return bg;
+    const uint8_t *row = c->data + (size_t)y * c->shape.Pitch;
+    if (c->shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+        UINT bit = 0x80 >> (x & 7);
+        uint32_t keep = row[x / 8] & bit ? bg : 0;
+        uint32_t flip = row[(size_t)cursor_height(c) * c->shape.Pitch + x / 8] & bit ? 0xFFFFFF : 0;
+        return keep ^ flip;
+    }
+    uint32_t fg;
+    memcpy(&fg, row + x * 4, sizeof fg);
+    unsigned int alpha = fg >> 24;
+    if (c->shape.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR)
+        return alpha ? bg ^ fg : fg;
+    if (!alpha)
+        return bg;
+    if (alpha == 255)
+        return fg;
+    unsigned int inverse = 255 - alpha;
+    unsigned int red = (((fg >> 16) & 255) * alpha + ((bg >> 16) & 255) * inverse + 127) / 255;
+    unsigned int green = (((fg >> 8) & 255) * alpha + ((bg >> 8) & 255) * inverse + 127) / 255;
+    unsigned int blue = ((fg & 255) * alpha + (bg & 255) * inverse + 127) / 255;
+    return (red << 16) | (green << 8) | blue;
+}
+
+static void rec_cursor_patch(Rec *r, const uint8_t *src, int pitch, RECT rect)
+{
+    int w = r->out_w, h = r->out_h;
+    RecPixels pixels = screen_pixels(r, src, pitch);
+    for (int j = rect.top; j < rect.bottom; j += 2) {
+        const uint32_t *p0 = pixels.base + j * pixels.dy, *p1 = p0 + pixels.dy;
+        uint8_t *y0 = r->nv12 + (size_t)j * w, *y1 = y0 + w;
+        uint8_t *uv = r->nv12 + ((size_t)w * h + (size_t)(j / 2) * w);
+        for (int i = rect.left; i < rect.right; i += 2) {
+            ptrdiff_t a = i * pixels.dx, b = a + pixels.dx;
+            nv12_pair(y0 + i, y1 + i, uv + i,
+                      cursor_pixel(&r->cur, i, j, p0[a]), cursor_pixel(&r->cur, i + 1, j, p0[b]),
+                      cursor_pixel(&r->cur, i, j + 1, p1[a]), cursor_pixel(&r->cur, i + 1, j + 1, p1[b]));
         }
     }
 }
 
 /* ---- DXGI ----------------------------------------------------------------------- */
 
-static bool rect_inside(const RECT *r, int x, int y)
+static D3D11_BOX texture_crop(const Rec *r, int screen_w, int screen_h)
 {
-    return x >= r->left && x < r->right && y >= r->top && y < r->bottom;
+    UINT l = (UINT)r->src_x, t = (UINT)r->src_y, right = l + (UINT)r->out_w, bottom = t + (UINT)r->out_h;
+    switch (r->rotation) {
+    case DXGI_MODE_ROTATION_ROTATE90:
+        return (D3D11_BOX){t, (UINT)screen_w - right, 0, bottom, (UINT)screen_w - l, 1};
+    case DXGI_MODE_ROTATION_ROTATE180:
+        return (D3D11_BOX){(UINT)screen_w - right, (UINT)screen_h - bottom, 0,
+                           (UINT)screen_w - l, (UINT)screen_h - t, 1};
+    case DXGI_MODE_ROTATION_ROTATE270:
+        return (D3D11_BOX){(UINT)screen_h - bottom, l, 0, (UINT)screen_h - t, right, 1};
+    default:
+        return (D3D11_BOX){l, t, 0, right, bottom, 1};
+    }
+}
+
+static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, const DXGI_OUTPUT_DESC *desc, RECT region)
+{
+    RECT selected;
+    if (!IntersectRect(&selected, &region, &desc->DesktopCoordinates) ||
+        selected.right - selected.left < 2 || selected.bottom - selected.top < 2)
+        return E_INVALIDARG;
+    IDXGIOutput1 *out1 = NULL;
+    HRESULT hr = IDXGIOutput_QueryInterface(out, &k_iid_output1, (void **)&out1);
+    if (FAILED(hr))
+        return hr;
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    IDXGIOutputDuplication *dupl = NULL;
+    hr = r->create_device((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+                          D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, COUNTOF(levels), D3D11_SDK_VERSION, &dev, NULL, &ctx);
+    if (SUCCEEDED(hr))
+        hr = IDXGIOutput1_DuplicateOutput(out1, (IUnknown *)dev, &dupl);
+    IDXGIOutput1_Release(out1);
+    if (SUCCEEDED(hr)) {
+        DXGI_OUTDUPL_DESC dd = {0};
+        IDXGIOutputDuplication_GetDesc(dupl, &dd);
+        if (dd.ModeDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            r->dev = dev;
+            r->ctx = ctx;
+            r->dupl = dupl;
+            r->src_x = selected.left - desc->DesktopCoordinates.left;
+            r->src_y = selected.top - desc->DesktopCoordinates.top;
+            r->out_w = (selected.right - selected.left) & ~1;
+            r->out_h = (selected.bottom - selected.top) & ~1;
+            r->rotation = desc->Rotation;
+            r->crop = texture_crop(r, desc->DesktopCoordinates.right - desc->DesktopCoordinates.left,
+                                   desc->DesktopCoordinates.bottom - desc->DesktopCoordinates.top);
+            return S_OK;
+        }
+        hr = DXGI_ERROR_UNSUPPORTED;
+    }
+    if (dupl)
+        IDXGIOutputDuplication_Release(dupl);
+    if (ctx)
+        ID3D11DeviceContext_Release(ctx);
+    if (dev)
+        ID3D11Device_Release(dev);
+    return hr;
 }
 
 static HRESULT rec_open_output(Rec *r, HMONITOR mon, RECT region)
@@ -373,97 +460,39 @@ static HRESULT rec_open_output(Rec *r, HMONITOR mon, RECT region)
     HRESULT hr = r->create_factory(&k_iid_factory1, (void **)&factory);
     if (FAILED(hr))
         return hr;
-
-    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
-    bool found = false;
-    for (UINT ai = 0; !found; ai++) {
+    HRESULT selected = DXGI_ERROR_NOT_FOUND;
+    for (UINT ai = 0; FAILED(selected); ai++) {
         IDXGIAdapter1 *ad = NULL;
         hr = IDXGIFactory1_EnumAdapters1(factory, ai, &ad);
-        if (hr == DXGI_ERROR_NOT_FOUND)
-            break;
         if (FAILED(hr))
             break;
-        ID3D11Device *dev = NULL;
-        ID3D11DeviceContext *ctx = NULL;
-        hr = r->create_device((IDXGIAdapter *)ad, D3D_DRIVER_TYPE_UNKNOWN, NULL,
-                              D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 3, D3D11_SDK_VERSION, &dev, NULL,
-                              &ctx);
-        if (FAILED(hr)) {
-            IDXGIAdapter1_Release(ad);
-            continue;
-        }
-        for (UINT oi = 0; !found; oi++) {
+        for (UINT oi = 0; FAILED(selected); oi++) {
             IDXGIOutput *out = NULL;
             hr = IDXGIAdapter1_EnumOutputs(ad, oi, &out);
-            if (hr == DXGI_ERROR_NOT_FOUND)
-                break;
             if (FAILED(hr))
                 break;
             DXGI_OUTPUT_DESC d;
-            if (SUCCEEDED(IDXGIOutput_GetDesc(out, &d)) && d.AttachedToDesktop &&
-                (d.Monitor == mon || rect_inside(&d.DesktopCoordinates, region.left, region.top))) {
-                IDXGIOutput1 *out1 = NULL;
-                if (SUCCEEDED(IDXGIOutput_QueryInterface(out, &k_iid_output1, (void **)&out1))) {
-                    IDXGIOutputDuplication *dupl = NULL;
-                    hr = IDXGIOutput1_DuplicateOutput(out1, (IUnknown *)dev, &dupl);
-                    IDXGIOutput1_Release(out1);
-                    if (SUCCEEDED(hr)) {
-                        DXGI_OUTDUPL_DESC dd = {0};
-                        IDXGIOutputDuplication_GetDesc(dupl, &dd);
-                        if (dd.ModeDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
-                            /* an HDR desktop comes as 16-bit floats: say so instead of a wrong picture */
-                            IDXGIOutputDuplication_Release(dupl);
-                            IDXGIOutput_Release(out);
-                            continue;
-                        }
-                        int tw = d.DesktopCoordinates.right - d.DesktopCoordinates.left;
-                        int th = d.DesktopCoordinates.bottom - d.DesktopCoordinates.top;
-                        int x0 = CLAMPI(region.left - d.DesktopCoordinates.left, 0, tw);
-                        int y0 = CLAMPI(region.top - d.DesktopCoordinates.top, 0, th);
-                        int x1 = CLAMPI(region.right - d.DesktopCoordinates.left, 0, tw);
-                        int y1 = CLAMPI(region.bottom - d.DesktopCoordinates.top, 0, th);
-                        if (x1 - x0 >= 2 && y1 - y0 >= 2) {
-                            r->dev = dev;
-                            r->ctx = ctx;
-                            r->dupl = dupl;
-                            r->tex_w = tw;
-                            r->tex_h = th;
-                            r->mon_x = d.DesktopCoordinates.left;
-                            r->mon_y = d.DesktopCoordinates.top;
-                            r->src_x = x0;
-                            r->src_y = y0;
-                            r->out_w = (x1 - x0) & ~1;
-                            r->out_h = (y1 - y0) & ~1;
-                            found = true;
-                        } else {
-                            IDXGIOutputDuplication_Release(dupl);
-                        }
-                    }
-                }
-            }
+            if (SUCCEEDED(IDXGIOutput_GetDesc(out, &d)) && d.AttachedToDesktop && d.Monitor == mon)
+                selected = rec_duplicate(r, ad, out, &d, region);
             IDXGIOutput_Release(out);
         }
         IDXGIAdapter1_Release(ad);
-        if (!found) {
-            ID3D11DeviceContext_Release(ctx);
-            ID3D11Device_Release(dev);
-        }
     }
     IDXGIFactory1_Release(factory);
-    return found ? S_OK : E_FAIL;
+    return selected;
 }
 
 static HRESULT rec_open_staging(Rec *r)
 {
     D3D11_TEXTURE2D_DESC d = {0};
-    d.Width = (UINT)r->tex_w;
-    d.Height = (UINT)r->tex_h;
+    d.Width = r->crop.right - r->crop.left;
+    d.Height = r->crop.bottom - r->crop.top;
     d.MipLevels = 1;
     d.ArraySize = 1;
     d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     d.SampleDesc.Count = 1;
     d.Usage = D3D11_USAGE_STAGING;
-    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     return ID3D11Device_CreateTexture2D(r->dev, &d, NULL, &r->staging);
 }
 
@@ -482,31 +511,62 @@ static HRESULT rec_grab(Rec *r, UINT timeout, bool *got)
     bool copied = false;
     if (res && fi.LastPresentTime.QuadPart != 0 &&
         SUCCEEDED(IDXGIResource_QueryInterface(res, &k_iid_texture2d, (void **)&tex))) {
-        ID3D11DeviceContext_CopyResource(r->ctx, (ID3D11Resource *)r->staging, (ID3D11Resource *)tex);
+        D3D11_TEXTURE2D_DESC desc;
+        ID3D11Texture2D_GetDesc(tex, &desc);
+        if (r->crop.right <= desc.Width && r->crop.bottom <= desc.Height && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            ID3D11DeviceContext_CopySubresourceRegion(r->ctx, (ID3D11Resource *)r->staging, 0, 0, 0, 0,
+                                                      (ID3D11Resource *)tex, 0, &r->crop);
+            copied = true;
+        }
         ID3D11Texture2D_Release(tex);
-        copied = true;
     }
+    bool pointer = rec_cursor_update(r, &fi);
     if (res)
         IDXGIResource_Release(res);
     IDXGIOutputDuplication_ReleaseFrame(r->dupl);
-    if (fi.LastPresentTime.QuadPart == 0)
-        return S_FALSE; /* only the pointer moved */
-    if (!copied)
-        return S_FALSE; /* never write the staging texture before it has a frame in it */
+    if (!copied && (!r->staging_ready || !pointer))
+        return S_FALSE;
 
     D3D11_MAPPED_SUBRESOURCE map;
-    hr = ID3D11DeviceContext_Map(r->ctx, (ID3D11Resource *)r->staging, 0, D3D11_MAP_READ_WRITE, 0, &map);
+    hr = ID3D11DeviceContext_Map(r->ctx, (ID3D11Resource *)r->staging, 0, D3D11_MAP_READ, 0, &map);
     if (FAILED(hr))
         return hr;
-    rec_cursor_update(r);
-    rec_cursor_draw(r, (uint8_t *)map.pData, (int)map.RowPitch);
-    bgra_to_nv12(r, (const uint8_t *)map.pData, (int)map.RowPitch);
+    RECT frame = {0, 0, r->out_w, r->out_h};
+    bgra_to_nv12(r, map.pData, (int)map.RowPitch, copied ? frame : r->cursor_patch);
+    r->cursor_patch = cursor_rect(r);
+    rec_cursor_patch(r, map.pData, (int)map.RowPitch, r->cursor_patch);
     ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)r->staging, 0);
+    r->staging_ready = true;
     *got = true;
     return S_OK;
 }
 
 /* ---- Media Foundation ------------------------------------------------------------ */
+
+static HRESULT rec_set_input(Rec *r, IMFMediaType *in)
+{
+    SYSTEM_INFO cpu;
+    GetSystemInfo(&cpu);
+    IMFAttributes *params = NULL;
+    /* The software encoder reserves frame storage per worker. A real-time
+     * capture rarely benefits from letting it use every logical processor. */
+    if (cpu.dwNumberOfProcessors > REC_ENCODER_THREADS && r->create_attributes &&
+        SUCCEEDED(r->create_attributes(&params, 1))) {
+        HRESULT hr = IMFAttributes_SetUINT32(params, &k_enc_threads, REC_ENCODER_THREADS);
+        if (SUCCEEDED(hr))
+            hr = IMFSinkWriter_SetInputMediaType(r->writer, r->stream, in, params);
+        IMFAttributes_Release(params);
+        if (SUCCEEDED(hr))
+            return hr;
+    }
+    return IMFSinkWriter_SetInputMediaType(r->writer, r->stream, in, NULL);
+}
+
+static bool wmv_path(const WCHAR *path)
+{
+    int n = lstrlenW(path);
+    return n >= 4 && !lstrcmpiW(path + n - 4, L".wmv");
+}
 
 static HRESULT rec_open_writer(Rec *r, const WCHAR *path, int fps)
 {
@@ -518,13 +578,15 @@ static HRESULT rec_open_writer(Rec *r, const WCHAR *path, int fps)
     if (FAILED(hr))
         goto done;
     IMFMediaType_SetGUID(out, &k_mt_major, &k_mt_video);
-    IMFMediaType_SetGUID(out, &k_mt_subtype, &k_fmt_h264);
+    IMFMediaType_SetGUID(out, &k_mt_subtype, wmv_path(path) ? &k_fmt_wmv3 : &k_fmt_h264);
     IMFMediaType_SetUINT32(out, &k_mt_bitrate, (UINT32)CLAMPI((int)((int64_t)r->out_w * r->out_h * fps / 10),
                                                               1000000, 40000000));
     IMFMediaType_SetUINT32(out, &k_mt_interlace, 2);
     IMFMediaType_SetUINT64(out, &k_mt_frame_size, ((UINT64)r->out_w << 32) | (UINT32)r->out_h);
     IMFMediaType_SetUINT64(out, &k_mt_frame_rate, ((UINT64)fps << 32) | 1);
     IMFMediaType_SetUINT64(out, &k_mt_par, (1ULL << 32) | 1);
+    IMFMediaType_SetUINT32(out, &k_mt_yuv_matrix, MFVideoTransferMatrix_BT709);
+    IMFMediaType_SetUINT32(out, &k_mt_nominal_range, MFNominalRange_16_235);
     hr = IMFSinkWriter_AddStream(r->writer, out, &r->stream);
     if (FAILED(hr))
         goto done;
@@ -541,20 +603,12 @@ static HRESULT rec_open_writer(Rec *r, const WCHAR *path, int fps)
     IMFMediaType_SetUINT64(in, &k_mt_frame_size, ((UINT64)r->out_w << 32) | (UINT32)r->out_h);
     IMFMediaType_SetUINT64(in, &k_mt_frame_rate, ((UINT64)fps << 32) | 1);
     IMFMediaType_SetUINT64(in, &k_mt_par, (1ULL << 32) | 1);
-    hr = IMFSinkWriter_SetInputMediaType(r->writer, r->stream, in, NULL);
+    IMFMediaType_SetUINT32(in, &k_mt_yuv_matrix, MFVideoTransferMatrix_BT709);
+    IMFMediaType_SetUINT32(in, &k_mt_nominal_range, MFNominalRange_16_235);
+    hr = rec_set_input(r, in);
     if (FAILED(hr))
         goto done;
     hr = IMFSinkWriter_BeginWriting(r->writer);
-    if (FAILED(hr))
-        goto done;
-
-    hr = r->create_sample(&r->sample);
-    if (FAILED(hr))
-        goto done;
-    hr = r->create_memory_buffer((DWORD)((size_t)r->out_w * (size_t)r->out_h * 3 / 2), &r->buffer);
-    if (FAILED(hr))
-        goto done;
-    hr = IMFSample_AddBuffer(r->sample, r->buffer);
 
 done:
     if (in)
@@ -567,17 +621,35 @@ done:
 static HRESULT rec_write(Rec *r, LONGLONG ts, int fps)
 {
     const DWORD len = (DWORD)((size_t)r->out_w * (size_t)r->out_h * 3 / 2);
-    BYTE *p = NULL;
-    DWORD max = 0, cur = 0;
-    HRESULT hr = IMFMediaBuffer_Lock(r->buffer, &p, &max, &cur);
-    if (FAILED(hr))
-        return hr;
-    memcpy(p, r->nv12, len);
-    IMFMediaBuffer_SetCurrentLength(r->buffer, len);
-    IMFMediaBuffer_Unlock(r->buffer);
-    IMFSample_SetSampleTime(r->sample, ts);
-    IMFSample_SetSampleDuration(r->sample, 10000000LL / fps);
-    return IMFSinkWriter_WriteSample(r->writer, r->stream, r->sample);
+    /* The encoder may retain the submitted sample. Reusing its storage for the
+     * next frame would overwrite pixels and timestamps still queued for it. */
+    IMFSample *sample = NULL;
+    IMFMediaBuffer *buffer = NULL;
+    HRESULT hr = r->create_sample(&sample);
+    if (SUCCEEDED(hr))
+        hr = r->create_memory_buffer(len, &buffer);
+    if (SUCCEEDED(hr)) {
+        BYTE *p = NULL;
+        hr = IMFMediaBuffer_Lock(buffer, &p, NULL, NULL);
+        if (SUCCEEDED(hr)) {
+            memcpy(p, r->nv12, len);
+            IMFMediaBuffer_Unlock(buffer);
+            hr = IMFMediaBuffer_SetCurrentLength(buffer, len);
+        }
+    }
+    if (SUCCEEDED(hr))
+        hr = IMFSample_AddBuffer(sample, buffer);
+    if (SUCCEEDED(hr))
+        hr = IMFSample_SetSampleTime(sample, ts);
+    if (SUCCEEDED(hr))
+        hr = IMFSample_SetSampleDuration(sample, 10000000LL / fps);
+    if (SUCCEEDED(hr))
+        hr = IMFSinkWriter_WriteSample(r->writer, r->stream, sample);
+    if (buffer)
+        IMFMediaBuffer_Release(buffer);
+    if (sample)
+        IMFSample_Release(sample);
+    return hr;
 }
 
 /* ---- lifecycle ------------------------------------------------------------------- */
@@ -593,14 +665,6 @@ static HRESULT rec_close(Rec *r)
         }
         IMFSinkWriter_Release(r->writer);
         r->writer = NULL;
-    }
-    if (r->sample) {
-        IMFSample_Release(r->sample);
-        r->sample = NULL;
-    }
-    if (r->buffer) {
-        IMFMediaBuffer_Release(r->buffer);
-        r->buffer = NULL;
     }
     if (r->dupl) {
         IDXGIOutputDuplication_Release(r->dupl);
@@ -620,7 +684,7 @@ static HRESULT rec_close(Rec *r)
     }
     mem_free(r->nv12);
     r->nv12 = NULL;
-    rec_cursor_free(&r->cur);
+    mem_free(r->cur.data);
     if (r->mf_started && r->mf_shutdown)
         r->mf_shutdown();
     if (r->com_owned && r->co_uninit)
@@ -636,11 +700,11 @@ static HRESULT rec_close(Rec *r)
 static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
 {
     memset(r, 0, sizeof *r);
-    r->ole32 = LoadLibraryW(L"ole32.dll");
-    r->mfplat = LoadLibraryW(L"mfplat.dll");
-    r->mfreadwrite = LoadLibraryW(L"mfreadwrite.dll");
-    r->dxgi = LoadLibraryW(L"dxgi.dll");
-    r->d3d11 = LoadLibraryW(L"d3d11.dll");
+    r->ole32 = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    r->mfplat = LoadLibraryExW(L"mfplat.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    r->mfreadwrite = LoadLibraryExW(L"mfreadwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    r->dxgi = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    r->d3d11 = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!r->ole32 || !r->mfplat || !r->mfreadwrite || !r->dxgi || !r->d3d11)
         return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
 
@@ -648,7 +712,7 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
     r->co_uninit = (PFN_CoUninitialize)(void *)GetProcAddress(r->ole32, "CoUninitialize");
     PFN_MFStartup mf_start = (PFN_MFStartup)(void *)GetProcAddress(r->mfplat, "MFStartup");
     r->mf_shutdown = (PFN_MFShutdown)(void *)GetProcAddress(r->mfplat, "MFShutdown");
-    PFN_MFCreateAttributes create_attrs =
+    r->create_attributes =
         (PFN_MFCreateAttributes)(void *)GetProcAddress(r->mfplat, "MFCreateAttributes");
     PFN_MFCreateMediaType create_type =
         (PFN_MFCreateMediaType)(void *)GetProcAddress(r->mfplat, "MFCreateMediaType");
@@ -659,11 +723,10 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
         (PFN_MFCreateSinkWriterFromURL)(void *)GetProcAddress(r->mfreadwrite, "MFCreateSinkWriterFromURL");
     r->create_factory = (PFN_CreateDXGIFactory1)(void *)GetProcAddress(r->dxgi, "CreateDXGIFactory1");
     r->create_device = (PFN_D3D11CreateDevice)(void *)GetProcAddress(r->d3d11, "D3D11CreateDevice");
-    if (!co_init || !r->co_uninit || !mf_start || !r->mf_shutdown || !create_attrs || !create_type ||
+    if (!co_init || !r->co_uninit || !mf_start || !r->mf_shutdown || !create_type ||
         !r->create_memory_buffer || !r->create_sample || !r->create_writer || !r->create_factory ||
         !r->create_device)
         return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-    (void)create_attrs;
 
     HRESULT hr = co_init(NULL, COINIT_MULTITHREADED);
     r->com_owned = hr == S_OK || hr == S_FALSE;
@@ -674,11 +737,7 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
         return hr;
     r->mf_started = true;
 
-    POINT mid = {region.left + (region.right - region.left) / 2,
-                 region.top + (region.bottom - region.top) / 2};
-    r->scale = dpi_scale_at(mid);
     HMONITOR mon = MonitorFromRect(&region, MONITOR_DEFAULTTONEAREST);
-    r->mon = mon;
     r->region = region;
     hr = rec_open_output(r, mon, region);
     if (FAILED(hr))
@@ -700,6 +759,9 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
 static HRESULT rec_reopen(Rec *r)
 {
     int w = r->out_w, h = r->out_h;
+    r->staging_ready = false;
+    r->cur.visible = false;
+    r->cur.shape.Width = 0;
     if (r->dupl) {
         IDXGIOutputDuplication_Release(r->dupl);
         r->dupl = NULL;
@@ -716,7 +778,8 @@ static HRESULT rec_reopen(Rec *r)
         ID3D11Device_Release(r->dev);
         r->dev = NULL;
     }
-    HRESULT hr = rec_open_output(r, r->mon, r->region);
+    HMONITOR mon = MonitorFromRect(&r->region, MONITOR_DEFAULTTONULL);
+    HRESULT hr = mon ? rec_open_output(r, mon, r->region) : E_FAIL;
     if (SUCCEEDED(hr) && (r->out_w != w || r->out_h != h))
         hr = E_ABORT;
     if (SUCCEEDED(hr))
@@ -762,16 +825,36 @@ static HRESULT rec_run(Rec *r, int fps, int duration_ms)
     return rec_write(r, (LONGLONG)duration_ms * 10000, fps);
 }
 
-/* The same loop for the recorder window: it runs until the stop event is set, and
- * the pause event freezes the timeline while it is set. */
-static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause)
+/* Wait until the next frame or a control change. The high-resolution timer
+ * belongs to this process and leaves the system's timer policy alone. */
+static void rec_wait(HANDLE stop, HANDLE changed, HANDLE timer, double ms)
 {
+    HANDLE handles[] = {stop, changed, timer};
+    if (ms < 0) {
+        WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        return;
+    }
+    LARGE_INTEGER due = {.QuadPart = -(LONGLONG)(ms * 10000.0) - 1};
+    if (timer && SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
+        WaitForMultipleObjects(3, handles, FALSE, INFINITE);
+    else
+        WaitForMultipleObjects(2, handles, FALSE, (DWORD)ms + 1);
+}
+
+/* Pause freezes the timeline. Report the frames the writer accepted, even if
+ * a later capture or write interrupts the recording. */
+static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause, HANDLE changed, unsigned *frames_written)
+{
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
     double start = now_ms();
     double paused_at = 0, paused_total = 0, retry_at = 0;
     int last = -1;
+    unsigned written = 0;
     bool have = false, paused = false;
+    HRESULT run = S_OK;
     for (;;) {
-        bool stopping = WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
+        if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
+            break;
         bool want_paused = pause && WaitForSingleObject(pause, 0) == WAIT_OBJECT_0;
         if (want_paused != paused) {
             if (want_paused)
@@ -781,54 +864,56 @@ static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause)
             paused = want_paused;
         }
         if (paused) {
-            if (stopping)
-                break;
-            Sleep(10);
+            rec_wait(stop, changed, timer, -1);
             continue;
         }
         double elapsed = now_ms() - start - paused_total;
         int frame = (int)(elapsed * fps / 1000.0);
         if (frame <= last) {
-            if (stopping)
-                break;
-            Sleep(1);
+            double delay = (last + 1.0) * 1000.0 / fps - elapsed;
+            rec_wait(stop, changed, timer, MAXI(0.0, delay));
             continue;
         }
         bool got = false;
         HRESULT hr = r->dupl ? rec_grab(r, have ? 0 : 100, &got) : DXGI_ERROR_ACCESS_LOST;
         if (hr == DXGI_ERROR_ACCESS_LOST) { /* made again, four times a second; until then the last frame goes on */
+            if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
+                break;
             if (now_ms() >= retry_at) {
                 retry_at = now_ms() + 250;
-                if (rec_reopen(r) == E_ABORT)
+                if (rec_reopen(r) == E_ABORT) {
+                    run = E_ABORT;
                     break;
+                }
             }
             if (!have) {
-                if (stopping)
-                    break;
-                Sleep(10);
+                rec_wait(stop, changed, timer, 10);
                 continue;
             }
             hr = S_OK;
         }
-        if (FAILED(hr))
-            return hr;
+        if (FAILED(hr)) {
+            run = hr;
+            break;
+        }
         if (got)
             have = true;
-        if (!have) {
-            if (stopping)
-                break;
+        if (!have)
             continue;
-        }
-        hr = rec_write(r, (LONGLONG)frame * 10000000LL / fps, fps);
-        if (FAILED(hr))
-            return hr;
-        last = frame;
-        if (stopping)
+        if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
             break;
+        hr = rec_write(r, (LONGLONG)frame * 10000000LL / fps, fps);
+        if (FAILED(hr)) {
+            run = hr;
+            break;
+        }
+        last = frame;
+        ++written;
     }
-    if (!have)
-        return E_FAIL;
-    return S_OK;
+    if (timer)
+        CloseHandle(timer);
+    *frames_written = written;
+    return SUCCEEDED(run) && !written ? E_FAIL : run;
 }
 
 /* ---- the recorder window --------------------------------------------------------- */
@@ -842,12 +927,14 @@ static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause)
 static HWND g_rec_wnd;
 static HANDLE g_rec_stop;
 static HANDLE g_rec_pause;
+static HANDLE g_rec_changed;
 static HFONT g_rec_font;
 static float g_rec_scale = 1.f;
 static int g_rec_w = 216, g_rec_h = 52;
 static WCHAR g_rec_path[2 * MAX_PATH];
 static double g_rec_started;
 static bool g_rec_started_set, g_rec_stopping, g_rec_hover, g_rec_pause_hover, g_rec_ok;
+static int g_rec_pressed; /* 1 stop, 2 pause */
 static bool g_rec_paused;
 static double g_rec_paused_at, g_rec_paused_total;
 
@@ -880,8 +967,10 @@ static void rec_stop_click(void)
     g_rec_stopping = true;
     if (g_rec_stop)
         SetEvent(g_rec_stop);
-    if (g_rec_wnd)
+    if (g_rec_wnd) {
+        KillTimer(g_rec_wnd, 1);
         InvalidateRect(g_rec_wnd, NULL, FALSE);
+    }
 }
 
 static void rec_pause_toggle(void)
@@ -900,8 +989,15 @@ static void rec_pause_toggle(void)
         if (g_rec_pause)
             SetEvent(g_rec_pause);
     }
-    if (g_rec_wnd)
+    if (g_rec_changed)
+        SetEvent(g_rec_changed);
+    if (g_rec_wnd) {
+        if (g_rec_paused)
+            KillTimer(g_rec_wnd, 1);
+        else
+            SetTimer(g_rec_wnd, 1, 200, NULL);
         InvalidateRect(g_rec_wnd, NULL, FALSE);
+    }
 }
 
 static void rec_time_text(WCHAR *out, int cap)
@@ -936,7 +1032,8 @@ static void rec_paint(HWND h)
     HDC mem = CreateCompatibleDC(win);
     HBITMAP bmp = mem ? CreateCompatibleBitmap(win, rc.right, rc.bottom) : NULL;
     HGDIOBJ oldbmp = bmp ? SelectObject(mem, bmp) : NULL;
-    HDC dc = bmp ? mem : win;
+    bool buffered = oldbmp && oldbmp != HGDI_ERROR;
+    HDC dc = buffered ? mem : win;
     const float s = g_rec_scale;
 
     HBRUSH bg = CreateSolidBrush(RGB(30, 30, 34));
@@ -1015,12 +1112,14 @@ static void rec_paint(HWND h)
         DeleteObject(wb);
     }
 
-    if (bmp) {
+    if (buffered) {
         BitBlt(win, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, oldbmp);
-        DeleteObject(bmp);
-        DeleteDC(mem);
     }
+    if (bmp)
+        DeleteObject(bmp);
+    if (mem)
+        DeleteDC(mem);
     EndPaint(h, &ps);
 }
 
@@ -1032,7 +1131,6 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         SetWindowDisplayAffinity(h, 0x11); /* WDA_EXCLUDEFROMCAPTURE: not in the recording */
         g_rec_font = CreateFontW(-(int)(16.f * g_rec_scale), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, T(FONT));
-        SetTimer(h, 1, 200, NULL);
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -1063,20 +1161,42 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             InvalidateRect(h, NULL, FALSE);
         }
         return 0;
+    case WM_LBUTTONDOWN: {
+        POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        RECT b = rec_button_rect(), pb = rec_pause_rect();
+        g_rec_pressed = g_rec_stopping ? 0 : PtInRect(&b, p) ? 1 : g_rec_started_set && PtInRect(&pb, p) ? 2 : 0;
+        if (g_rec_pressed) {
+            SetCapture(h);
+        }
+        return 0;
+    }
     case WM_LBUTTONUP: {
         POINT p = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         RECT b = rec_button_rect(), pb = rec_pause_rect();
-        if (PtInRect(&b, p))
+        int pressed = g_rec_pressed;
+        g_rec_pressed = 0;
+        if (GetCapture() == h)
+            ReleaseCapture();
+        if (pressed == 1 && PtInRect(&b, p))
             rec_stop_click();
-        else if (PtInRect(&pb, p))
+        else if (pressed == 2 && PtInRect(&pb, p))
             rec_pause_toggle();
         return 0;
     }
+    case WM_CANCELMODE:
+        g_rec_pressed = 0;
+        if (GetCapture() == h)
+            ReleaseCapture();
+        return 0;
+    case WM_CAPTURECHANGED:
+        g_rec_pressed = 0;
+        return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE)
             rec_stop_click();
-        else if (wp == VK_SPACE)
+        else if (wp == VK_SPACE && !(lp & (1u << 30))) {
             rec_pause_toggle();
+        }
         return 0;
     case WM_CLOSE:
         rec_stop_click();
@@ -1084,6 +1204,8 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case REC_WM_STARTED:
         g_rec_started = now_ms();
         g_rec_started_set = true;
+        if (!g_rec_stopping)
+            SetTimer(h, 1, 200, NULL);
         InvalidateRect(h, NULL, FALSE);
         return 0;
     case REC_WM_FAILED:
@@ -1114,54 +1236,137 @@ typedef struct {
     WCHAR path[2 * MAX_PATH];
     HANDLE stop;
     HANDLE pause;
+    HANDLE changed;
     HWND wnd;
+    RecOutput *output;
 } RecJob;
+
+/* Finalize privately, then publish without overwriting a file created while
+ * recording. The container suffix is needed by Media Foundation's sink selection. */
+static bool recording_temp(const WCHAR *path, WCHAR *temporary, int cap)
+{
+    int length = lstrlenW(path);
+    if (length < 1 || length > cap - 38)
+        return false;
+    for (unsigned int i = 0; i < 8; ++i) {
+        wsprintfW(temporary, L"%s.part-%08x-%08x-%u%s", path, (unsigned)GetCurrentProcessId(), (unsigned)GetTickCount(),
+                  i, wmv_path(path) ? L".wmv" : L".mp4");
+        HANDLE file = CreateFileW(temporary, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            return true;
+        }
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS)
+            break;
+    }
+    return false;
+}
+
+static bool name_taken(const WCHAR *path, DWORD error)
+{
+    return error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ||
+           (error == ERROR_ACCESS_DENIED && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES);
+}
+
+/* The caller learns the actual name. Keeping the finalized temporary file is
+ * preferable to discarding a recording if the filesystem refuses the rename. */
+static bool rec_publish(const RecJob *j, const WCHAR *temporary)
+{
+    const WCHAR *saved = j->path;
+    if (!MoveFileExW(temporary, saved, MOVEFILE_WRITE_THROUGH)) {
+        DWORD error = GetLastError();
+        if (!j->output)
+            return false;
+        int n = lstrlenW(j->path);
+        WCHAR next[COUNTOF(j->path)];
+        if (n > 4 && n + 4 < COUNTOF(next) && (wmv_path(j->path) || !lstrcmpiW(j->path + n - 4, L".mp4"))) {
+            memcpy(next, j->path, (size_t)(n - 4) * sizeof(WCHAR));
+            for (int i = 2; i < 100 && name_taken(saved, error); ++i) {
+                wsprintfW(next + n - 4, L"_%d%s", i, j->path + n - 4);
+                saved = next;
+                if (MoveFileExW(temporary, saved, MOVEFILE_WRITE_THROUGH)) {
+                    lstrcpynW(j->output->path, saved, COUNTOF(j->output->path));
+                    return true;
+                }
+                error = GetLastError();
+            }
+        }
+        rec_log(L"keep", HRESULT_FROM_WIN32(error));
+        if (GetFileAttributesW(temporary) == INVALID_FILE_ATTRIBUTES)
+            return false;
+        saved = temporary;
+    }
+    if (j->output)
+        lstrcpynW(j->output->path, saved, COUNTOF(j->output->path));
+    return true;
+}
 
 static DWORD WINAPI rec_worker(void *arg)
 {
     RecJob *j = arg;
+    if (WaitForSingleObject(j->stop, 0) == WAIT_OBJECT_0) {
+        PostMessageW(j->wnd, REC_WM_DONE, 0, 0);
+        return 0;
+    }
+    WCHAR temporary[COUNTOF(j->path) + 38];
+    if (!recording_temp(j->path, temporary, COUNTOF(temporary))) {
+        PostMessageW(j->wnd, REC_WM_FAILED, 0, 0);
+        return 0;
+    }
     Rec r;
-    HRESULT hr = rec_open(&r, j->rc, j->path, REC_FPS);
+    HRESULT hr = rec_open(&r, j->rc, temporary, REC_FPS);
     if (FAILED(hr)) {
         rec_log(L"open", hr);
         (void)rec_close(&r);
-        DeleteFileW(j->path);
+        DeleteFileW(temporary);
         PostMessageW(j->wnd, REC_WM_FAILED, 0, 0);
         return 0;
     }
     PostMessageW(j->wnd, REC_WM_STARTED, 0, 0);
-    hr = rec_run_stop(&r, REC_FPS, j->stop, j->pause);
+    unsigned written;
+    hr = rec_run_stop(&r, REC_FPS, j->stop, j->pause, j->changed, &written);
     HRESULT close_hr = rec_close(&r);
-    if (SUCCEEDED(hr))
-        hr = close_hr;
-    if (FAILED(hr)) {
+    if (FAILED(hr))
         rec_log(L"run", hr);
-        DeleteFileW(j->path);
+    bool published = false;
+    if (written && SUCCEEDED(close_hr)) {
+        /* An interrupted capture can still contain a complete, usable recording. */
+        published = rec_publish(j, temporary);
+        if (!published)
+            rec_log(L"publish", HRESULT_FROM_WIN32(GetLastError()));
+    } else if (!DeleteFileW(temporary)) {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND)
+            rec_log(L"discard", HRESULT_FROM_WIN32(error));
     }
-    PostMessageW(j->wnd, REC_WM_DONE, SUCCEEDED(hr), 0);
+    PostMessageW(j->wnd, REC_WM_DONE, published && SUCCEEDED(hr), 0);
     return 0;
 }
 
 int rec_main(int argc, WCHAR **argv)
 {
-    if (argc < 7)
-        return 2;
-    int x = parse_int(argv[2]), y = parse_int(argv[3]);
-    int w = parse_int(argv[4]), h = parse_int(argv[5]);
-    if (w < 2 || h < 2)
-        return 2;
-    RECT rc = {x, y, x + w, y + h};
+    RECT rc;
+    if ((argc != 7 && argc != 9) || !rec_region(argv + 2, &rc) || !argv[6][0] ||
+        lstrlenW(argv[6]) >= COUNTOF(g_rec_path))
+        return EXIT_USAGE;
+    MONITORINFO mi = {sizeof mi};
+    if (!GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONULL), &mi) ||
+        !IntersectRect(&rc, &rc, &mi.rcMonitor) || rc.right - rc.left < 2 || rc.bottom - rc.top < 2)
+        return 1;
+    int x = rc.left, y = rc.top, w = rc.right - rc.left, h = rc.bottom - rc.top;
     lstrcpynW(g_rec_path, argv[6], COUNTOF(g_rec_path));
 
     POINT centre = {x + w / 2, y + h / 2};
     g_rec_scale = dpi_scale_at(centre);
     if (g_rec_scale < 1.f)
         g_rec_scale = 1.f;
+    float room = (float)(mi.rcWork.right - mi.rcWork.left) / 216.f;
+    if (room > 0 && room < g_rec_scale)
+        g_rec_scale = room;
     g_rec_w = (int)(216.f * g_rec_scale);
     g_rec_h = (int)(52.f * g_rec_scale);
 
-    MONITORINFO mi = {sizeof mi};
-    GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mi);
     int gap = (int)(12.f * g_rec_scale);
     int wx = x + (w - g_rec_w) / 2;
     int wy = y - g_rec_h - gap;
@@ -1180,21 +1385,33 @@ int rec_main(int argc, WCHAR **argv)
     wc.lpszClassName = REC_CLASS;
     RegisterClassW(&wc);
 
-    g_rec_stop = CreateEventW(NULL, FALSE, FALSE, NULL);
+    RecOutput *output = NULL;
+    if (argc == 9) {
+        int stop, result;
+        if (!rec_int(argv[7], &stop) || !rec_int(argv[8], &result) || stop <= 0 || result <= 0)
+            return EXIT_USAGE;
+        HANDLE mapping = (HANDLE)(INT_PTR)result;
+        output = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof *output);
+        CloseHandle(mapping);
+        if (!output)
+            return EXIT_FAIL;
+        g_rec_stop = (HANDLE)(INT_PTR)stop;
+    } else {
+        g_rec_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    }
     g_rec_pause = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!g_rec_stop || !g_rec_pause)
-        return 1;
+    g_rec_changed = CreateEventW(NULL, FALSE, FALSE, NULL);
+    int code = 1;
+    if (!g_rec_stop || !g_rec_pause || !g_rec_changed)
+        goto done;
     HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, REC_CLASS, L"sniplite recording", WS_POPUP,
                                 wx, wy, g_rec_w, g_rec_h, NULL, NULL, wc.hInstance, NULL);
-    if (!hwnd) {
-        CloseHandle(g_rec_stop);
-        g_rec_stop = NULL;
-        return 1;
-    }
+    if (!hwnd)
+        goto done;
     HRGN rgn = CreateRoundRectRgn(0, 0, g_rec_w + 1, g_rec_h + 1, (int)(14.f * g_rec_scale),
                                   (int)(14.f * g_rec_scale));
-    if (rgn)
-        SetWindowRgn(hwnd, rgn, TRUE);
+    if (rgn && !SetWindowRgn(hwnd, rgn, TRUE))
+        DeleteObject(rgn);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     UpdateWindow(hwnd);
 
@@ -1205,41 +1422,50 @@ int rec_main(int argc, WCHAR **argv)
         lstrcpynW(j->path, g_rec_path, COUNTOF(j->path));
         j->stop = g_rec_stop;
         j->pause = g_rec_pause;
+        j->changed = g_rec_changed;
         j->wnd = hwnd;
+        j->output = output;
         th = CreateThread(NULL, 0, rec_worker, j, 0, NULL);
     }
-    if (!th) {
-        mem_free(j);
+    if (!th)
         DestroyWindow(hwnd);
-    } else {
-        CloseHandle(th);
-    }
 
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    BOOL received;
+    while ((received = GetMessageW(&msg, NULL, 0, 0)) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    int code = th ? (int)msg.wParam : 1;
+    if (th) {
+        SetEvent(g_rec_stop);
+        WaitForSingleObject(th, INFINITE);
+        CloseHandle(th);
+        if (!received)
+            code = (int)msg.wParam;
+    }
     mem_free(j);
-    CloseHandle(g_rec_stop);
+done:
+    if (output)
+        UnmapViewOfFile(output);
+    if (g_rec_stop)
+        CloseHandle(g_rec_stop);
     g_rec_stop = NULL;
-    CloseHandle(g_rec_pause);
+    if (g_rec_pause)
+        CloseHandle(g_rec_pause);
     g_rec_pause = NULL;
+    if (g_rec_changed)
+        CloseHandle(g_rec_changed);
+    g_rec_changed = NULL;
     g_rec_wnd = NULL;
     return code;
 }
 
 int rec_test_main(int argc, WCHAR **argv)
 {
-    if (argc < 8)
+    RECT rc;
+    int sec;
+    if (argc < 8 || !rec_region(argv + 2, &rc) || !rec_int(argv[6], &sec) || sec <= 0 || sec > INT32_MAX / 1000)
         return 2;
-    int x = parse_int(argv[2]), y = parse_int(argv[3]);
-    int w = parse_int(argv[4]), h = parse_int(argv[5]);
-    int sec = parse_int(argv[6]);
-    if (w < 2 || h < 2 || sec <= 0)
-        return 2;
-    RECT rc = {x, y, x + w, y + h};
     Rec r;
     HRESULT hr = rec_open(&r, rc, argv[7], REC_FPS);
     if (FAILED(hr)) {

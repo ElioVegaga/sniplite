@@ -21,7 +21,7 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define SNIPLITE_VERSION L"1.6.2"
+#define SNIPLITE_VERSION L"1.7.0"
 
 #ifndef DAEMON_CLASS
 #define DAEMON_CLASS L"sniplite.daemon"
@@ -37,6 +37,8 @@
 #define IPC_BASE  0x1000 /* WM_COPYDATA result = IPC_BASE + exit code */
 #define IPC_PENDING (IPC_BASE + 256) /* WM_COPYDATA result: the answer comes later, as IPC_DONE to the reply window */
 #define IPC_SEP   L'\x1F'
+#define IPC_MAX_ARGS 63
+#define IPC_MAX_BYTES (256 * 1024)
 
 /* Exit codes shared by the CLI and the daemon. */
 enum {
@@ -108,12 +110,29 @@ int ipc_call(HWND daemon, int argc, WCHAR **argv, Str *reply);
 WCHAR **cmdline_split(const WCHAR *cmd, int *argc);
 bool arg_eq(const WCHAR *a, const WCHAR *b); /* case-insensitive */
 
+/* Keep capture's output names and rectangle strings out of flag lookup. */
+static inline bool capture_option_takes_value(const WCHAR *arg)
+{
+    return arg_eq(arg, L"--out") || arg_eq(arg, L"--rect");
+}
+
+static inline int capture_option_index(int argc, WCHAR **argv, const WCHAR *name)
+{
+    for (int i = 1; i < argc; i++) {
+        if (arg_eq(argv[i], name))
+            return i;
+        if (capture_option_takes_value(argv[i]))
+            i++;
+    }
+    return 0;
+}
+
+int command_path_arg(int argc, WCHAR **argv); /* index of a file argument, or zero */
+const WCHAR *caller_path(const WCHAR *name, bool have_cwd, WCHAR *full, int cap);
+
 /* DPI scale (1.0 = 96 dpi) of the monitor containing a screen point. */
 float dpi_scale_at(POINT pt);
 float dpi_scale_of(HMONITOR mon);
-/* Advanced color (HDR, or Windows 11's color management of an SDR display) active on the
- * display with this GDI device name (\\.\DISPLAY1, up to 32 characters)? false if unknown. */
-bool advanced_color_on(const WCHAR *device);
 
 /* ---- Img: top-down 32bpp DIB section selected into its own memory DC ---- */
 typedef struct {

@@ -4,8 +4,8 @@
  * embedded as resources into the install folder, adds a Start menu folder (sniplite and
  * its uninstaller), optionally the Startup shortcut, then starts sniplite. The new files
  * are written first (*.new); only then is a running sniplite closed and both files
- * swapped in, or neither. Replaced files are moved aside as *.old (allowed even while
- * they run); sniplite deletes them on its next start.
+ * swapped in, or neither. An interrupted swap is rolled back before the next install.
+ * Replaced files still in use are kept as *.old for sniplite's next start to clean up.
  *
  * The install folder: the one given with /D=, else where sniplite is installed already
  * (the folder its Start menu shortcut points into), else %LOCALAPPDATA%\Programs\sniplite.
@@ -28,9 +28,12 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 
+enum { WARN_LINKS = 1, WARN_START = 2 };
+
 static struct {
     WCHAR dir[MAX_PATH], exe[MAX_PATH];
     HFONT title_font;
+    unsigned warnings;
     bool done;
 } I;
 
@@ -56,12 +59,9 @@ static bool make_link(const WCHAR *lnk, const WCHAR *args)
     IPersistFile *pf = NULL;
     bool ok = false;
     if (SUCCEEDED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&sl))) {
-        IShellLinkW_SetPath(sl, I.exe);
-        if (args)
-            IShellLinkW_SetArguments(sl, args);
-        IShellLinkW_SetWorkingDirectory(sl, I.dir);
-        IShellLinkW_SetIconLocation(sl, I.exe, 0);
-        if (SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {
+        if (SUCCEEDED(IShellLinkW_SetPath(sl, I.exe)) && (!args || SUCCEEDED(IShellLinkW_SetArguments(sl, args))) &&
+            SUCCEEDED(IShellLinkW_SetWorkingDirectory(sl, I.dir)) && SUCCEEDED(IShellLinkW_SetIconLocation(sl, I.exe, 0)) &&
+            SUCCEEDED(IShellLinkW_QueryInterface(sl, &IID_IPersistFile, (void **)&pf))) {
             ok = SUCCEEDED(IPersistFile_Save(pf, lnk, TRUE));
             IPersistFile_Release(pf);
         }
@@ -158,23 +158,34 @@ static bool browse(HWND owner)
  * installed exe (preferences, save dialog) may keep running: their exe is moved aside.
  * One that runs as administrator never gets WM_CLOSE from here, but takes the commands
  * of sniplite.com: left running, it would go on as the old version until a restart. */
-static void stop_running(void)
+static bool stop_running(void)
 {
     HWND d = FindWindowW(DAEMON_CLASS, NULL);
     if (!d)
-        return;
+        return true;
     DWORD pid = 0;
     GetWindowThreadProcessId(d, &pid);
-    HANDLE p = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : NULL;
+    HANDLE p = pid ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+    if (!p)
+        return !IsWindow(d);
+    WCHAR target[MAX_PATH];
+    DWORD chars = COUNTOF(target);
+    if (!QueryFullProcessImageNameW(p, 0, target, &chars)) {
+        CloseHandle(p);
+        return !IsWindow(d);
+    }
+    if (lstrcmpiW(target, I.exe)) {
+        CloseHandle(p);
+        return true;
+    }
     if (!PostMessageW(d, WM_CLOSE, 0, 0)) {
         static const WCHAR quit[] = L"\x1F" L"quit"; /* no folder, then the command */
         COPYDATASTRUCT cd = {IPC_REQ, sizeof quit, (void *)quit};
         SendMessageTimeoutW(d, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG, 5000, NULL);
     }
-    if (p) {
-        WaitForSingleObject(p, 5000);
-        CloseHandle(p);
-    }
+    bool exited = WaitForSingleObject(p, 5000) == WAIT_OBJECT_0;
+    CloseHandle(p);
+    return exited;
 }
 
 /* The two program files, embedded as resources. */
@@ -182,14 +193,12 @@ static const struct {
     int id;
     const WCHAR *name;
 } kFiles[] = {{IDR_APP_EXE, L"sniplite.exe"}, {IDR_APP_COM, L"sniplite.com"}};
-static bool g_had[2]; /* the file existed and was moved to *.old by swap() */
-
 static bool paths(int i, WCHAR *path, WCHAR *tmp, WCHAR *old)
 {
-    if (!join(path, I.dir, kFiles[i].name) || lstrlenW(path) + 5 > MAX_PATH)
+    if (!join(path, I.dir, kFiles[i].name) || lstrlenW(path) + COUNTOF(L".rollback") > MAX_PATH)
         return false;
     wsprintfW(tmp, L"%s.new", path);
-    wsprintfW(old, L"%s.old", path);
+    wsprintfW(old, L"%s.rollback", path);
     return true;
 }
 
@@ -220,7 +229,7 @@ static bool write_new(int i)
     if (f == INVALID_HANDLE_VALUE)
         return false;
     DWORD w = 0;
-    bool ok = WriteFile(f, data, size, &w, NULL) && w == size;
+    bool ok = WriteFile(f, data, size, &w, NULL) && w == size && FlushFileBuffers(f);
     if (!CloseHandle(f) || !ok) {
         DeleteFileW(tmp);
         return false;
@@ -228,41 +237,103 @@ static bool write_new(int i)
     return true;
 }
 
-/* Step 2: move the current file to <name>.old (Windows allows that even while it
- * runs), then <name>.new into place. On failure the current file is put back. */
-static bool swap(int i)
+static bool remove_file(const WCHAR *path)
 {
-    WCHAR path[MAX_PATH], tmp[MAX_PATH], old[MAX_PATH];
-    if (!paths(i, path, tmp, old))
-        return false;
-    /* an .old from the last update may still run (a window left open): move it to a
-     * unique name; sniplite deletes every sniplite.*.old on its next start */
-    if (!DeleteFileW(old) && exists(old) && lstrlenW(path) + 16 < MAX_PATH) {
-        WCHAR aside[MAX_PATH];
-        wsprintfW(aside, L"%s.%lu.old", path, GetTickCount());
-        MoveFileExW(old, aside, 0);
-    }
-    g_had[i] = exists(path);
-    if (g_had[i] && !move_retry(path, old, MOVEFILE_REPLACE_EXISTING))
-        return false;
-    if (move_retry(tmp, path, 0))
+    if (DeleteFileW(path))
         return true;
-    if (g_had[i])
-        move_retry(old, path, 0);
-    return false;
+    DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
 }
 
-/* Undo a successful swap(i). */
-static void unswap(int i)
+/* Backups are private to a swap while the journal exists. Once committed, an old
+ * helper that still has one mapped may defer its removal until the next app start. */
+static bool retire_backup(const WCHAR *path, const WCHAR *old)
+{
+    if (remove_file(old))
+        return true;
+    if (lstrlenW(path) + 16 > MAX_PATH)
+        return false;
+    WCHAR aside[MAX_PATH];
+    wsprintfW(aside, L"%s.%lu.old", path, GetTickCount());
+    return MoveFileExW(old, aside, MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+static bool swap(int i, BYTE had)
 {
     WCHAR path[MAX_PATH], tmp[MAX_PATH], old[MAX_PATH];
-    if (!paths(i, path, tmp, old))
-        return;
-    if (g_had[i])
-        move_retry(old, path, MOVEFILE_REPLACE_EXISTING);
-    else
-        for (int k = 0; k < 20 && !DeleteFileW(path) && exists(path); k++)
-            Sleep(100);
+    return paths(i, path, tmp, old) &&
+           (!(had & (1u << i)) || move_retry(path, old, MOVEFILE_WRITE_THROUGH)) &&
+           move_retry(tmp, path, MOVEFILE_WRITE_THROUGH);
+}
+
+/* Roll back every file independently. Keep the journal when a scanner or an
+ * open file prevents recovery so a retry still knows which originals to keep. */
+static bool rollback(const WCHAR *journal, BYTE had)
+{
+    bool ok = true;
+    for (int i = COUNTOF(kFiles); i-- > 0;) {
+        WCHAR path[MAX_PATH], tmp[MAX_PATH], old[MAX_PATH];
+        if (!paths(i, path, tmp, old)) {
+            ok = false;
+            continue;
+        }
+        if (had & (1u << i)) {
+            DWORD attrs = GetFileAttributesW(old);
+            if (attrs != INVALID_FILE_ATTRIBUTES)
+                ok &= !(attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+                      move_retry(old, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            else
+                ok &= GetLastError() == ERROR_FILE_NOT_FOUND && exists(path);
+        } else {
+            ok &= remove_file(path);
+        }
+    }
+    return ok && remove_file(journal);
+}
+
+static bool recover(const WCHAR *journal)
+{
+    HANDLE f = CreateFileW(journal, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+    BYTE marker[3];
+    DWORD got;
+    bool valid = ReadFile(f, marker, sizeof marker, &got, NULL) && got == 2 && marker[0] == 'S' &&
+                 marker[1] < (1u << COUNTOF(kFiles));
+    CloseHandle(f);
+    return valid && rollback(journal, marker[1]);
+}
+
+static bool begin_swap(const WCHAR *journal, BYTE *had)
+{
+    *had = 0;
+    for (int i = 0; i < COUNTOF(kFiles); i++) {
+        WCHAR path[MAX_PATH], tmp[MAX_PATH], old[MAX_PATH];
+        if (!paths(i, path, tmp, old) || !retire_backup(path, old))
+            return false;
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES) {
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY)
+                return false;
+            *had |= 1u << i;
+        } else if (GetLastError() != ERROR_FILE_NOT_FOUND) {
+            return false;
+        }
+    }
+    WCHAR tmp[MAX_PATH];
+    if (lstrlenW(journal) + COUNTOF(L".new") > MAX_PATH)
+        return false;
+    wsprintfW(tmp, L"%s.new", journal);
+    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    BYTE marker[] = {'S', *had};
+    DWORD wrote;
+    bool ok = WriteFile(f, marker, sizeof marker, &wrote, NULL) && wrote == sizeof marker && FlushFileBuffers(f);
+    if (CloseHandle(f) && ok && MoveFileExW(tmp, journal, MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileW(tmp);
+    return false;
 }
 
 static void delete_new(void)
@@ -273,65 +344,112 @@ static void delete_new(void)
             DeleteFileW(tmp);
 }
 
-/* autostart: 1 on, 0 off, -1 leave as it is. ocr: have sniplite download its text
- * recognition module (its preferences open on that page and begin). */
-static bool install(int autostart, bool ocr)
+typedef struct {
+    WCHAR menu[MAX_PATH], path[3][MAX_PATH], selected[UNINSTALL_LNK_MAX];
+} InstallLinks;
+
+static bool link_temp(const WCHAR *link, WCHAR *tmp)
 {
+    if (!*link || lstrlenW(link) + COUNTOF(L".tmp.lnk") > MAX_PATH)
+        return false;
+    wsprintfW(tmp, L"%s.tmp.lnk", link);
+    return true;
+}
+
+static void discard_links(const InstallLinks *links)
+{
+    WCHAR tmp[MAX_PATH];
+    for (int i = 0; i < COUNTOF(links->path); i++)
+        if (link_temp(links->path[i], tmp))
+            remove_file(tmp);
+}
+
+static bool prepare_links(InstallLinks *links, int autostart)
+{
+    if (!special(CSIDL_PROGRAMS, MENU_FOLDER, links->menu) ||
+        (!CreateDirectoryW(links->menu, NULL) && GetLastError() != ERROR_ALREADY_EXISTS))
+        return false;
+    lstrcpynW(links->selected, T(UNINST_TITLE), UNINSTALL_LNK_MAX - 4);
+    lstrcatW(links->selected, L".lnk");
+    if (!join(links->path[0], links->menu, MENU_APP_LNK) || !join(links->path[1], links->menu, links->selected) ||
+        (autostart >= 0 && !special(CSIDL_STARTUP, STARTUP_LNK, links->path[2])))
+        return false;
+    WCHAR tmp[MAX_PATH];
+    return link_temp(links->path[0], tmp) && make_link(tmp, NULL) &&
+           link_temp(links->path[1], tmp) && make_link(tmp, L"--uninstall") &&
+           (autostart <= 0 || (link_temp(links->path[2], tmp) && make_link(tmp, NULL)));
+}
+
+static bool install_links(const InstallLinks *links, int autostart)
+{
+    WCHAR tmp[MAX_PATH], link[MAX_PATH], name[UNINSTALL_LNK_MAX];
+    for (int i = 0; i < 2 + (autostart > 0); i++)
+        if (!link_temp(links->path[i], tmp) || !move_retry(tmp, links->path[i], MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return false;
+    bool ok = autostart != 0 || remove_file(links->path[2]);
+    for (int i = 0; i < LG_COUNT; i++) {
+        uninstall_lnk(i, name);
+        if (lstrcmpiW(name, links->selected))
+            ok &= join(link, links->menu, name) && remove_file(link);
+    }
+    return ok;
+}
+
+static bool install_locked(int autostart, bool ocr)
+{
+    I.warnings = 0;
     int e = SHCreateDirectoryExW(NULL, I.dir, NULL);
     if (e != ERROR_SUCCESS && e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS)
+        return false;
+    WCHAR journal[MAX_PATH];
+    if (!join(journal, I.dir, SETUP_TXN) || !recover(journal))
         return false;
     for (int i = 0; i < COUNTOF(kFiles); i++)
         if (!write_new(i)) { /* e.g. disk full: sniplite keeps running untouched */
             delete_new();
             return false;
         }
-    stop_running();
-    bool ok = swap(0); /* both files are replaced, or neither */
-    if (ok && !(ok = swap(1)))
-        unswap(0);
-    delete_new();
-    if (ok) {
-        WCHAR menu[MAX_PATH], lnk[MAX_PATH];
-        if (special(CSIDL_PROGRAMS, MENU_FOLDER, menu)) {
-            CreateDirectoryW(menu, NULL);
-            if (join(lnk, menu, MENU_APP_LNK))
-                make_link(lnk, NULL);
-            WCHAR name[UNINSTALL_LNK_MAX];
-            for (int i = 0; i < LG_COUNT; i++) { /* one left by an install in another language */
-                uninstall_lnk(i, name);
-                if (join(lnk, menu, name))
-                    DeleteFileW(lnk);
-            }
-            lstrcpynW(name, T(UNINST_TITLE), UNINSTALL_LNK_MAX - 4);
-            lstrcatW(name, L".lnk");
-            if (join(lnk, menu, name))
-                make_link(lnk, L"--uninstall");
-        }
-        if (autostart >= 0 && special(CSIDL_STARTUP, STARTUP_LNK, lnk)) {
-            if (autostart)
-                make_link(lnk, NULL);
-            else
-                DeleteFileW(lnk);
-        }
+    InstallLinks links = {0};
+    if (!prepare_links(&links, autostart) || !stop_running()) {
+        delete_new();
+        discard_links(&links);
+        return false;
     }
+    BYTE had;
+    bool begun = begin_swap(journal, &had);
+    bool committed = begun && swap(1, had) && swap(0, had) && remove_file(journal);
+    bool recoverable = committed || !begun || rollback(journal, had);
+    delete_new();
+    if (!recoverable) {
+        discard_links(&links);
+        return false;
+    }
+    if (committed)
+        for (int i = 0; i < COUNTOF(kFiles); i++) {
+            WCHAR path[MAX_PATH], tmp[MAX_PATH], old[MAX_PATH];
+            if (paths(i, path, tmp, old))
+                retire_backup(path, old);
+        }
+    /* The file pair is committed. A failed shortcut replacement keeps its existing link
+     * and must not make a completed upgrade look as though it was rolled back. */
+    if (committed && !install_links(&links, autostart))
+        I.warnings |= WARN_LINKS;
+    discard_links(&links);
     /* Start sniplite again: the new version, or the old one if the swap failed.
      * Break away from a terminal's job (`sniplite update --install`) like the CLI does. */
-    if (!exists(I.exe)) { /* last resort: never leave the folder without a working exe */
-        WCHAR o[MAX_PATH + 8];
-        wsprintfW(o, L"%s.old", I.exe);
-        move_retry(o, I.exe, 0);
-    }
-    if (exists(I.exe)) {
+    if (committed || exists(I.exe)) {
         WCHAR cmd[MAX_PATH + 40];
         wsprintfW(cmd, L"\"%s\" start", I.exe);
         STARTUPINFOW si = {sizeof si};
         PROCESS_INFORMATION pi;
-        if (CreateProcessW(I.exe, cmd, NULL, NULL, FALSE, CREATE_BREAKAWAY_FROM_JOB, NULL, I.dir, &si, &pi) ||
-            CreateProcessW(I.exe, cmd, NULL, NULL, FALSE, 0, NULL, I.dir, &si, &pi)) {
+        bool started = CreateProcessW(I.exe, cmd, NULL, NULL, FALSE, CREATE_BREAKAWAY_FROM_JOB, NULL, I.dir, &si, &pi) ||
+                       CreateProcessW(I.exe, cmd, NULL, NULL, FALSE, 0, NULL, I.dir, &si, &pi);
+        if (started) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
-        }
-        if (ok && ocr) {
+        } else if (committed)
+            I.warnings |= WARN_START;
+        if (committed && started && ocr) {
             wsprintfW(cmd, L"\"%s\" --settings ocr-install", I.exe);
             if (CreateProcessW(I.exe, cmd, NULL, NULL, FALSE, CREATE_BREAKAWAY_FROM_JOB, NULL, I.dir, &si, &pi) ||
                 CreateProcessW(I.exe, cmd, NULL, NULL, FALSE, 0, NULL, I.dir, &si, &pi)) {
@@ -340,7 +458,73 @@ static bool install(int autostart, bool ocr)
             }
         }
     }
+    return committed;
+}
+
+/* autostart: 1 on, 0 off, -1 leave as it is. ocr: have sniplite download its text
+ * recognition module (its preferences open on that page and begin). */
+static bool install(int autostart, bool ocr)
+{
+    HANDLE mutex = install_lock();
+    if (!mutex)
+        return false;
+    bool ok = install_locked(autostart, ocr);
+    install_unlock(mutex);
     return ok;
+}
+
+static void warn_install(HWND owner)
+{
+    if (!I.warnings)
+        return;
+    static const WCHAR *const links[LG_COUNT] = {
+        L"SnipLite 已安装，但部分快捷方式无法更新。",
+        L"SnipLite 已安裝，但部分捷徑無法更新。",
+        L"SnipLite was installed, but some shortcuts could not be updated.",
+        L"SnipLite はインストールされましたが、一部のショートカットを更新できませんでした。",
+        L"SnipLite를 설치했지만 일부 바로 가기를 업데이트하지 못했습니다.",
+        L"SnipLite a été installé, mais certains raccourcis n’ont pas pu être mis à jour.",
+        L"SnipLite wurde installiert, aber einige Verknüpfungen konnten nicht aktualisiert werden.",
+        L"SnipLite se instaló, pero no se pudieron actualizar algunos accesos directos.",
+    };
+    static const WCHAR *const start[LG_COUNT] = {
+        L"请从安装目录手动启动 SnipLite。",
+        L"請從安裝目錄手動啟動 SnipLite。",
+        L"Start SnipLite manually from the installation folder.",
+        L"インストール先のフォルダーから SnipLite を手動で起動してください。",
+        L"설치 폴더에서 SnipLite를 직접 실행하세요.",
+        L"Lancez SnipLite manuellement depuis le dossier d’installation.",
+        L"Starten Sie SnipLite manuell aus dem Installationsordner.",
+        L"Inicia SnipLite manualmente desde la carpeta de instalación.",
+    };
+    int lang = lang_choice();
+    if (lang == LG_AUTO)
+        lang = lang_system();
+    if ((unsigned)lang >= LG_COUNT)
+        lang = LG_EN;
+    bool link_issue = (I.warnings & WARN_LINKS) != 0, start_issue = (I.warnings & WARN_START) != 0;
+    WCHAR message[256];
+    int length = wsprintfW(message, L"%s%s%s", link_issue ? links[lang] : L"",
+                           link_issue && start_issue ? L"\r\n" : L"", start_issue ? start[lang] : L"");
+    if (owner) {
+        MessageBoxW(owner, message, T(S_CAPTION), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (!err || err == INVALID_HANDLE_VALUE)
+        return;
+    DWORD mode, written;
+    if (GetConsoleMode(err, &mode)) {
+        WriteConsoleW(err, message, length, &written, NULL);
+        WriteConsoleW(err, L"\r\n", 2, &written, NULL);
+    } else {
+        char utf8[768];
+        int n = WideCharToMultiByte(CP_UTF8, 0, message, length, utf8, sizeof utf8, NULL, NULL);
+        if (n > 0) {
+            WriteFile(err, utf8, n, &written, NULL);
+            WriteFile(err, "\r\n", 2, &written, NULL);
+        }
+    }
 }
 
 static void show_path(HWND h)
@@ -409,6 +593,7 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 SetDlgItemTextW(h, IDOK, T(S_FINISH));
                 EnableWindow(GetDlgItem(h, IDOK), TRUE);
                 SetFocus(GetDlgItem(h, IDOK));
+                warn_install(h);
             } else {
                 MessageBoxW(h, T(S_FAILED), T(S_CAPTION), MB_OK | MB_ICONERROR);
                 EnableWindow(GetDlgItem(h, IDOK), TRUE);
@@ -461,7 +646,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
             return 1;
     }
     lang_init(join(ini, I.dir, L"sniplite.ini") ? ini : L"");
-    if (silent || update)
-        return install(update || exists(I.exe) ? -1 : 1, false) ? 0 : 1;
+    if (silent || update) {
+        bool ok = install(update || exists(I.exe) ? -1 : 1, false);
+        if (ok)
+            warn_install(NULL);
+        return ok ? 0 : 1;
+    }
     return (int)lang_dialog_box(inst, IDD_SETUP, NULL, dlg_proc);
 }

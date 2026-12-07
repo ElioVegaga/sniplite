@@ -10,6 +10,7 @@
 /* The installer: as build.bat makes it, and under this very name in every release.
  * Installed copies ask for it by name when they update, so it must not be renamed. */
 #define SETUP_FILE L"sniplite_win_setup_amd64.exe"
+#define UPDATE_TAG_CAP 32
 
 typedef enum {
     UPD_ERROR,  /* no network, GitHub unreachable, ... */
@@ -20,7 +21,7 @@ typedef enum {
 
 typedef struct {
     UpdState state;
-    WCHAR tag[32]; /* e.g. "v1.0.1" */
+    WCHAR tag[UPDATE_TAG_CAP]; /* e.g. "v1.0.1" */
 } UpdateResult;
 
 int version_cmp(const WCHAR *a, const WCHAR *b); /* "1.0.0" vs "v1.0.1": <0, 0, >0 */
@@ -31,6 +32,11 @@ void update_check(UpdateResult *r);
 /* Download the installer of `tag` to %TEMP%. progress(percent, ctx) may be called
  * repeatedly with 0..100, or with -1 when the size is unknown. Blocking. */
 bool update_download(const WCHAR *tag, WCHAR *path, int cap, void (*progress)(int, void *), void *ctx);
+
+/* Start only a Windows-verified installer signed by the current binary's publisher.
+ * The candidate stays locked against modification until CreateProcess returns. */
+typedef enum { UPDATE_UNTRUSTED, UPDATE_LAUNCH_FAILED, UPDATE_STARTED } UpdateLaunch;
+UpdateLaunch update_launch(const WCHAR *setup, PROCESS_INFORMATION *process);
 
 /* GET https://host/path, following redirects; the body goes to sink piece by piece
  * (false from it ends the transfer). headers: more request headers, each ending in

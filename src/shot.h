@@ -26,7 +26,7 @@ typedef struct {
 
 /* idle(ctx), if given, runs while the GPU produces the frame (must not pump messages). */
 bool shot_take(Shot *sh, void (*idle)(void *), void *ctx);
-bool shot_take_in(Shot *sh, const RECT *want); /* only the monitors that meet want (screen coordinates) */
+bool shot_take_in(Shot *sh, const RECT *want); /* only the requested area in screen coordinates */
 void shot_free(Shot *sh);
 
 /* For the overlay. show: a cloaked window to show at that rectangle (screen
@@ -43,7 +43,8 @@ typedef struct {
 typedef void (*ShotFrameFn)(void *ctx, int tile, void *dev, void *tex);
 bool shot_take_gpu(Shot *sh, const ShotShow *show, ShotFrameFn frame, void *ctx);
 void shot_stage(Shot *sh); /* the read-back of the held frames queued: shot_map waits less */
-void shot_map(Shot *sh); /* afterwards every tile has bits, or none (black) */
+bool shot_map(Shot *sh); /* false when no tile survived read-back */
+bool shot_region_ready(const Shot *sh, RECT r); /* client coordinates; ignores empty space between monitors */
 
 /* The picker's small capture: one tile the size of a capture region, filled by
  * BitBlt around the cursor. shot_pick_init sets the virtual-screen geometry;

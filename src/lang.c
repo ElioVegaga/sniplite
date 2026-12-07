@@ -6,6 +6,7 @@
  * need it, UTF-8 where that is half the size. A block becomes a table like the
  * Chinese one the first time its language is used, and stays. */
 #include "lang.h"
+#include "ini.h"
 
 #define X(name, zh, tw, en, ja, ko, fr, de, es) L##zh,
 static const WCHAR *const kChinese[S_COUNT] = {
@@ -135,28 +136,24 @@ const WCHAR *lang_name(int lang) { return kLang[lang].name; }
 const WCHAR *lang_code(int lang) { return kLang[lang].code; }
 const WCHAR *lang_text(int lang, int s) { return table(lang)[s]; }
 
-void ini_path(WCHAR *out, int cap)
-{
-    DWORD n = GetModuleFileNameW(NULL, out, (DWORD)cap);
-    WCHAR *sl = n && n < (DWORD)cap ? wcsrchr(out, L'\\') : NULL;
-    if (sl && (sl - out) + 13 < cap)
-        lstrcpyW(sl + 1, L"sniplite.ini");
-    else
-        out[0] = 0;
-}
-
-void lang_init(const WCHAR *ini)
+void lang_init(const WCHAR *path)
 {
     WCHAR own[MAX_PATH], v[16];
-    if (!ini) {
-        ini_path(own, MAX_PATH);
-        ini = own;
+    if (!path) {
+        ini_path(own, COUNTOF(own));
+        path = own;
     }
     int lang = LG_AUTO; /* also for a code this version does not know */
-    if (ini[0] && GetPrivateProfileStringW(L"sniplite", L"lang", L"", v, COUNTOF(v), ini))
-        for (int i = 0; i < LG_COUNT; i++)
-            if (arg_eq(v, kLang[i].code))
-                lang = i;
+    Ini ini;
+    if (ini_read(path, &ini)) {
+        if (ini_get(&ini, L"lang", v, COUNTOF(v)))
+            for (int i = 0; i < LG_COUNT; i++)
+                if (arg_eq(v, kLang[i].code)) {
+                    lang = i;
+                    break;
+                }
+        ini_free(&ini);
+    }
     lang_choose(lang);
 }
 

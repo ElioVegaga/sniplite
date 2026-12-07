@@ -30,17 +30,22 @@
 #define W_WM_CAPTURECHANGED 0x0215
 #define W_WM_DPICHANGED 0x02E0
 #define W_HTCLIENT 1
+#define W_MK_SHIFT 0x0004
+#define W_MK_CONTROL 0x0008
 #define W_VK_BACK 0x08
+#define W_VK_TAB 0x09
 #define W_VK_RETURN 0x0D
 #define W_VK_SHIFT 0x10
 #define W_VK_CONTROL 0x11
-#define W_VK_MENU 0x12
 #define W_VK_ESCAPE 0x1B
+#define W_VK_SPACE 0x20
 #define W_VK_LEFT 0x25
 #define W_VK_UP 0x26
 #define W_VK_RIGHT 0x27
 #define W_VK_DOWN 0x28
 #define W_VK_DELETE 0x2E
+#define W_VK_APPS 0x5D
+#define W_VK_F10 0x79
 #define W_CS_DBLCLKS 0x0008
 #define W_WS_POPUP 0x80000000
 #define W_WS_EX_TOPMOST 0x00000008
@@ -95,7 +100,6 @@
         .section .rdata$ov_input,"dr"
         .balign 4
 .Lf_3:          .long 0x40400000                /* 3.0f */
-.Lf_8:          .long 0x41000000                /* 8.0f */
         .balign 2
 /* L"sniplite.overlay" */
 w_ov_class:     .short 0x0073, 0x006E, 0x0069, 0x0070, 0x006C, 0x0069, 0x0074, 0x0065, 0x002E, 0x006F, 0x0076, 0x0065, 0x0072, 0x006C, 0x0061, 0x0079, 0x0000
@@ -153,12 +157,13 @@ w_ov_nl:        .short 0x000A, 0x0000
 
 /* ---- mouse ----------------------------------------------------------------------------- */
 
-/* void on_mouse_move(POINT p) */
+/* void on_mouse_move(POINT p, bool repaint) */
 HFUNC on_mouse_move, 32
         PUSHREG rbx                     /* p, clamped */
         PUSHREG rsi
         ALLOC 40
         ENDPROLOG
+        mov dword ptr [rsp + 32], edx
         mov edx, dword ptr [rip + O + OV_SHOT + SHOT_VW]
         dec edx
         CLAMP0 eax, ecx, edx, r8d       /* O.cur = p kept in the client area */
@@ -172,8 +177,6 @@ HFUNC on_mouse_move, 32
         mov rbx, rax
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
         jne .Lmm_edit
-        cmp byte ptr [rip + O + OV_RULER], 0
-        jne .Lmm_ruler
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Lmm_picker
         cmp byte ptr [rip + O + OV_LDOWN], 0
@@ -216,33 +219,6 @@ HFUNC on_mouse_move, 32
         call update_scale
         jmp .Lmm_refresh
 
-.Lmm_ruler:                             /* the ruler follows the mouse; Shift/Alt adjust it */
-        call update_scale
-        cmp dword ptr [rip + O + OV_RULER_DRAG], 0
-        je .Lmm_refresh
-        mov eax, dword ptr [rip + O + OV_CUR + PT_X]
-        mov dword ptr [rip + O + OV_RULER_PX], eax
-        mov eax, dword ptr [rip + O + OV_CUR + PT_Y]
-        mov dword ptr [rip + O + OV_RULER_PY], eax
-        xor esi, esi
-        mov ecx, W_VK_SHIFT
-        API GetKeyState
-        test ax, ax
-        jns 1f
-        mov esi, 1
-1:      xor r9d, r9d
-        mov ecx, W_VK_MENU
-        API GetKeyState
-        test ax, ax
-        jns 2f
-        mov r9d, 1
-2:      mov r8d, esi
-        lea rcx, [rip + O + OV_RULER_AX]
-        mov edx, dword ptr [rip + O + OV_RULER_DRAG]
-        call ruler_move
-        mov byte ptr [rip + O + OV_RULER_ON], 1
-        jmp .Lmm_refresh
-
 .Lmm_tsel:                              /* selecting in the text being typed (the drag chain's last case): the
                                            caret follows. Filled to 64 bytes and placed before the chain, so that
                                            the jumps to it and over it stay short and the code after it keeps
@@ -255,8 +231,21 @@ HFUNC on_mouse_move, 32
         jmp .Lmm_refresh
         .skip 64 - (. - .Lmm_tsel), 0xCC
 
+.Lmm_bar:
+        mov rcx, rbx
+        call toolbar_drag_to
+        jmp .Lmm_refresh
+
 .Lmm_edit:
         mov eax, dword ptr [rip + O + OV_DRAG]
+        cmp eax, DR_BAR
+        je .Lmm_bar
+        cmp eax, DR_SLIDER
+        jne 91f
+        mov ecx, ebx
+        call size_slider_move
+        jmp .Lmm_refresh
+91:
         test eax, eax
         jz .Lmm_hover
         cmp eax, DR_DRAW
@@ -289,12 +278,6 @@ HFUNC on_mouse_move, 32
         mov dword ptr [rip + O + OV_HOVER], eax
         mov dword ptr [rip + O + OV_TIP], 0
         mov esi, eax
-        cmp eax, B_OCR                  /* about to be asked for the text: have the helper ready by the click */
-        jb 1f
-        cmp eax, B_OCRCOPY
-        ja 1f
-        call ocr_warm
-1:
         mov rcx, qword ptr [rip + O + OV_HWND]
         mov edx, TIMER_TIP
         API KillTimer
@@ -307,7 +290,11 @@ HFUNC on_mouse_move, 32
         API SetTimer
         jmp .Lmm_refresh
 
-.Lmm_button:                            /* pressed on a button: lit while over it */
+.Lmm_button:                            /* a deliberate drag lifts the bar instead of clicking */
+        mov rcx, rbx
+        call toolbar_drag_to
+        test al, al
+        jnz .Lmm_refresh
         mov rcx, rbx
         call tb_hit
         xor ecx, ecx
@@ -440,26 +427,47 @@ HFUNC on_mouse_move, 32
         mov dword ptr [rip + O + OV_SEL + RC_B], r8d
         call sel_changed
 .Lmm_refresh:
+        cmp dword ptr [rsp + 32], 0
+        je .Lmm_return
         add rsp, 40
         pop rsi
         pop rbx
         jmp refresh
+.Lmm_return:
+        add rsp, 40
+        pop rsi
+        pop rbx
+        ret
 ENDF
 
-/* void on_lbutton_down(POINT p) */
+/* The release can be ahead of the last move. Apply its position to the active
+ * gesture without painting until the caller has ended or committed it. */
+SFUNC finish_mouse_position
+        ENDPROLOG
+        cmp rcx, qword ptr [rip + O + OV_CUR]
+        je .Lfm_done
+        xor edx, edx
+        jmp on_mouse_move
+.Lfm_done:
+        ret
+ENDF
+
+/* void on_lbutton_down(POINT p, unsigned keys) */
 #define LD_A 32                         /* Anno: a new number; typing: the text's index, O.nann */
+#define LD_MOD (LD_A + AN_BYTES)
+#define LD_FRAME (LD_MOD + 16)
 FUNC on_lbutton_down
         PUSHREG rbx                     /* p */
-        ALLOC 80
+        ALLOC LD_FRAME
         ENDPROLOG
+        mov dword ptr [rsp + LD_MOD], edx
         mov rbx, rcx
         mov qword ptr [rip + O + OV_CUR], rcx
+        mov dword ptr [rip + O + OV_KEY_FOCUS], 0
         mov rcx, qword ptr [rip + O + OV_HWND]
         API SetCapture
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
         jne .Lld_edit
-        cmp byte ptr [rip + O + OV_RULER], 0
-        jne .Lld_ruler
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Lld_picker
         mov byte ptr [rip + O + OV_LDOWN], 1
@@ -471,72 +479,35 @@ FUNC on_lbutton_down
         mov byte ptr [rip + O + OV_LDOWN], 1
         mov byte ptr [rip + O + OV_PICK_SKIP], 0
         jmp .Lld_refresh
-.Lld_ruler:                             /* a press on an end moves it; elsewhere starts over */
-        cmp byte ptr [rip + O + OV_RULER_ON], 0
-        je .Lld_ruler_new
-        movss xmm0, dword ptr [rip + O + OV_S]
-        mulss xmm0, dword ptr [rip + .Lf_8]
-        cvttss2si edx, xmm0
-        test edx, edx
-        jg 1f
-        mov edx, 8
-1:      mov eax, dword ptr [rip + O + OV_CUR + PT_X]
-        sub eax, dword ptr [rip + O + OV_RULER_AX]
-        ABS32 ecx, eax
-        cmp ecx, edx
-        jg .Lld_ruler_b
-        mov eax, dword ptr [rip + O + OV_CUR + PT_Y]
-        sub eax, dword ptr [rip + O + OV_RULER_AY]
-        ABS32 ecx, eax
-        cmp ecx, edx
-        jg .Lld_ruler_b
-        mov dword ptr [rip + O + OV_RULER_DRAG], 1
-        jmp .Lld_ruler_start
-.Lld_ruler_b:
-        mov eax, dword ptr [rip + O + OV_CUR + PT_X]
-        sub eax, dword ptr [rip + O + OV_RULER_BX]
-        ABS32 ecx, eax
-        cmp ecx, edx
-        jg .Lld_ruler_new
-        mov eax, dword ptr [rip + O + OV_CUR + PT_Y]
-        sub eax, dword ptr [rip + O + OV_RULER_BY]
-        ABS32 ecx, eax
-        cmp ecx, edx
-        jg .Lld_ruler_new
-        mov dword ptr [rip + O + OV_RULER_DRAG], 2
-        jmp .Lld_ruler_start
-.Lld_ruler_new:
-        mov eax, dword ptr [rip + O + OV_CUR + PT_X]
-        mov dword ptr [rip + O + OV_RULER_AX], eax
-        mov dword ptr [rip + O + OV_RULER_BX], eax
-        mov dword ptr [rip + O + OV_RULER_CX], eax
-        mov dword ptr [rip + O + OV_RULER_PX], eax
-        mov eax, dword ptr [rip + O + OV_CUR + PT_Y]
-        mov dword ptr [rip + O + OV_RULER_AY], eax
-        mov dword ptr [rip + O + OV_RULER_BY], eax
-        mov dword ptr [rip + O + OV_RULER_CY], eax
-        mov dword ptr [rip + O + OV_RULER_PY], eax
-        mov dword ptr [rip + O + OV_RULER_DRAG], 2
-        mov byte ptr [rip + O + OV_RULER_ON], 0
-.Lld_ruler_start:
-        mov byte ptr [rip + O + OV_LDOWN], 1
-        mov byte ptr [rip + O + OV_PICK_SKIP], 0
-        jmp .Lld_refresh
 .Lld_edit:
         mov rcx, rbx
         call tb_hit
         test eax, eax
         jz .Lld_canvas
+        mov dword ptr [rsp + LD_MOD + 4], eax
+        mov rcx, rbx
+        call toolbar_drag_begin
+        mov eax, dword ptr [rsp + LD_MOD + 4]
+        test eax, eax
         jns .Lld_button
+        mov dword ptr [rip + O + OV_DRAG], DR_BAR
         mov ecx, 1                      /* the bar's background (a button decides on release) */
         call text_end
         jmp .Lld_refresh
 .Lld_button:
+        cmp eax, B_FINE
+        jne 91f
+        mov ecx, ebx
+        call size_slider_begin
+        jmp .Lld_refresh
+91:
         mov dword ptr [rip + O + OV_DRAG], DR_BUTTON
         mov dword ptr [rip + O + OV_BTN_DOWN], eax
         mov dword ptr [rip + O + OV_HOVER], eax
         jmp .Lld_refresh
 .Lld_canvas:
+        mov rcx, rbx
+        call remember_point_tool
         mov dword ptr [rip + O + OV_TIP], 0
         cmp byte ptr [rip + O + OV_TE_ON], 0
         je .Lld_grab
@@ -559,6 +530,14 @@ FUNC on_lbutton_down
         jl .Lld_blank                   /* kept blank, so deleted: nothing of it is left */
         jmp .Lld_text_at
 .Lld_grab:                              /* 1. a handle of the selected annotation */
+        test dword ptr [rsp + LD_MOD], W_MK_CONTROL
+        jz .Lld_handle
+        mov rcx, rbx                    /* Ctrl+click selects an existing mark with any tool active. */
+        call anno_at
+        test eax, eax
+        jns .Lld_pick
+        jmp .Lld_refresh
+.Lld_handle:
         mov rcx, rbx
         call pick_grab_at
         test eax, eax
@@ -568,6 +547,8 @@ FUNC on_lbutton_down
         call begin_grab
         jmp .Lld_refresh
 .Lld_edges:                             /* 2. the selection's own handles and edges */
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lld_tool
         mov rcx, rbx
         call hit_edges
         test eax, eax
@@ -575,11 +556,10 @@ FUNC on_lbutton_down
         mov dword ptr [rip + O + OV_DRAG], DR_RESIZE
         mov dword ptr [rip + O + OV_EDGES], eax
         jmp .Lld_drag0
-.Lld_label:                             /* the size label above the selection: its dialog (where there is no
-                                           room above, it is drawn inside, and the click is the picture's) */
-        mov eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_T]
-        cmp eax, dword ptr [rip + O + OV_SEL + RC_T]
-        jge .Lld_tool
+.Lld_label:                             /* the size badge may move to an open lane around the selection */
+        SEL_HAS_RBX .Lld_badge_bounds
+        jmp .Lld_tool                   /* the badge never takes clicks inside the picture */
+.Lld_badge_bounds:
         cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_L]
         jl .Lld_tool
         cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_R]
@@ -590,7 +570,7 @@ FUNC on_lbutton_down
         jl .Lld_tool
         cmp eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_B]
         jge .Lld_tool
-        add rsp, 80
+        add rsp, LD_FRAME
         pop rbx
         jmp size_dialog
 .Lld_tool:
@@ -632,6 +612,8 @@ FUNC on_lbutton_down
         call begin_draw
         jmp .Lld_refresh
 .Lld_move:
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lld_refresh
         SEL_HAS_RBX .Lld_refresh
         mov dword ptr [rip + O + OV_DRAG], DR_MOVE
 .Lld_drag0:
@@ -651,8 +633,8 @@ FUNC on_lbutton_down
         mov eax, dword ptr [rcx + rax*4]
         mov dword ptr [rsp + LD_A + AN_COLOR], eax
         mov ecx, T_NUMBER
-        mov edx, dword ptr [rip + O + OV_SIZE_IDX]
-        call tool_px
+        lea rdx, [rsp + LD_A + AN_CUSTOM]
+        call size_new
         mov dword ptr [rsp + LD_A + AN_SIZE], eax
         call next_number
         mov dword ptr [rsp + LD_A + AN_NUM], eax
@@ -667,7 +649,7 @@ FUNC on_lbutton_down
         jmp .Lld_refresh
 1:      call anno_free
 .Lld_refresh:
-        add rsp, 80
+        add rsp, LD_FRAME
         pop rbx
         jmp refresh
 ENDF
@@ -679,14 +661,14 @@ FUNC on_lbutton_up
         ENDPROLOG
         mov rbx, rcx
         call release_capture
-        cmp byte ptr [rip + O + OV_RULER], 0
-        jne .Llu_ruler
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Llu_pick
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
         jne .Llu_edit
         cmp byte ptr [rip + O + OV_LDOWN], 0
         je .Llu_ret
+        mov rcx, rbx
+        call finish_mouse_position
         mov byte ptr [rip + O + OV_LDOWN], 0
         cmp byte ptr [rip + O + OV_RUBBER], 0
         je .Llu_hl
@@ -727,10 +709,22 @@ FUNC on_lbutton_up
         ret
 .Llu_edit:
         mov eax, dword ptr [rip + O + OV_DRAG]
-        cmp eax, DR_DRAW
-        je .Llu_draw
+        cmp eax, DR_SLIDER
+        jne 91f
+        mov ecx, ebx
+        call size_slider_move
+        mov dword ptr [rip + O + OV_DRAG], DR_NONE
+        jmp .Llu_refresh
+91:
         cmp eax, DR_BUTTON
         je .Llu_button
+        test eax, eax
+        jz .Llu_refresh
+        mov rcx, rbx
+        call finish_mouse_position
+        mov eax, dword ptr [rip + O + OV_DRAG]
+        cmp eax, DR_DRAW
+        je .Llu_draw
         cmp eax, DR_AMOVE
         je .Llu_grab
         cmp eax, DR_AGRAB
@@ -760,6 +754,13 @@ FUNC on_lbutton_up
         jmp .Llu_refresh
 .Llu_button:                            /* released on the button pressed: its action */
         mov rcx, rbx
+        call toolbar_drag_to
+        test al, al
+        jz 1f
+        mov dword ptr [rip + O + OV_DRAG], DR_NONE
+        jmp .Llu_refresh
+1:
+        mov rcx, rbx
         call tb_hit
         mov ecx, dword ptr [rip + O + OV_BTN_DOWN]
         mov dword ptr [rip + O + OV_DRAG], DR_NONE
@@ -786,26 +787,10 @@ FUNC on_lbutton_up
         add rsp, 48
         pop rbx
         jmp copy_color
-.Llu_ruler:
-        cmp byte ptr [rip + O + OV_LDOWN], 0
-        je .Llu_ret
-        mov byte ptr [rip + O + OV_LDOWN], 0
-        mov dword ptr [rip + O + OV_RULER_DRAG], 0
-        mov eax, dword ptr [rip + O + OV_RULER_BX]
-        sub eax, dword ptr [rip + O + OV_RULER_AX]
-        ABS32 edx, eax
-        mov eax, dword ptr [rip + O + OV_RULER_BY]
-        sub eax, dword ptr [rip + O + OV_RULER_AY]
-        ABS32 ecx, eax
-        add edx, ecx
-        cmp edx, 2
-        jg .Llu_refresh
-        mov byte ptr [rip + O + OV_RULER_ON], 0
-        jmp .Llu_refresh
 ENDF
 
-/* void on_dblclick(POINT p): a text annotation opens for editing; elsewhere in the
- * selection (no tool, no annotation but a spotlight) copies like Enter; on the button of
+/* Double-clicking blank canvas copies even with a drawing tool selected. Text
+ * opens for editing; on the button of
  * the tool in use nothing; otherwise a press. */
 FUNC on_dblclick
         PUSHREG rbx                     /* p */
@@ -818,8 +803,6 @@ FUNC on_dblclick
         jne .Ldc_down
         cmp dword ptr [rip + O + OV_DRAG], DR_NONE
         jne .Ldc_down
-        cmp byte ptr [rip + O + OV_TE_ON], 0
-        jne .Ldc_down
         mov rcx, rbx
         call tb_hit
         lea ecx, [rax - T_RECT]
@@ -829,6 +812,17 @@ FUNC on_dblclick
         je .Ldc_ret
 1:      test eax, eax
         jnz .Ldc_down
+        SEL_HAS_RBX .Ldc_down
+        cmp byte ptr [rip + image_editing], 0
+        jne 2f
+        mov rcx, rbx
+        call hit_edges
+        test eax, eax
+        jnz .Ldc_down
+2:      mov rcx, rbx
+        call unwind_point_tool
+        cmp byte ptr [rip + O + OV_TE_ON], 0
+        jne .Ldc_down
         mov rcx, rbx
         call anno_at
         test eax, eax
@@ -846,9 +840,6 @@ FUNC on_dblclick
         pop rbx
         jmp refresh
 .Ldc_none:
-        cmp dword ptr [rip + O + OV_TOOL], T_NONE
-        jne .Ldc_down
-        SEL_HAS_RBX .Ldc_down
         mov rcx, rbx
         call pick_grab_at
         test eax, eax
@@ -859,6 +850,7 @@ FUNC on_dblclick
         jmp finish
 .Ldc_down:
         mov rcx, rbx
+        xor edx, edx
         add rsp, 32
         pop rbx
         jmp on_lbutton_down
@@ -885,21 +877,38 @@ FUNC on_rbutton_up
         jmp .Lru_refresh
 .Lru_cancel:
         add rsp, 40
-        jmp ov_cancel
+        jmp ov_leave
 .Lru_edit:
         mov eax, dword ptr [rip + O + OV_DRAG]
+        cmp eax, DR_MOVE
+        je .Lru_selection
+        cmp eax, DR_RESIZE
+        je .Lru_selection
+        cmp eax, DR_BUTTON
+        je .Lru_release
+        cmp eax, DR_BAR
+        je .Lru_release
+        cmp eax, DR_SLIDER
+        je .Lru_release
+        cmp eax, DR_TSEL
+        je .Lru_release
         cmp eax, DR_DRAW
         je .Lru_drag
         cmp eax, DR_AMOVE
         je .Lru_drag
         cmp eax, DR_AGRAB
         je .Lru_drag
-        add rsp, 40
-        jmp back_to_select
+        jmp .Lru_cancel
+.Lru_selection:
+        movups xmm0, xmmword ptr [rip + O + OV_SEL0]
+        movups xmmword ptr [rip + O + OV_SEL], xmm0
+        call sel_changed
+        jmp .Lru_release
 .Lru_drag:                              /* cancel the drag only */
         call act_drop
         call cancel_grab
         inc dword ptr [rip + O + OV_ACT_VER]
+.Lru_release:
         mov dword ptr [rip + O + OV_DRAG], DR_NONE
         mov byte ptr [rip + O + OV_LDOWN], 0
         call release_capture
@@ -915,9 +924,35 @@ FUNC on_wheel
         PUSHREG rdi
         ALLOC 32
         ENDPROLOG
+        cmp byte ptr [rip + image_editing], 0
+        je .Lwh_capture
+        cmp dword ptr [rip + O + OV_HOVER], B_FINE
+        je .Lwh_capture
+        test edx, W_MK_CONTROL
+        jnz .Lwh_capture                /* Ctrl+wheel uses the usual annotation size control. */
+        xor eax, eax
+        test ecx, ecx
+        jz .Lwh_ret
+        setl al
+        lea ecx, [rax + rax - 1]
+        and edx, W_MK_SHIFT
+        call image_edit_pan
+        jmp .Lwh_ret
+.Lwh_capture:
         cmp byte ptr [rip + O + OV_PICKER], 0  /* no window chain to step through */
         jne .Lwh_ret
-        xor ebx, ebx                    /* d = delta > 0 ? 1 : -1 */
+        test ecx, ecx
+        jz .Lwh_ret
+        cmp dword ptr [rip + O + OV_PHASE], PH_EDIT
+        jne 91f
+        mov esi, ecx
+        call size_wheel
+        cmp eax, 2
+        je .Lwh_refresh
+        test eax, eax
+        jnz .Lwh_ret
+        mov ecx, esi
+91:     xor ebx, ebx                    /* d = delta > 0 ? 1 : -1 */
         test ecx, ecx
         setg bl
         lea ebx, [rbx + rbx - 1]
@@ -1066,6 +1101,8 @@ FUNC arrow_key
         call pick_nudge
         jmp .Lak_refresh
 .Lak_sel:                               /* the selection: eax, ecx, r9d, r10d = l, t, r, b */
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lak_ret
         mov eax, dword ptr [rip + O + OV_SEL + RC_L]
         mov ecx, dword ptr [rip + O + OV_SEL + RC_T]
         mov r9d, dword ptr [rip + O + OV_SEL + RC_R]
@@ -1167,6 +1204,12 @@ FUNC arrow_key
         ret
 ENDF
 
+/* Command numbers shared with the preferences list. */
+.set .Lbinding,1
+#define B(action,key,mod,vk,label) .equ CMD_##action,.Lbinding; .set .Lbinding,.Lbinding+1
+#include "bindings.def"
+#undef B
+
 /* void on_key(UINT vk, LPARAM lp) */
 #define KY_R 32                         /* RECT */
 FUNC on_key
@@ -1188,10 +1231,15 @@ FUNC on_key
         xor r12d, r12d
         test ax, ax
         sets r12b
-        cmp byte ptr [rip + O + OV_RULER], 0
-        jne .Lky_picker
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Lky_picker
+        cmp ebx, W_VK_APPS
+        je .Lky_more
+        cmp ebx, W_VK_F10
+        jne .Lky_input
+        test r12d, r12d
+        jnz .Lky_more
+.Lky_input:
         cmp byte ptr [rip + O + OV_TE_ON], 0
         je .Lky_keys
         cmp ebx, W_VK_ESCAPE            /* typing: Esc ends the text, Ctrl+V pastes, the caret keys */
@@ -1215,6 +1263,36 @@ FUNC on_key
 .Lky_keys:
         cmp ebx, W_VK_ESCAPE
         je .Lky_cancel
+        test edi, edi
+        jnz .Lky_default
+        cmp ebx, W_VK_TAB
+        je .Lky_toolbar
+        cmp dword ptr [rip + O + OV_KEY_FOCUS], 0
+        je .Lky_default
+        cmp dword ptr [rip + O + OV_KEY_FOCUS], B_FINE
+        jne 97f
+        cmp ebx, W_VK_LEFT
+        je .Lky_toolbar
+        cmp ebx, W_VK_LEFT+2
+        je .Lky_toolbar
+        cmp ebx, 0x24                   /* Home */
+        je .Lky_toolbar
+        cmp ebx, 0x23                   /* End */
+        je .Lky_toolbar
+97:     cmp ebx, W_VK_RETURN
+        je .Lky_toolbar
+        cmp ebx, W_VK_SPACE
+        jne .Lky_default
+.Lky_toolbar:
+        mov ecx, ebx
+        mov edx, r12d
+        xor r8d, r8d
+        bt rsi, 30
+        setc r8b
+        call overlay_toolbar_key
+        test al, al
+        jnz .Lky_ret
+.Lky_default:
         cmp ebx, W_VK_RETURN
         je .Lky_copy
         cmp ebx, W_VK_DELETE
@@ -1226,34 +1304,49 @@ FUNC on_key
         lea eax, [rbx - W_VK_LEFT]
         cmp eax, W_VK_DOWN - W_VK_LEFT
         jbe .Lky_arrow
-        test edi, edi                   /* the rest are Ctrl shortcuts, except C while choosing */
-        jz .Lky_plain
-        cmp ebx, K_C
-        jne .Lky_notc
-        test r12d, r12d                 /* Ctrl+Shift+C: the text, not the picture */
-        jz .Lky_copy
-        mov ecx, ACT_OCR
-        jmp .Lky_finish
-.Lky_notc:
-        cmp ebx, K_S
+        mov ecx, ebx
+        lea edx, [rdi*2]                /* MOD_CONTROL = 2, MOD_SHIFT = 4 */
+        lea edx, [rdx + r12*4]
+        call editor_binding
+        test eax, eax
+        jnz .Lky_bound
+        test edi, edi
+        jnz .Lky_ret
+        mov ecx, 0x12
+        API GetKeyState
+        test ax, ax
+        js .Lky_ret
+        jmp .Lky_plain
+.Lky_bound:
+        cmp eax,CMD_COPY
+        je .Lky_copy
+        cmp eax,CMD_SAVE
         je .Lky_save
-        cmp ebx, K_T
+        cmp eax,CMD_PIN
         je .Lky_pin
-        cmp ebx, K_O
+        cmp eax,CMD_OCR
         je .Lky_ocr
-        cmp ebx, K_L
+        cmp eax,CMD_OCR_COPY
+        je .Lky_ocr_copy
+        cmp eax,CMD_LONG
         je .Lky_long
-        cmp ebx, K_Z
-        je .Lky_undo
-        cmp ebx, K_Y
-        je .Lky_redo
-        cmp ebx, K_A
-        je .Lky_all
-        cmp ebx, K_R
+        cmp eax,CMD_RECORD
+        je .Lky_rec
+        cmp eax,CMD_SIZE
         je .Lky_size
-        lea eax, [rbx - K_1]            /* Ctrl+1..9: the tools */
-        cmp eax, 8
+        cmp eax,CMD_UNDO
+        je .Lky_undo
+        cmp eax,CMD_REDO
+        je .Lky_redo
+        cmp eax,CMD_ALL
+        je .Lky_all
+        cmp eax,CMD_COLOR
+        je .Lky_color
+        /* The tool rows are in toolbar order, including the two optional bindings. */
+        sub eax,CMD_RECT
+        cmp eax,T_LAST-T_RECT
         ja .Lky_ret
+        lea ebx,[rax+K_1]
         cmp dword ptr [rip + O + OV_DRAG], DR_NONE
         jne .Lky_ret
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
@@ -1277,8 +1370,6 @@ FUNC on_key
         call set_tool
         jmp .Lky_refresh
 .Lky_plain:
-        cmp ebx, K_C
-        je .Lky_color
         mov eax, W_VK_UP                /* W A S D: the arrows under the left hand */
         cmp ebx, K_W
         je 1f
@@ -1324,6 +1415,16 @@ FUNC on_key
 .Lky_ocr:
         call ocr_panel                  /* the text panel, shown or hidden */
         jmp .Lky_refresh
+.Lky_more:
+        bt rsi, 30
+        jc .Lky_ret
+        mov ecx, B_MORE
+        add rsp, 56
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        jmp on_button
 .Lky_copy:
         mov ecx, ACT_COPY
 .Lky_finish:
@@ -1359,19 +1460,20 @@ FUNC on_key
         jmp .Lky_refresh
 
 .Lky_picker:                            /* the picker: leave, copy, or RGB / hex */
-        cmp byte ptr [rip + O + OV_RULER], 0
-        jne .Lky_ruler
         cmp ebx, W_VK_ESCAPE
         je .Lky_cancel
-        cmp ebx, K_R
-        je .Lky_pick_ruler
-        cmp ebx, K_C
-        je .Lky_pick_copy
         cmp ebx, W_VK_RETURN
         je .Lky_pick_copy
-        cmp ebx, W_VK_SHIFT
-        jne .Lky_ret
-        bt rsi, 30                      /* first press only, not auto-repeat */
+        cmp ebx,W_VK_SHIFT
+        je 8f
+        mov ecx,ebx
+        lea edx,[rdi*2]
+        lea edx,[rdx+r12*4]
+        call editor_binding
+        cmp eax,CMD_COLOR
+        je .Lky_pick_copy
+        jmp .Lky_ret
+8:      bt rsi, 30                      /* first press only, not auto-repeat */
         jc .Lky_ret
         xor byte ptr [rip + O + OV_HEX], 1
         movzx ecx, byte ptr [rip + O + OV_HEX]
@@ -1381,97 +1483,16 @@ FUNC on_key
         bt rsi, 30                      /* first press only, not auto-repeat */
         jc .Lky_ret
         jmp .Lky_color
-.Lky_pick_ruler:                        /* R: the same overlay, with a full screenshot */
-        bt rsi, 30
-        jc .Lky_ret
-        call ov_cancel
-        call ov_begin_ruler
-        jmp .Lky_ret
-.Lky_ruler:                             /* the ruler: copy, nudge, or back to the picker */
-        cmp ebx, W_VK_ESCAPE
-        je .Lky_cancel
-        cmp ebx, K_R
-        je .Lky_ruler_picker
-        cmp ebx, W_VK_RETURN
-        je .Lky_ruler_copy
-        cmp ebx, K_C
-        je .Lky_ruler_copy
-        lea eax, [rbx - W_VK_LEFT]
-        cmp eax, W_VK_DOWN - W_VK_LEFT
-        jbe .Lky_ruler_arrow
-        jmp .Lky_ret
-.Lky_ruler_picker:
-        bt rsi, 30
-        jc .Lky_ret
-        call ov_cancel
-        call ov_begin_pick
-        jmp .Lky_ret
-.Lky_ruler_copy:
-        call ruler_copy
-        jmp .Lky_refresh
-.Lky_ruler_arrow:
-        cmp byte ptr [rip + O + OV_RULER_ON], 0
-        je .Lky_ret
-        mov ecx, W_VK_SHIFT
-        API GetAsyncKeyState
-        mov eax, 1
-        test ax, ax
-        jns .Lky_ruler_step
-        mov eax, 10
-.Lky_ruler_step:
-        cmp ebx, W_VK_LEFT
-        je .Lky_ruler_left
-        cmp ebx, W_VK_RIGHT
-        je .Lky_ruler_right
-        cmp ebx, W_VK_UP
-        je .Lky_ruler_up
-        mov ecx, dword ptr [rip + O + OV_RULER_BY]
-        add ecx, eax
-        jmp .Lky_ruler_sety
-.Lky_ruler_up:
-        mov ecx, dword ptr [rip + O + OV_RULER_BY]
-        sub ecx, eax
-        jmp .Lky_ruler_sety
-.Lky_ruler_left:
-        mov ecx, dword ptr [rip + O + OV_RULER_BX]
-        sub ecx, eax
-        jmp .Lky_ruler_setx
-.Lky_ruler_right:
-        mov ecx, dword ptr [rip + O + OV_RULER_BX]
-        add ecx, eax
-.Lky_ruler_setx:
-        mov edx, dword ptr [rip + O + OV_SHOT + SHOT_VW]
-        dec edx
-        cmp ecx, 0
-        jge .Lky_ruler_setx_ok
-        xor ecx, ecx
-.Lky_ruler_setx_ok:
-        cmp ecx, edx
-        cmovg ecx, edx
-        mov dword ptr [rip + O + OV_RULER_BX], ecx
-        jmp .Lky_refresh
-.Lky_ruler_sety:
-        mov edx, dword ptr [rip + O + OV_SHOT + SHOT_VH]
-        dec edx
-        cmp ecx, 0
-        jge .Lky_ruler_sety_ok
-        xor ecx, ecx
-.Lky_ruler_sety_ok:
-        cmp ecx, edx
-        cmovg ecx, edx
-        mov dword ptr [rip + O + OV_RULER_BY], ecx
-        jmp .Lky_refresh
+.Lky_ocr_copy:
+        mov ecx,ACT_OCR
+        jmp .Lky_finish
 .Lky_undo:
-        test r12d, r12d                 /* Ctrl+Shift+Z redoes */
-        jnz .Lky_redo
         call undo
         jmp .Lky_refresh
 .Lky_redo:
         call redo
         jmp .Lky_refresh
 .Lky_size:                              /* Ctrl+R: the selection's position and size typed in */
-        test r12d, r12d                 /* Ctrl+Shift+R: a recording of it */
-        jnz .Lky_rec
         cmp dword ptr [rip + O + OV_DRAG], DR_NONE
         jne .Lky_ret
         cmp byte ptr [rip + O + OV_LDOWN], 0
@@ -1653,6 +1674,7 @@ HFUNC ov_proc, 16
         jne .Lp_dispatch
 .Lp_move:
         LPARAM_POINT
+        mov edx, 1
         call on_mouse_move
 .Lp_zero:
         xor eax, eax
@@ -1702,15 +1724,20 @@ HFUNC ov_proc, 16
         ret
 .Lp_ldown:
         LPARAM_POINT
+        mov edx, r8d
         call on_lbutton_down
         jmp .Lp_zero
 .Lp_dblclk:
         LPARAM_POINT
+        test r8d, W_MK_CONTROL
+        jnz .Lp_ldown
         call on_dblclick
         jmp .Lp_zero
 .Lp_lup:
         LPARAM_POINT
         call on_lbutton_up
+        cmp byte ptr [rip + O + OV_PRESENT_LOST], 0
+        jne .Lp_recover
         jmp .Lp_zero
 .Lp_rup:
         call on_rbutton_up
@@ -1721,18 +1748,35 @@ HFUNC ov_proc, 16
 .Lp_wheel:
         mov ecx, r8d                    /* GET_WHEEL_DELTA_WPARAM */
         sar ecx, 16
+        movzx edx, r8w                  /* GET_KEYSTATE_WPARAM */
         call on_wheel
         jmp .Lp_zero
 .Lp_key:
         mov ecx, r8d
         mov rdx, r9
         call on_key
+        cmp byte ptr [rip + O + OV_PRESENT_LOST], 0
+        jne .Lp_recover
+        jmp .Lp_zero
+.Lp_recover:
+        mov ecx, dword ptr [rip + O + OV_SESSION]
+        call ov_recover_gdi
         jmp .Lp_zero
 .Lp_char:
         movzx ecx, r8w
         call on_char
         jmp .Lp_zero
 .Lp_timer:
+        cmp r8,95
+        jne 8f
+        mov edx,95
+        API KillTimer
+        mov byte ptr [rip+picker_feedback],0
+        cmp byte ptr [rip+O+OV_PICKER],0
+        je .Lp_zero
+        call refresh
+        jmp .Lp_zero
+8:
         cmp r8, TIMER_CARET
         je .Lp_caret
         cmp r8, TIMER_TIP
@@ -1757,10 +1801,6 @@ HFUNC ov_proc, 16
         je .Lp_zero
         cmp byte ptr [rip + O + OV_RELEASING], 0
         jne .Lp_zero
-        cmp byte ptr [rip + O + OV_RULER], 0
-        je .Lp_cap_ruler_done
-        mov dword ptr [rip + O + OV_RULER_DRAG], 0
-.Lp_cap_ruler_done:
         cmp dword ptr [rip + O + OV_DRAG], DR_DRAW
         jne 1f
         call end_draw

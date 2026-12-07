@@ -10,6 +10,9 @@
 
 [![Version](https://img.shields.io/github/v/tag/MrTangLuyao/sniplite?sort=date&label=Version&style=flat-square&color=1677e5)](https://github.com/MrTangLuyao/sniplite/releases) [![System](https://img.shields.io/badge/System-Windows%2010%20%2F%2011-3b82f6?style=flat-square)](#download) [![Lizenz](https://img.shields.io/badge/Lizenz-MIT-3b82f6?style=flat-square)](../LICENSE)
 
+<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/weekly?language=Assembly" alt="Trendshift — Assembly-Wochenrangliste" width="250" height="55"></a>
+<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/daily?language=Assembly" alt="Trendshift — Assembly-Tagesrangliste" width="250" height="55"></a>
+
 [**Download**](#download) | [Standard-Tastenkürzel](#standard-tastenkürzel) | [Häufige Fragen](#häufige-fragen)
 
 <img src="../pics/demo-edit.png" alt="Einen Bereich wählen und direkt darauf Kreise, Pfeile, Text und Nummern zeichnen" width="66%">
@@ -24,11 +27,10 @@
 
 ## Merkmale
 
-- **Schnell**: F1 drücken, und der Screenshot ist da, schneller als bei 99 % der Screenshot-Programme
-- **Schlank**: etwa 360 KB, nichts weiter zu installieren; der Kern für Aufnahme und Zeichnen ist in Assembler geschrieben
+- **Schnell**: mit F1 eine Aufnahme starten
+- **Schlank**: etwa 410 KB, nichts weiter zu installieren; der Kern für Aufnahme und Zeichnen ist in Assembler geschrieben
 - **Pins**: einen Screenshot über allen Fenstern anheften, damit er beim Arbeiten im Blick bleibt
 - **Komplett**: Screenshots, Pins, Pfeile, Text, Verpixeln, Spotlight, Lupe, alles dabei
-- **Messen**: Ein Bildschirmlinieal misst Abstand, Größe und Winkel zwischen zwei Punkten; Umschalt rastet auf 0°/45°/90° ein, Alt misst von der Mitte aus, Enter kopiert den Messwert; das Randlineal zeigt dauerhaft Skalen am oberen und linken Bildschirmrand, ein dünnes Fadenkreuz folgt der Maus und zeigt beim Anhalten die Koordinaten samt Pixel-Lupe
 - **Texterkennung**: liest den Text einer Aufnahme, auch Tabellen; ein optionales Modul, das vollständig auf dem eigenen Computer läuft
 - **Scrollaufnahmen**: die Seite scrollt von selbst und wird laufend zusammengesetzt
 - **Aufnahme**: Bereich auswählen und Ctrl+Shift+R drücken, um ihn mit dem Mauszeiger als MP4 (H.264, 30 fps) aufzunehmen; die Leiste kann pausieren; das Infobereichsmenü oder eine Taste, die Sie in den Einstellungen auf der Seite Tasten festlegen, startet die Aufnahme direkt nach der Bereichsauswahl
@@ -39,7 +41,7 @@
 
 Den neuesten Installer gibt es unter [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
-Dazu gibt es zwei portable Versionen ohne Installation: `sniplite_<Version>_portable_x64.exe` und `sniplite_<Version>_portable_with_OCR_x64.exe`, die das Texterkennungsmodul mitbringt.
+Dazu gibt es zwei portable Versionen ohne Installation: `sniplite_<Version>_portable_x64.exe` und `sniplite_<Version>_portable_with_OCR_x64.zip`, die das Texterkennungsmodul mitbringt.
 
 > [!TIP]
 > Das Symbol sitzt am rechten Ende der Taskleiste; ist es nicht zu sehen, klicken Sie dort auf den kleinen Pfeil. Damit es sichtbar bleibt, suchen Sie in den Windows-Einstellungen nach „Weitere Taskleistensymbole“ und schalten sniplite ein.
@@ -50,8 +52,6 @@ Dazu gibt es zwei portable Versionen ohne Installation: `sniplite_<Version>_port
 | --- | --- |
 | **F1** | Aufnehmen |
 | **Shift+F1** | Schnellaufnahme: der Bildschirm unter der Maus direkt in eine Datei (Ordner in den Einstellungen) |
-| **F2** | Farbpipette: Klicken kopiert die Farbe und Sie können weiter aufnehmen; Umschalt wechselt HEX / RGB; Esc oder Rechtsklick schließt |
-| **R** (in der Pipette oder dem Lineal) | Zwischen Farbpipette und Bildschirmlinieal wechseln |
 | **C** (beim Aufnehmen) | Die Farbe unter dem Cursor kopieren |
 | **F3** | Kopiertes Bild oder kopierten Text anheften |
 | **Shift+F3** | Alle Pins aus- / einblenden |
@@ -67,10 +67,14 @@ Dazu gibt es zwei portable Versionen ohne Installation: `sniplite_<Version>_port
 | **Ctrl+R** | Position und Größe der Auswahl eingeben oder eine Vorgabe wählen |
 | **Ctrl+Shift+R** | Auswahl als MP4-Video aufnehmen; zum Beenden auf die Stopp-Schaltfläche klicken oder Esc drücken |
 | **Pause-Schaltfläche** | Pausiert die Aufnahme oder setzt sie fort; die Pausenzeit ist nicht im Video |
+| **Shift+F10** | Nach der Bereichsauswahl weitere Aktionen öffnen |
+| **Tab / Shift+Tab** | Nach der Bereichsauswahl zwischen den Schaltflächen wechseln. Eingabe oder Leertaste aktiviert die fokussierte Schaltfläche. |
 | **Esc** | Aufnahme abbrechen |
 | **Pfeiltasten**, **W A S D** | Cursor oder Auswahl um 1 Pixel verschieben, mit Shift um 10 |
 | **Mausrad** | Bei der Aufnahme: größeres oder kleineres Fenster wählen; auf einem Pin: zoomen |
 | **Doppelklick** | Pin schließen |
+
+Die drei Punkte wählen voreingestellte Größen. Mit dem Regler rechts oder dem Mausrad lässt sich die Größe pixelweise anpassen. Im Bildeditor über dem Bild Strg + Mausrad verwenden.
 
 Ein Klick auf die Größenangabe über einer Auswahl öffnet dasselbe Fenster: Position und Größe in Pixeln, wie `sniplite capture --rect` sie nimmt, und Vorgaben wie 1920 × 1080.
 
@@ -78,7 +82,11 @@ Ohne gewähltes Werkzeug lässt sich alles, was auf eine Aufnahme gezeichnet ist
 
 Beim Schreiben eines Textes bewegen die Pfeiltasten, Pos1, Ende und ein Klick die Schreibmarke; mit Umschalt oder durch Ziehen wird markiert, und das Getippte ersetzt die Markierung.
 
+Drücken Sie bei einem fokussierten Pin die Leertaste oder wählen Sie per Rechtsklick **Bild bearbeiten**. Die Eingabetaste übernimmt die Änderungen in den Pin und kopiert das Ergebnis. Ctrl+T übernimmt sie nur in den Pin. Während einer Aufnahme heftet Ctrl+T die Auswahl direkt an und lässt die Zwischenablage unverändert. Außerhalb einer Aufnahme heftet F3 den aktuellen Inhalt der Zwischenablage an.
+
 „Aufnehmen & kopieren“ hat keine Taste, bis Sie in den Einstellungen auf der Seite Tasten eine festlegen: damit wird die Auswahl kopiert, sobald die Maus sie loslässt, ohne Werkzeugleiste dazwischen. Auch der Farbwähler hat keine Taste, bis Sie dort eine festlegen; er steht auch im Tray-Menü, und `sniplite pick` öffnet ihn. Ein Klick kopiert die Farbe unter dem Mauszeiger als #RRGGBB, Umschalt wechselt zu R, G, B, Esc oder ein Rechtsklick schließt ihn.
+
+Um bei der Bereichsauswahl auch Steuerelemente über Windows UI Automation zu erkennen, wählen Sie **Fenster und Oberflächenelemente** unter **Einstellungen → Aufnahme → Erkennung**. Zeigen Sie auf das Ziel und wechseln Sie per Mausrad zwischen den erkannten Bereichen.
 
 ## Häufige Fragen
 
@@ -105,19 +113,23 @@ Die Teile, die schnell sein müssen (Aufnahme, Komposition, Zeichnen und Aufnahm
 
 **Wie bekomme ich den Text aus einem Screenshot?**
 
-Einen Bereich auswählen und auf die Text-Schaltfläche klicken (Ctrl+O): Der Text erscheint in einem Feld neben der Auswahl und lässt sich markieren, bearbeiten und kopieren. Eine Tabelle behält ihre Spalten und landet in einer Tabellenkalkulation Zelle für Zelle, auf Wunsch auch als Markdown. Ctrl+Shift+C kopiert den Text sofort. Dafür braucht es das Texterkennungsmodul (12 MB; PaddleOCR-Modelle PP-OCRv6 mit ONNX Runtime, vollständig auf dem eigenen Computer): auf der Seite OCR der Einstellungen installieren, im Installer ankreuzen oder die portable Version mit OCR nehmen. Solange es fehlt, werden die Text-Schaltflächen nicht angezeigt. F4 und Shift+F4 starten eine Aufnahme, die den Text sofort erkennt oder kopiert.
+Einen Bereich auswählen und **Text erkennen** wählen oder Ctrl+O drücken: Der Text erscheint in einem Feld neben der Auswahl und lässt sich markieren, bearbeiten und kopieren. Eine Tabelle behält ihre Spalten und landet in einer Tabellenkalkulation Zelle für Zelle, auf Wunsch auch als Markdown. Ctrl+Shift+C kopiert den Text sofort. Dafür braucht es das Texterkennungsmodul (12 MB; PaddleOCR-Modelle PP-OCRv6 mit ONNX Runtime, vollständig auf dem eigenen Computer): unter Einstellungen → OCR installieren, im Installer ankreuzen oder die portable Version mit OCR nehmen. Nach der Installation erscheinen die Textaktionen in der Werkzeugleiste. F4 und Shift+F4 starten eine Aufnahme, die den Text sofort erkennt oder kopiert.
 
 **Wie nehme ich eine Farbe auf?**
 
-Mit F2 (oder `sniplite pick`) erscheint eine Farbpipette mit Lupe auf dem Bildschirm. Klicken kopiert die Farbe und Sie können weiter aufnehmen; Umschalt wechselt zwischen `#RRGGBB` und `R, G, B`; Esc oder ein Rechtsklick schließt sie. Bei einer normalen Aufnahme kopiert C ebenfalls die Farbe unter dem Cursor.
+Öffnen Sie den Farbwähler über das Tray-Menü oder mit `sniplite pick`. Standardmäßig ist keine Taste zugewiesen. Für F2 legen Sie die Taste unter **Einstellungen → Tasten** fest. Ein Klick kopiert die Farbe und ermöglicht weitere Aufnahmen. Umschalt wechselt zwischen `#RRGGBB` und `R, G, B`. Esc oder ein Rechtsklick schließt den Farbwähler. Während einer Aufnahme kopiert C die Farbe unter dem Cursor. Die Tastenkürzel des Editors lassen sich unter Einstellungen → Tastenkürzel ändern.
 
 **Wie mache ich eine Scrollaufnahme?**
 
 Den Bereich auswählen und Ctrl+L drücken: sniplite scrollt die Seite selbst und setzt sie dabei zusammen. Ein Klick auf den Statustext der Leiste pausiert oder setzt fort; selbst scrollen geht auch. Ein Streifen neben dem Bereich zeigt das Ergebnis. Enter kopiert, Esc bricht ab; speichern, anheften oder den Text erkennen geht ebenfalls.
 
+Ein Klick auf den Stift in der Leiste öffnet die zusammengesetzte Aufnahme zur Bearbeitung. Das Mausrad verschiebt den Ausschnitt vertikal, mit gedrückter Umschalttaste horizontal. Beim Verschieben werden die Anmerkungen in die Arbeitskopie übernommen. Rückgängig gilt für den aktuellen Ausschnitt. Beim Speichern bleiben die Abmessungen des gesamten Bildes erhalten.
+
 **Wie nehme ich den Bildschirm auf?**
 
-Bereich auswählen und Ctrl+Shift+R drücken: Eine kleine Leiste mit Laufzeit, Pause- und Stopp-Schaltfläche erscheint; auf Stopp klicken oder Esc drücken, und die MP4-Datei wird dort gespeichert, wo auch Ihre Screenshots landen, mit einer Meldung. Pause anklicken (oder Leertaste, wenn die Leiste den Fokus hat) hält die Aufnahme an, und die Pausenzeit ist nicht im Video; der Mauszeiger wird ebenfalls aufgenommen. Die Aufnahme nutzt die Grafikkarte (DXGI Desktop Duplication und Media Foundation), setzt Windows 10 oder 11 voraus und erfasst jeweils einen Monitor; hardwaregeschützte Inhalte (manche Player, DRM-Videos) erscheinen schwarz. Die Aufnahmeleiste selbst ist nicht im Video.
+Unter Einstellungen → Bildschirmaufnahme stehen MP4 (H.264) und WMV (WMV9) für die nächste Aufnahme zur Wahl.
+
+Bereich auswählen und Ctrl+Shift+R drücken: Eine kleine Leiste mit Laufzeit, Pause- und Stopp-Schaltfläche erscheint; auf Stopp klicken oder Esc drücken, und die Videodatei wird gespeichert und eine Meldung erscheint. Unter **Einstellungen → Bildschirmaufnahme → Speicherort für Aufnahmen** können Sie einen eigenen Ordner festlegen. Ohne Angabe gilt der Standardspeicherort. Pause anklicken (oder Leertaste, wenn die Leiste den Fokus hat) hält die Aufnahme an, und die Pausenzeit ist nicht im Video; der Mauszeiger wird ebenfalls aufgenommen. Die Aufnahme nutzt die Grafikkarte (DXGI Desktop Duplication und Media Foundation), setzt Windows 10 oder 11 voraus und erfasst jeweils einen Monitor; hardwaregeschützte Inhalte (manche Player, DRM-Videos) erscheinen schwarz. Die Aufnahmeleiste selbst ist nicht im Video.
 
 **Wo werden die Aufnahmen gespeichert?**
 
@@ -145,7 +157,7 @@ sniplite richtet sich nach der Sprache von Windows. Für eine andere öffnen Sie
 
 **Wie aktualisiere ich es?**
 
-Einmal am Tag fragt sniplite bei GitHub nach einer neueren Version. Gibt es eine, erscheint unten rechts ein Hinweis, und ein Klick aktualisiert. Geprüft wird nur die Versionsnummer, hochgeladen wird nichts; in den Einstellungen lässt sich das abschalten. Die portablen Versionen suchen nicht nach Updates: Die neue Version gibt es unter [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+Einmal am Tag fragt sniplite bei GitHub nach einer neueren Version. Gibt es eine, erscheint unten rechts ein Hinweis, der die Update-Seite öffnet. Für die automatische Installation muss das Installationsprogramm vertrauenswürdig und mit demselben Schlüssel signiert sein. Es steht auch unter Releases zum Download bereit. Geprüft wird nur die Versionsnummer, hochgeladen wird nichts; in den Einstellungen lässt sich das abschalten. Die portablen Versionen suchen nicht nach Updates: Die neue Version gibt es unter [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
 **Wie deinstalliere ich es?**
 
@@ -157,7 +169,7 @@ Ja. `sniplite help` zeigt alle Befehle.
 
 ## Einstellungen
 
-<img src="../pics/ui/de.png" alt="Die sechs Seiten der Einstellungen, die Liste der Tastenkürzel und der Installer">
+<img src="../pics/ui/de.png" alt="Einstellungen der Farbpipette">
 
 ## Selbst bauen
 

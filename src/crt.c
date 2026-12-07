@@ -1,6 +1,7 @@
 /* The few C library functions the C modules use or the compiler emits calls to:
  * the program links no C runtime (build.bat: -nostdlib). */
 #include <stddef.h>
+#include <stdint.h>
 #include <wchar.h>
 
 void *memcpy(void *restrict d, const void *restrict s, size_t n)
@@ -14,7 +15,10 @@ void *memmove(void *d, const void *s, size_t n)
 {
     unsigned char *dp = d;
     const unsigned char *sp = s;
-    if (dp <= sp || dp >= sp + n)
+    uintptr_t dst = (uintptr_t)dp, src = (uintptr_t)sp;
+    if (!n || dst == src)
+        return d;
+    if (dst < src || dst - src >= n)
         return memcpy(d, s, n);
     dp += n - 1;
     sp += n - 1;

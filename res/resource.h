@@ -10,6 +10,7 @@
 #define IDD_PAGE_CAPTURE 111
 #define IDD_PAGE_HOTKEYS 112
 #define IDD_PAGE_ABOUT 113
+#define IDD_PAGE_ADVANCED 118
 
 #define IDC_AUTOSTART 120
 #define IDC_TRAY 121
@@ -36,7 +37,15 @@
 #define IDC_HK_LABEL2 138
 #define IDC_HK_LABEL3 139
 #define IDC_HK_LABEL4 175
-#define IDC_HK_LABEL5 149
+#define IDC_HK_LABEL5 212
+#define IDC_HK_LABEL10 213
+#define IDC_SETTINGS_BACK 214
+#define IDC_STARTUP_GROUP 215
+#define IDC_PINS_GROUP 216
+#define IDC_FILES_GROUP 217
+#define IDC_ADV_UPDATE 177
+#define IDC_ADV_OCR 178
+#define IDC_ADV_ABOUT 179
 
 /* explicit per-row ids (resource scripts cannot do arithmetic reliably) */
 #define IDC_HK_FIELD1 140
@@ -48,6 +57,7 @@
 #define IDC_HK_FIELD7 146
 #define IDC_HK_FIELD8 147
 #define IDC_HK_FIELD9 148
+#define IDC_HK_FIELD10 149
 #define IDC_HK_CLEAR1 150
 #define IDC_HK_CLEAR2 151
 #define IDC_HK_CLEAR3 152
@@ -57,6 +67,7 @@
 #define IDC_HK_CLEAR7 156
 #define IDC_HK_CLEAR8 157
 #define IDC_HK_CLEAR9 158
+#define IDC_HK_CLEAR10 159
 #define IDC_HK_STATE1 160
 #define IDC_HK_STATE2 161
 #define IDC_HK_STATE3 162
@@ -66,6 +77,7 @@
 #define IDC_HK_STATE7 166
 #define IDC_HK_STATE8 167
 #define IDC_HK_STATE9 168
+#define IDC_HK_STATE10 169
 
 #define IDD_SHORTCUTS 170
 #define IDC_LIST 171

@@ -10,6 +10,9 @@
 
 [![version](https://img.shields.io/github/v/tag/MrTangLuyao/sniplite?sort=date&label=version&style=flat-square&color=1677e5)](https://github.com/MrTangLuyao/sniplite/releases) [![system](https://img.shields.io/badge/system-Windows%2010%20%2F%2011-3b82f6?style=flat-square)](#download) [![license](https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square)](LICENSE)
 
+<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/weekly?language=Assembly" alt="Trendshift — Assembly repository of the week" width="250" height="55"></a>
+<a href="https://trendshift.io/repositories/360581" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/360581/daily?language=Assembly" alt="Trendshift — Assembly repository of the day" width="250" height="55"></a>
+
 [**Download**](#download) | [Default shortcuts](#default-shortcuts) | [FAQ](#faq)
 
 <img src="pics/demo-edit.png" alt="Select an area and draw circles, arrows, text and numbers right on it" width="66%">
@@ -24,11 +27,10 @@
 
 ## Features
 
-- **Fast**: press F1 and the screenshot is there, sooner than in 99% of screenshot tools
-- **Light**: about 360 KB, nothing else to install; the capture and drawing core is written in assembly
+- **Fast**: press F1 to start a capture
+- **Light**: about 410 KB, nothing else to install; the capture and drawing core is written in assembly
 - **Pins**: pin a screenshot on top of every other window, so it stays in view while you work
 - **Complete**: screenshots, pins, arrows, text, mosaic, spotlight, magnifier: it is all there
-- **Measure**: a screen ruler measures the distance, size and angle between two points; Shift snaps to 0°/45°/90°, Alt measures from the centre, Enter copies the readout; an edge ruler keeps ticks along the top and left edges, and a crosshair follows the mouse with a coordinate box when it stops and a pixel loupe — the two run and switch independently in the tray menu
 - **Text recognition**: read the text in a capture, tables included; an optional module that runs entirely on your computer
 - **Long screenshots**: the page is scrolled for you and stitched together as it goes
 - **Record**: select an area and press Ctrl+Shift+R to record it with the pointer into an MP4 (H.264, 30 fps); pause from the bar; the tray menu, or a hotkey you set on the Hotkeys page of Settings, starts a recording straight after you pick the area
@@ -39,7 +41,7 @@
 
 Get the latest installer from [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
-There are two portable versions too, with nothing to install: `sniplite_<version>_portable_x64.exe`, and `sniplite_<version>_portable_with_OCR_x64.exe`, which carries the text recognition module.
+There are two portable versions too, with nothing to install: `sniplite_<version>_portable_x64.exe`, and `sniplite_<version>_portable_with_OCR_x64.zip`, with the text recognition module. Extract the ZIP and run the executable beside its `ocr/` folder.
 
 > [!TIP]
 > The icon is at the right end of the taskbar; click the small arrow there if you do not see it. To keep it in view, search Windows Settings for "Other system tray icons" and turn sniplite on.
@@ -50,8 +52,6 @@ There are two portable versions too, with nothing to install: `sniplite_<version
 | --- | --- |
 | **F1** | Capture |
 | **Shift+F1** | Quick capture: the screen under the mouse straight into a file (the folder is set in Settings) |
-| **F2** | Color picker: click to copy the color and keep picking; Shift switches HEX / RGB; Esc or right click closes |
-| **R** (in the picker or the ruler) | Switch between the color picker and the screen ruler |
 | **C** (while capturing) | Copy the color under the cursor |
 | **F3** | Pin the copied image or text to the screen |
 | **Shift+F3** | Hide / show all pins |
@@ -67,10 +67,14 @@ There are two portable versions too, with nothing to install: `sniplite_<version
 | **Ctrl+R** | Type in the selection's position and size, or pick a preset |
 | **Ctrl+Shift+R** | Record the selection as an MP4 video; click the stop button or press Esc to finish |
 | **Pause button** | Pause or resume the recording; the paused time is left out of the video |
+| **Shift+F10** | Open More actions after selecting a region |
+| **Tab / Shift+Tab** | Move between the toolbar buttons after selecting a region. Enter or Space activates the focused button. |
 | **Esc** | Cancel the capture |
 | **Arrow keys**, **W A S D** | Move the cursor or the selection by one pixel; with Shift, by ten |
 | **Wheel** | Capturing: pick a bigger or smaller window; on a pin: zoom |
 | **Double-click** | Close a pin |
+
+The three dots select preset sizes. Drag the slider to their right or use the wheel for a custom pixel size. In the image editor, use Ctrl + wheel over the image.
 
 A click on the size label above a selection opens the same box: the position and size in pixels, as `sniplite capture --rect` takes them, and presets such as 1920 × 1080.
 
@@ -78,7 +82,11 @@ With no tool chosen, anything drawn on a capture can be dragged to another place
 
 While typing a text, the arrow keys, Home, End and a click move the caret; Shift or a drag selects, and what you type replaces the selection.
 
+With a pin focused, press Space or right-click and choose **Edit image**. Enter applies the changes to the pin and copies the result. Ctrl+T applies the changes to the pin only. Use Ctrl+T to pin a new capture directly and keep your clipboard. Outside a capture, F3 pins the current clipboard.
+
 Capture and copy has no key until you set one on the Hotkeys page of Settings: with it, a selection is copied as soon as the mouse lets go of it, with no tool bar in between. The color picker has no key either until you set one there; it is also in the tray menu, and `sniplite pick` opens it. A click copies the color under the cursor as #RRGGBB, Shift switches between that and R, G, B, and Esc or a right click closes it.
+
+To include controls exposed through Windows UI Automation when selecting an area, choose **Windows and UI elements** under **Settings → Capture → Detect**. Then hover over the target and use the wheel to cycle through the detected areas.
 
 ## FAQ
 
@@ -105,23 +113,23 @@ The parts that have to be fast (capture, composition, drawing and the capture ov
 
 **How do I get the text out of a screenshot?**
 
-Select an area and click the text button (Ctrl+O): the text appears in a panel beside the selection, where you can select, edit and copy it. A table keeps its columns and pastes into a spreadsheet as cells, or as Markdown if you prefer. Ctrl+Shift+C copies the text straight away. It needs the text recognition module (12 MB; PaddleOCR PP-OCRv6 models on ONNX Runtime, running entirely on your computer): install it on the OCR page of Settings, tick it in the installer, or use the portable version with OCR. Until it is installed, the text buttons are not shown. F4 and Shift+F4 start a capture that reads or copies the text right away.
+Select an area and choose **Recognize text**, or press Ctrl+O: the text appears in a panel beside the selection, where you can select, edit and copy it. A table keeps its columns and pastes into a spreadsheet as cells, or as Markdown if you prefer. Ctrl+Shift+C copies the text straight away. It needs the text recognition module (12 MB; PaddleOCR PP-OCRv6 models on ONNX Runtime, running entirely on your computer): install it in Settings → OCR, tick it in the installer, or use the portable version with OCR. The text actions appear on the toolbar once the module is installed. F4 and Shift+F4 start a capture that reads or copies the text right away.
 
 **How do I take a long screenshot?**
 
 Select the area and press Ctrl+L: sniplite scrolls the page for you and stitches it as it goes. Click the status text on the bar to pause or resume, or scroll the page yourself. A strip beside the area shows the result so far. Enter copies it and Esc cancels; you can also save it, pin it or read its text.
 
+Click the pencil on the long screenshot bar to edit the stitched image. Use the wheel to pan vertically and hold Shift to pan horizontally. Changing the view merges its annotations into the working copy, so Undo applies to the current view. Saving keeps the full image dimensions.
+
 **How do I record the screen?**
 
-Select the area and press Ctrl+Shift+R: a small bar appears with the elapsed time, a pause button and a stop button; click stop or press Esc to finish, and the MP4 is saved to the recording location, with a notice. Settings → Capture has a separate **Recording save location** (leave it empty to use the default save location); the folder is created when it is gone. Click pause (or press Space while the bar has focus) to pause, and the paused time is left out of the video; the mouse pointer is recorded too. Recording uses the graphics card (DXGI Desktop Duplication and Media Foundation), needs Windows 10 or 11 and covers one monitor at a time; content protected by the hardware (some players, DRM video) shows as black. The recording bar is kept out of the video.
+In Settings → Recording, choose MP4 (H.264) or WMV (WMV9). The choice applies to the next recording.
+
+Select the area and press Ctrl+Shift+R: a small bar appears with the elapsed time, a pause button and a stop button; click stop or press Esc to finish, and the video is saved to the recording location, with a notice. Settings → Recording has a separate **Recording save location** (leave it empty to use the default save location); the folder is created when it is gone. Click pause (or press Space while the bar has focus) to pause, and the paused time is left out of the video; the mouse pointer is recorded too. Recording uses the graphics card (DXGI Desktop Duplication and Media Foundation), needs Windows 10 or 11 and covers one monitor at a time; content protected by the hardware (some players, DRM video) shows as black. The recording bar is kept out of the video.
 
 **How do I pick a color?**
 
-Press F2 (or run `sniplite pick`): the color picker opens over the screen with the magnifier. Click to copy the color and keep picking; Shift switches between `#RRGGBB` and `R, G, B`; Esc or a right click closes it. While capturing normally, C copies the color under the cursor too.
-
-**How do I measure something on screen?**
-
-Click the sniplite icon in the tray and choose **Screen ruler**, or run `sniplite ruler`. Drag from one point to the other: the readout shows width × height, the distance in pixels and the angle. Hold Shift to snap to 0°, 45° or 90°; hold Alt to measure outward from where you pressed, both ways. The arrow keys nudge the end by one pixel (ten with Shift). Enter or C copies the readout, R switches to the color picker, and Esc closes it. For a ruler that stays on screen, run `sniplite ruler --edge` (or choose **Edge ruler** in the tray menu): ticks run along the top and left of the monitor under the mouse, follow its DPI, take no focus or clicks, and stay out of screenshots. The **Crosshair** is a separate switch: it follows the mouse and hides when it leaves that monitor; when the mouse stops, a small box shows its coordinates and a pixel loupe with a grid and the center pixel marked appears below it. Both entries in the tray menu keep their own check mark, so either can be on alone. Set the crosshair and box color with `cross_color=RRGGBB` under `[sniplite]` in `sniplite.ini` (default `00D6F5`), then restart sniplite. Run `sniplite ruler --edge --hide` to close the edge ruler, `sniplite ruler --cross` / `--cross-hide` for the crosshair, or use the same entries in the tray menu.
+Open the color picker from the tray menu or run `sniplite pick`. Its shortcut is unset by default. To use F2, assign it in **Settings → Hotkeys**. Click to copy a color and keep picking. Shift switches between `#RRGGBB` and `R, G, B`. Esc or a right click closes it. During a capture, C copies the color under the cursor. Built-in editor shortcuts can be reassigned in Settings → Hotkeys → Built-in shortcuts.
 
 **Where are my captures saved?**
 
@@ -149,7 +157,7 @@ sniplite follows the language of Windows. To use another, open Settings from the
 
 **How do I update?**
 
-Once a day sniplite asks GitHub whether there is a newer version. If there is, a notification appears at the bottom right, and one click updates. Only the version number is checked and nothing is uploaded; you can turn this off in Settings. The portable versions do not look for updates: get the new one from [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+Once a day sniplite asks GitHub whether there is a newer version. If there is, a notification appears at the bottom right, and opens the update page. Automatic installation requires a trusted installer signed with the same key. You can also download it from Releases. Only the version number is checked and nothing is uploaded; you can turn this off in Settings. The portable versions do not look for updates: get the new one from [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
 **How do I uninstall it?**
 
@@ -161,7 +169,7 @@ Yes. Run `sniplite help` to see it.
 
 ## Settings
 
-<img src="pics/ui/en.png" alt="The six pages of the settings, the shortcut list and the installer">
+<img src="pics/ui/en.png" alt="Color picker preferences">
 
 ## Build it yourself
 

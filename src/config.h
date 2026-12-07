@@ -2,25 +2,42 @@
 #pragma once
 #include "common.h"
 
-/* the last two are for text: taken from the system only while the text recognition module is there */
-enum { HK_CAPTURE = 1, HK_COPY, HK_QUICK, HK_PIN, HK_TOGGLE, HK_PICK, HK_RECORD, HK_OCR, HK_OCRCOPY, HK_COUNT };
+/* The two OCR shortcuts are registered only while the text recognition module is there. */
+enum { HK_CAPTURE = 1, HK_COPY, HK_QUICK, HK_PIN, HK_TOGGLE, HK_PICK, HK_RECORD, HK_OCR, HK_OCRCOPY, HK_WINDOW, HK_COUNT };
+enum { REC_FORMAT_MP4, REC_FORMAT_WMV, REC_FORMAT_COUNT };
 enum { THEME_AUTO, THEME_LIGHT, THEME_DARK }; /* the capture's bars: as Windows is set, or always one */
 /* the file names to choose from; at most so many characters of a program's name in front of one; room for the
  * longest, the program's name and its "_" included, with its 0 */
 enum { NAME_COUNT = 7, APP_CAP = 40, NAME_CAP = APP_CAP + 1 + 32 };
 
+enum {
+#define B(action, key, mod, vk, label) BK_##action,
+#include "bindings.def"
+#undef B
+    BK_COUNT
+};
 typedef struct {
+    UINT mod, vk;
+} Binding;
+extern const Binding builtin_defaults[BK_COUNT];
+Binding scroll_save_binding(void);
+bool binding_allowed(UINT mod, UINT vk);
+unsigned editor_binding(UINT vk, UINT mods);
+typedef struct {
+    Binding builtin[BK_COUNT];
+    WCHAR rec_previous[MAX_PATH];     /* retained when recordings follow the screenshot folder */
     UINT mod[HK_COUNT], vk[HK_COUNT]; /* index HK_*; vk 0 = no hotkey */
     bool gdi;                         /* GDI capture instead of DXGI */
     bool tray;                        /* show the notification-area icon */
     bool pin_top;                     /* every pin stays above other windows */
     bool pin_text;                    /* a clipboard that holds text and no picture can be pinned too */
     bool auto_update;                 /* look for a newer release after start-up, then daily */
-    bool exit_ask;                    /* ask before a capture with a selection is left (Esc, the close button) */
+    bool exit_ask;                    /* ask before leaving a capture */
     bool also_save;                   /* a capture that is copied or pinned goes into a file as well */
+    bool picker_live;                 /* continuous sampling; off keeps the panel visible to remote viewers */
     bool color_hex;                    /* a picked color is copied as #RRGGBB (else R, G, B) */
     bool block_fullscreen;            /* no hotkeys while the window in front fills its screen */
-    uint32_t cross_color;             /* edge ruler crosshair and coordinate box, 0xRRGGBB */
+    int rec_format;                   /* 0: MP4 (H.264), 1: WMV (WMV9) */
     int theme;                        /* THEME_* */
     int detect;                       /* DETECT_* (ov_layout.inc) */
     int name;                         /* which of the NAME_COUNT file names (name_format) */
@@ -35,11 +52,14 @@ typedef struct {
 
 void config_defaults(Config *c);             /* Snipaste-compatible: F1 / F3 / Shift+F3; Shift+F1 quick; for text F4 / Shift+F4 */
 bool config_load(Config *c);                 /* defaults + sniplite.ini if present */
-bool config_save(const Config *c);
-void config_set_pin_top(bool on);            /* that one setting, changed from a pin's menu: into the file */
-void config_set_exit_ask(bool on);           /* and that one, from the question itself */
-void config_set_last_dir(const WCHAR *dir);  /* and the save dialog's folder, after it closed */
-void config_set_color_hex(bool on);          /* and the picker's HEX / RGB, from the picker */
+enum { CONFIG_KEEP_LANGUAGE = -2 };
+/* Merge the fields edited in Preferences. Pass an LG_* value only for a language change. */
+bool config_save_changes(const Config *before, const Config *after, int language);
+bool config_create(const Config *defaults);  /* write an editable template if there is no file */
+bool config_set_pin_top(bool on);            /* from a pin's menu */
+bool config_set_exit_ask(bool on);           /* from the confirmation itself */
+bool config_set_last_dir(const WCHAR *dir);  /* after the save dialog closes */
+bool config_set_color_hex(bool on);          /* from the color picker */
 void config_path(WCHAR *out, int cap);
 /* The name of a file made at that time, without its ending. app: a program's file name or a window's title to put in
  * front of it with a "_", or NULL; as name_app makes it. out: NAME_CAP characters; returns its length. */

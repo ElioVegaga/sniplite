@@ -4,14 +4,15 @@
  * short-lived process. */
 #include "common.h"
 #include "config.h"
+#include "draw.h"
 #include "image.h"
+#include "image_edit.h"
 #include "install.h"
 #include "lang.h"
 #include "ocr.h"
 #include "overlay.h"
 #include "pin.h"
 #include "rec.h"
-#include "ruler_win.h"
 #include "settings.h"
 #include "shot.h"
 #include "update.h"
@@ -37,7 +38,7 @@
 
 typedef struct {
     UINT mod, vk;
-    bool ok;
+    bool ok, registered;
     WCHAR text[40];
 } Hotkey;
 
@@ -67,6 +68,7 @@ static struct {
     HWND front;          /* that window, as last seen */
     int aside;           /* the hotkeys are released for it: 1 its program is listed, 2 it fills its screen */
     bool hk_disabled;    /* user paused all global hotkeys from the tray menu */
+    bool hk_recording;   /* Settings needs the keys while recording a shortcut */
     bool once;           /* opened for one capture: no hotkeys, no tray icon, and it quits when all is done (once_check) */
     volatile LONG helpers; /* files of also_save whose helper process is not started yet */
 } D;
@@ -78,17 +80,33 @@ extern const uint32_t *ui_pal;
 
 /* ---- hotkeys --------------------------------------------------------------------- */
 
+static void hotkey_release(int id)
+{
+    Hotkey *k = &D.hk[id];
+    if (k->registered) {
+        UnregisterHotKey(D.hwnd, id);
+        k->registered = false;
+    }
+}
+
 static void hotkey_apply(int id, UINT mod, UINT vk)
 {
     Hotkey *k = &D.hk[id];
-    UnregisterHotKey(D.hwnd, id);
-    k->mod = mod;
-    k->vk = vk;
-    hotkey_format(mod, vk, k->text);
+    if (k->mod != mod || k->vk != vk || !k->text[0]) {
+        hotkey_release(id);
+        k->mod = mod;
+        k->vk = vk;
+        hotkey_format(mod, vk, k->text);
+    }
     /* the two for text only while there is a module to read it: without one they would take keys for nothing.
      * None while they step aside for the program in front: its own keys reach it. */
-    bool wanted = vk && (id < HK_OCR || ocr_there);
-    k->ok = !wanted || D.aside || D.hk_disabled || RegisterHotKey(D.hwnd, id, mod | MOD_NOREPEAT, vk);
+    bool active = vk && ((id != HK_OCR && id != HK_OCRCOPY) || ocr_there) &&
+                  !D.aside && !D.hk_disabled && !D.hk_recording;
+    if (!active)
+        hotkey_release(id);
+    else if (!k->registered)
+        k->registered = RegisterHotKey(D.hwnd, id, mod | MOD_NOREPEAT, vk) != FALSE;
+    k->ok = !active || k->registered;
 }
 
 static bool hotkeys_ok(void)
@@ -281,25 +299,76 @@ static bool parse_ints(const WCHAR *s, int *v, int n)
     return *s == 0;
 }
 
-/* The caller's file as a full path. False when it cannot be told or does not fit: out is then the file as
- * given, for the message. */
+static bool path_slash(WCHAR c) { return c == L'\\' || c == L'/'; }
+
+/* The part a path rooted with one slash keeps from the caller's directory. */
+static size_t path_root(const WCHAR *cwd, size_t length)
+{
+    if (length >= 2 && cwd[1] == L':')
+        return 2;
+    if (length < 3 || !path_slash(cwd[0]) || !path_slash(cwd[1]))
+        return 0;
+    size_t i = 2;
+    if (length >= 6 && cwd[2] == L'?' && path_slash(cwd[3])) {
+        if (cwd[5] == L':')
+            return 6; /* \\?\C: */
+        if (length < 9 || CompareStringOrdinal(cwd + 4, 3, L"UNC", 3, TRUE) != CSTR_EQUAL ||
+            !path_slash(cwd[7]))
+            return 0;
+        i = 8;
+    }
+    for (int part = 0; part < 2; part++) {
+        size_t first = i;
+        while (i < length && !path_slash(cwd[i]))
+            i++;
+        if (i == first || (!part && i == length))
+            return 0;
+        if (!part)
+            i++;
+    }
+    return i; /* the server and share */
+}
+
+/* The caller's file as a full path. False when it cannot be resolved or does not
+ * fit. In this case out receives the original name for the error message. */
 static bool resolve_path(const WCHAR *cwd, const WCHAR *file, WCHAR *out, int cap)
 {
-    WCHAR tmp[1025]; /* the 1024 characters wsprintfW can write, and the 0 */
-    const WCHAR *p = file;
-    bool drive = cwd[0] && cwd[1] == L':';
-    int n;
-    if (drive && p[0] && p[1] == L':' && p[2] != L'\\' && p[2] != L'/' && (p[0] | 32) == (cwd[0] | 32))
-        p += 2; /* "C:a.png" on the caller's drive: in the caller's folder */
-    if ((p[0] && p[1] == L':') || (p[0] == L'\\' && p[1] == L'\\') || !cwd[0])
-        n = wsprintfW(tmp, L"%s", p);
-    else if (p[0] == L'\\' || p[0] == L'/') /* root of the caller's drive; that of a share is not looked for */
-        n = drive ? wsprintfW(tmp, L"%c:%s", cwd[0], p) : 0;
-    else
-        n = wsprintfW(tmp, L"%s\\%s", cwd, p);
-    DWORD m = n > 0 && n < 1024 ? GetFullPathNameW(tmp, (DWORD)cap, out, NULL) : 0; /* 1024: cut */
-    if (m && m < (DWORD)cap)
-        return true;
+    WCHAR tmp[1025];
+    size_t n = wcslen(file), base = 0;
+    const WCHAR *name = file;
+    bool add_slash = false;
+    if (!n)
+        goto failed;
+    if (cwd[0]) {
+        bool drive = n >= 2 && file[1] == L':';
+        bool rooted = path_slash(file[0]);
+        if (drive && !path_slash(file[2])) {
+            size_t length = wcslen(cwd), root = path_root(cwd, length);
+            if (root < 2 || cwd[root - 1] != L':' || (cwd[root - 2] | 32) != (file[0] | 32))
+                goto failed; /* the caller needs to resolve its other drive's directory */
+            name += 2;
+            n -= 2;
+            base = length;
+            add_slash = n && !path_slash(cwd[base - 1]);
+        } else if (rooted && !path_slash(file[1])) {
+            base = path_root(cwd, wcslen(cwd));
+            if (!base)
+                goto failed;
+        } else if (!drive && !rooted) {
+            base = wcslen(cwd);
+            add_slash = !path_slash(cwd[base - 1]);
+        }
+    }
+    if (base + add_slash + n < COUNTOF(tmp)) {
+        memcpy(tmp, cwd, base * sizeof(WCHAR));
+        if (add_slash)
+            tmp[base++] = L'\\';
+        memcpy(tmp + base, name, (n + 1) * sizeof(WCHAR));
+        DWORD length = GetFullPathNameW(tmp, (DWORD)cap, out, NULL);
+        if (length && length < (DWORD)cap)
+            return true;
+    }
+failed:
     lstrcpynW(out, file, cap);
     return false;
 }
@@ -320,7 +389,7 @@ static bool out_path(const WCHAR *cwd, const WCHAR *file, WCHAR *out, int cap, b
 static const WCHAR *kHkOpts[HK_COUNT + 1] = {NULL,           L"--hotkey",        L"--copy-hotkey",
                                              L"--quick-hotkey", L"--pin-hotkey",    L"--toggle-hotkey",
                                              L"--pick-hotkey",  L"--record-hotkey", L"--ocr-hotkey",
-                                             L"--ocr-copy-hotkey"};
+                                             L"--ocr-copy-hotkey", L"--window-hotkey"};
 
 static bool start_opts_parse(int argc, WCHAR **argv, StartOpts *so, Str *err)
 {
@@ -364,10 +433,15 @@ static void add_label(Str *out, const WCHAR *label)
 
 static void status_text(Str *out)
 {
+    static const int labels[HK_COUNT] = {
+        [HK_CAPTURE] = S_ST_HK_CAPTURE, [HK_COPY] = S_ST_HK_COPY, [HK_QUICK] = S_ST_HK_QUICK,
+        [HK_PIN] = S_ST_HK_PIN, [HK_TOGGLE] = S_ST_HK_TOGGLE, [HK_PICK] = S_ST_HK_PICK,
+        [HK_RECORD] = S_ST_HK_RECORD, [HK_OCR] = S_ST_HK_OCR, [HK_OCRCOPY] = S_ST_HK_OCRCOPY,
+        [HK_WINDOW] = S_H_WINDOW};
     str_addf(out, T(ST_RUNNING), SNIPLITE_VERSION, GetCurrentProcessId());
     for (int id = 1; id < HK_COUNT; id++) {
         const Hotkey *k = &D.hk[id];
-        add_label(out, g_tr[S_ST_HK_CAPTURE + id - 1]);
+        add_label(out, g_tr[labels[id]]);
         str_addf(out, L"%s%s\n", k->vk ? k->text : T(UNSET), k->ok ? L"" : T(ST_HK_FAILED));
     }
     const WCHAR *b = shot_backend();
@@ -391,14 +465,15 @@ static void status_text(Str *out)
 static void status_json(Str *out)
 {
     static const WCHAR *keys[HK_COUNT] = {NULL,      L"capture",     L"copy",   L"quick", L"pin",
-                                          L"toggle_pins", L"picker", L"record", L"ocr",   L"ocr_copy"};
+                                          L"toggle_pins", L"picker", L"record", L"ocr", L"ocr_copy", L"window"};
     str_addf(out, L"{\"running\":true,\"version\":\"%s\",\"pid\":%lu,\"backend\":\"%s\",\"capturing\":%s,\"pins\":%d,",
              SNIPLITE_VERSION, GetCurrentProcessId(), shot_backend(), ov_active() ? L"true" : L"false", pin_count());
     str_add(out, L"\"hotkeys\":{");
     for (int id = 1; id < HK_COUNT; id++)
         str_addf(out, L"%s\"%s\":{\"key\":\"%s\",\"ok\":%s}", id > 1 ? L"," : L"", keys[id], D.hk[id].text,
                  D.hk[id].ok ? L"true" : L"false");
-    str_addf(out, L"},\"hotkeys_released\":%s,\"last_capture\":", (D.aside || D.hk_disabled) ? L"true" : L"false");
+    str_addf(out, L"},\"hotkeys_released\":%s,\"last_capture\":",
+             D.aside || D.hk_disabled || D.hk_recording ? L"true" : L"false");
     OvTiming t;
     if (ov_last_timing(&t)) {
         const double v[] = {t.total, t.grab, t.windows, t.paint, t.focus};
@@ -512,6 +587,41 @@ static FARPROC kernelbase(const char *name)
     return k ? GetProcAddress(k, name) : NULL;
 }
 
+static uint32_t ui_color(int index)
+{
+    COLORREF c = GetSysColor(index);
+    return (uint32_t)GetRValue(c) << 16 | (uint32_t)GetGValue(c) << 8 | GetBValue(c);
+}
+
+static uint32_t ui_tint(uint32_t bg, uint32_t fg, unsigned weight)
+{
+    uint32_t c = 0;
+    for (unsigned s = 0; s < 24; s += 8)
+        c |= ((((bg >> s) & 255) * (16 - weight) + ((fg >> s) & 255) * weight) / 16) << s;
+    return c;
+}
+
+static const uint32_t *contrast_palette(void)
+{
+    HIGHCONTRASTW mode = {sizeof mode};
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof mode, &mode, 0) || !(mode.dwFlags & HCF_HIGHCONTRASTON))
+        return NULL;
+    static uint32_t palette[P_COUNT];
+    uint32_t bg = ui_color(COLOR_WINDOW), fg = ui_color(COLOR_WINDOWTEXT);
+    uint32_t accent = ui_color(COLOR_HOTLIGHT), disabled = ui_color(COLOR_GRAYTEXT);
+    bool dark = ((bg >> 16) + ((bg >> 8) & 255) + (bg & 255)) < 384;
+    palette[P_BG] = palette[P_TIP_BG] = bg;
+    palette[P_EDGE] = palette[P_TIP_EDGE] = palette[P_SWATCH] = fg;
+    palette[P_SEP] = palette[P_ICON_OFF] = disabled;
+    palette[P_ICON] = palette[P_ICON_ON] = palette[P_TIP_TEXT] = palette[P_NOTE] = palette[P_WARN] = fg;
+    palette[P_HOVER] = ui_tint(bg, fg, 2);
+    palette[P_DOWN] = palette[P_ON] = ui_tint(bg, fg, 4);
+    palette[P_OK] = palette[P_RING] = palette[P_ACCENT] = accent;
+    palette[P_HIDE] = dark ? 0 : 0xffffff;
+    palette[P_SHOWN] = fg;
+    return palette;
+}
+
 static void theme_apply(void)
 {
     typedef LSTATUS(WINAPI *PFN_RegGetValueW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
@@ -521,6 +631,11 @@ static void theme_apply(void)
         return;
     }
     KillTimer(D.hwnd, TIMER_THEME);
+    const uint32_t *contrast = contrast_palette();
+    if (contrast) {
+        ui_pal = contrast;
+        return;
+    }
     bool dark = D.cfg.theme == THEME_DARK;
     if (D.cfg.theme == THEME_AUTO) {
         if (!get)
@@ -533,8 +648,21 @@ static void theme_apply(void)
     ui_pal = dark ? kPalDark : kPalLight;
 }
 
-/* Apply settings. force_keys re-registers every hotkey (after the preferences window). */
-static void apply_config(const Config *in, bool force_keys)
+/* Let go of every changed shortcut first, so two actions can exchange keys. */
+static void hotkeys_configure(const Config *config)
+{
+    for (int id = 1; id < HK_COUNT; ++id)
+        if (config->mod[id] != D.hk[id].mod || config->vk[id] != D.hk[id].vk)
+            hotkey_release(id);
+    for (int id = 1; id < HK_COUNT; ++id)
+        hotkey_apply(id, config->mod[id], config->vk[id]);
+}
+
+static void update_toolbar_labels(const Config *cfg);
+bool picker_live;
+BYTE picker_feedback;
+static WCHAR picked_value[40];
+static void apply_config(const Config *in)
 {
     Config one;
     const Config *c = in;
@@ -546,11 +674,10 @@ static void apply_config(const Config *in, bool force_keys)
         c = &one;
     }
     O[OV_DETECT] = (uint8_t)c->detect;
+    picker_live = c->picker_live;
+    update_toolbar_labels(c);
     O[OV_HEX] = c->color_hex ? 1 : 0;
-    edge_ruler_set_color(c->cross_color);
-    for (int id = 1; id < HK_COUNT; id++)
-        if (force_keys || c->mod[id] != D.hk[id].mod || c->vk[id] != D.hk[id].vk || !D.hk[id].ok)
-            hotkey_apply(id, c->mod[id], c->vk[id]);
+    hotkeys_configure(c);
     pin_top_all(c->pin_top);
     if (c->gdi && gpu_enabled())
         gpu_stop();
@@ -573,6 +700,15 @@ static void apply_config(const Config *in, bool force_keys)
     tray_refresh_tip();
     theme_apply();
     watch_apply();
+}
+
+bool pin_default_top_set(bool on)
+{
+    if (!config_set_pin_top(on))
+        return false;
+    D.cfg.pin_top = on;
+    pin_top_all(on);
+    return true;
 }
 
 /* The picker toggles HEX / RGB with Shift: the choice goes into the file as the other settings changed
@@ -614,7 +750,7 @@ static void apply_start(const StartOpts *so)
         }
     if (so->backend)
         c.gdi = so->backend == 2;
-    apply_config(&c, false);
+    apply_config(&c);
 }
 
 /* ---- preferences window (separate short-lived process) -------------------------------- */
@@ -701,7 +837,8 @@ static void reload(void)
     Config c;
     config_load(&c);
     ocr_refresh(); /* the module may have been installed or removed there: its buttons and hotkeys follow */
-    apply_config(&c, true);
+    D.hk_recording = false;
+    apply_config(&c);
 }
 
 static void settings_done(void)
@@ -730,26 +867,33 @@ static int cmd_start(int argc, WCHAR **argv, bool json, Str *out)
 
 /* One capture opened by `capture` without --rect or --full, from then until it and what it began (a save dialog, a
  * long screenshot) are over: phase is CAP_NONE again then, the one thing to look at to know whether all is done. */
-enum { CAP_NONE, CAP_OPEN, CAP_CLOSED, CAP_LONG };
-static struct {
+enum { CAP_NONE, CAP_OPEN, CAP_CLOSED, CAP_LONG, CAP_LONG_EDIT };
+typedef struct {
     int phase;
     int how;                  /* END_*: what came of it so far */
     RECT r;                   /* the selection on the screen; empty when none was made */
     bool clip, pin, folder;   /* the outputs asked for in place of the copy: also out, a file or a folder */
     bool json;
-    bool saved, copied, pinned;
+    bool saved, copied, pinned, used_copy_destinations;
     WCHAR out[MAX_PATH * 2];
     WCHAR file[MAX_PATH * 2]; /* the file written, or that could not be */
     HWND waiter;              /* the reply window of `capture --wait` */
-} K;
+} Capture;
+static Capture K;
 
 static bool folder_file(WCHAR *path, POINT at);
-static void capture_end(int how, const uint32_t *px, int w, int h);
+static void capture_end(int how);
 
 static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, bool json, Str *out)
 {
     Shot sh;
     if (!shot_take_in(&sh, &sr)) { /* only the monitors that meet sr */
+        RECT bounds = {sh.vx, sh.vy, sh.vx + sh.vw, sh.vy + sh.vh};
+        RECT inside = rect_isect(sr, bounds);
+        if (sh.vw > 0 && sh.vh > 0 && rect_empty(&inside)) {
+            str_add(out, T(CAP_OUTSIDE));
+            return EXIT_USAGE;
+        }
         str_add(out, T(CAP_FAILED));
         return EXIT_FAIL;
     }
@@ -761,6 +905,11 @@ static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, b
         return EXIT_USAGE;
     }
     RECT cr = {r.left - sh.vx, r.top - sh.vy, r.right - sh.vx, r.bottom - sh.vy};
+    if (sh.gaps && !shot_region_ready(&sh, cr)) {
+        shot_free(&sh);
+        str_add(out, T(CAP_FAILED));
+        return EXIT_FAIL;
+    }
     int w = r.right - r.left, h = r.bottom - r.top;
     double grab = sh.grab_ms;
     Img im;
@@ -772,9 +921,13 @@ static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, b
     shot_copy(&sh, cr, im.px, w);
     shot_free(&sh);
     bool saved = false, copied = false, pinned = false;
-    if (path) /* a folder: the file's name is made for the middle of what was taken */
-        saved = (!folder || folder_file(path, (POINT){(r.left + r.right) / 2, (r.top + r.bottom) / 2})) &&
-                image_save(path, im.px, w, w, h);
+    if (path) { /* a folder: name the file for the middle of what was taken */
+        if (folder)
+            saved = folder_file(path, (POINT){(r.left + r.right) / 2, (r.top + r.bottom) / 2}) &&
+                    image_save_next_png(path, MAX_PATH * 2, im.px, w, w, h);
+        else
+            saved = image_save(path, im.px, w, w, h);
+    }
     if (clip)
         copied = clip_put_image(D.hwnd, im.px, w, w, h);
     if (pin)
@@ -807,14 +960,20 @@ static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, b
     return ok ? EXIT_OK : EXIT_FAIL;
 }
 
-static int cmd_capture(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str *out)
+static int cmd_capture(int argc, WCHAR **argv, const WCHAR *cwd, HWND reply, Str *out)
 {
     static const WCHAR *flags[] = {L"--json", L"--full", L"--clip", L"--pin", L"--wait", L"--once", NULL};
     static const WCHAR *opts[] = {L"--rect", L"--out", NULL};
     if (!args_valid(argc, argv, flags, opts, 0, out))
         return EXIT_USAGE;
-    const WCHAR *rect = opt_val(argc, argv, L"--rect"), *file = opt_val(argc, argv, L"--out");
-    bool full = opt_has(argc, argv, L"--full"), clip = opt_has(argc, argv, L"--clip"), pin = opt_has(argc, argv, L"--pin");
+    int rect_arg = capture_option_index(argc, argv, L"--rect"), out_arg = capture_option_index(argc, argv, L"--out");
+    const WCHAR *rect = rect_arg ? argv[rect_arg + 1] : NULL;
+    const WCHAR *file = out_arg ? argv[out_arg + 1] : NULL;
+    bool full = capture_option_index(argc, argv, L"--full") != 0;
+    bool clip = capture_option_index(argc, argv, L"--clip") != 0;
+    bool pin = capture_option_index(argc, argv, L"--pin") != 0;
+    bool json = capture_option_index(argc, argv, L"--json") != 0;
+    bool wait = reply && capture_option_index(argc, argv, L"--wait");
     WCHAR path[MAX_PATH * 2];
     bool folder = false;
     if (ov_active()) {
@@ -827,18 +986,20 @@ static int cmd_capture(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str 
             return EXIT_FAIL;
         }
         if (K.phase == CAP_CLOSED || K.phase == CAP_LONG) /* the one before is told first */
-            capture_end(K.how, NULL, 0, 0);
+            capture_end(K.how);
         memset(&K, 0, sizeof K);
         K.phase = CAP_OPEN;
+        K.waiter = wait ? reply : NULL;
         K.clip = clip, K.pin = pin, K.folder = folder, K.json = json;
         if (file)
             lstrcpyW(K.out, path);
         if (!ov_begin()) {
             K.phase = CAP_NONE;
+            K.waiter = NULL;
             str_add(out, T(CAP_CANNOT));
             return EXIT_FAIL;
         }
-        return opt_has(argc, argv, L"--wait") ? EXIT_PENDING : EXIT_OK;
+        return wait ? EXIT_PENDING : EXIT_OK;
     }
     RECT sr;
     if (rect) {
@@ -867,7 +1028,7 @@ static void open_capture(void)
     WCHAR *argv[1] = {L"capture"};
     Str out = {0};
     if (!ov_active())
-        cmd_capture(1, argv, L"", false, &out);
+        cmd_capture(1, argv, L"", NULL, &out);
     str_free(&out);
 }
 
@@ -909,7 +1070,7 @@ static int cmd_pin(int argc, WCHAR **argv, const WCHAR *cwd, bool json, Str *out
     return EXIT_OK;
 }
 
-static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, Str *out)
+static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, HWND reply, Str *out)
 {
     WCHAR *tmp[66];
     if (argc == 0 || argv[0][0] == L'-') { /* no command or bare options mean "start" */
@@ -920,12 +1081,12 @@ static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, Str *out)
         argv = tmp;
         argc = tc;
     }
-    bool json = opt_has(argc, argv, L"--json");
     const WCHAR *c = argv[0];
+    if (arg_eq(c, L"capture"))
+        return cmd_capture(argc, argv, cwd, reply, out);
+    bool json = opt_has(argc, argv, L"--json");
     if (arg_eq(c, L"start"))
         return cmd_start(argc, argv, json, out);
-    if (arg_eq(c, L"capture"))
-        return cmd_capture(argc, argv, cwd, json, out);
     if (arg_eq(c, L"pin"))
         return cmd_pin(argc, argv, cwd, json, out);
     if (arg_eq(c, L"pick")) { /* the color picker: the capture overlay without a selection */
@@ -938,34 +1099,6 @@ static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, Str *out)
             return EXIT_FAIL;
         }
         if (!ov_begin_pick()) {
-            str_add(out, T(CAP_CANNOT));
-            return EXIT_FAIL;
-        }
-        return EXIT_OK;
-    }
-    if (arg_eq(c, L"ruler")) { /* the screen ruler: the capture overlay without a selection */
-        static const WCHAR *flags[] = {L"--json", L"--edge", L"--hide", L"--cross", L"--cross-hide", NULL};
-        static const WCHAR *opts[] = {NULL};
-        if (!args_valid(argc, argv, flags, opts, 0, out))
-            return EXIT_USAGE;
-        if (opt_has(argc, argv, L"--cross") || opt_has(argc, argv, L"--cross-hide")) {
-            edge_ruler_cross_set(!opt_has(argc, argv, L"--cross-hide"));
-            return EXIT_OK;
-        }
-        if (opt_has(argc, argv, L"--edge") || opt_has(argc, argv, L"--hide")) {
-            if (opt_has(argc, argv, L"--hide"))
-                edge_ruler_hide();
-            else if (!edge_ruler_show()) {
-                str_add(out, T(CAP_CANNOT));
-                return EXIT_FAIL;
-            }
-            return EXIT_OK;
-        }
-        if (ov_active()) {
-            str_add(out, T(CAPTURING));
-            return EXIT_FAIL;
-        }
-        if (!ov_begin_ruler()) {
             str_add(out, T(CAP_CANNOT));
             return EXIT_FAIL;
         }
@@ -985,8 +1118,11 @@ static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, Str *out)
         return EXIT_OK;
     }
     if (arg_eq(c, L"_hotkeys")) { /* a hotkey field is recording: let the keys through */
+        if (argc != 2 || !arg_eq(argv[1], L"off"))
+            return EXIT_USAGE;
+        D.hk_recording = true;
         for (int id = 1; id < HK_COUNT; id++)
-            UnregisterHotKey(D.hwnd, id);
+            hotkey_apply(id, D.hk[id].mod, D.hk[id].vk);
         return EXIT_OK;
     }
     if (arg_eq(c, L"_reload") || arg_eq(c, L"_hkstate")) {
@@ -1014,7 +1150,8 @@ static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, Str *out)
     /* sniplite was started while it runs (_again), or `settings`; `settings update`, `settings ocr`,
      * `settings about`: on that tab */
     if (arg_eq(c, L"_again") || arg_eq(c, L"settings")) {
-        static const WCHAR *pages[] = {L"update", L"ocr", L"about", L"hotkeys"};
+        static const WCHAR *pages[] = {L"general", L"capture", L"hotkeys", L"advanced", L"update",
+                                       L"ocr",     L"about",   L"record",  L"pin",      L"picker"};
         const WCHAR *page = NULL;
         for (int i = 0; argc > 1 && i < COUNTOF(pages); i++)
             if (arg_eq(argv[1], pages[i]))
@@ -1037,28 +1174,32 @@ static int cmd_run(int argc, WCHAR **argv, const WCHAR *cwd, Str *out)
 
 static LRESULT ipc_handle(HWND h, HWND reply, const COPYDATASTRUCT *cd)
 {
-    if (!cd || cd->dwData != IPC_REQ || cd->cbData < sizeof(WCHAR) || cd->cbData > 256 * 1024)
+    if (!cd || cd->dwData != IPC_REQ || !cd->lpData || cd->cbData < sizeof(WCHAR) ||
+        cd->cbData > IPC_MAX_BYTES || cd->cbData % sizeof(WCHAR))
         return 0;
-    int n = (int)(cd->cbData / sizeof(WCHAR));
-    WCHAR *buf = mem_alloc(((size_t)n + 1) * sizeof(WCHAR));
+    int n = (int)(cd->cbData / sizeof(WCHAR)) - 1;
+    const WCHAR *request = cd->lpData;
+    if (request[n] || (int)wcslen(request) != n)
+        return 0;
+    WCHAR *buf = mem_alloc(cd->cbData);
     if (!buf)
         return 0;
-    memcpy(buf, cd->lpData, (size_t)n * sizeof(WCHAR));
-    buf[n] = 0;
-    WCHAR *parts[64];
+    memcpy(buf, request, cd->cbData);
+    WCHAR *parts[IPC_MAX_ARGS + 1];
     int np = 0;
     parts[np++] = buf;
     for (WCHAR *p = buf; *p; p++)
         if (*p == IPC_SEP) {
             *p = 0;
-            if (np < COUNTOF(parts))
-                parts[np++] = p + 1;
+            if (np == COUNTOF(parts)) {
+                mem_free(buf);
+                return 0;
+            }
+            parts[np++] = p + 1;
         }
     Str out = {0};
-    int code = cmd_run(np - 1, parts + 1, parts[0], &out);
-    if (code == EXIT_PENDING) { /* `capture --wait`: told when the capture is over (capture_end) */
-        K.waiter = reply;
-    } else if (reply && IsWindow(reply)) {
+    int code = cmd_run(np - 1, parts + 1, parts[0], reply, &out);
+    if (code != EXIT_PENDING && reply && IsWindow(reply)) {
         COPYDATASTRUCT rc = {IPC_REPLY, (DWORD)((out.n + 1) * sizeof(WCHAR)), out.p ? out.p : (WCHAR *)L""};
         SendMessageTimeoutW(reply, WM_COPYDATA, (WPARAM)h, (LPARAM)&rc, SMTO_ABORTIFHUNG, 5000, NULL);
     }
@@ -1133,13 +1274,27 @@ static int file_name(WCHAR *out, POINT at)
     return name_format(D.cfg.name, &now, D.cfg.app_name ? app_at(at, path, D.cfg.app_title ? title : NULL) : NULL, out);
 }
 
-/* A folder of the user's (CSIDL_*), through shell32, which is loaded for it */
+/* Load this only for actions that need a user folder. Quick save and recording
+ * helpers can ask from different threads. */
+typedef HRESULT(WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
+static PFN_SHGetFolderPathW get_shell_folder;
+
+static BOOL CALLBACK init_shell_folder(PINIT_ONCE once, void *parameter, void **context)
+{
+    (void)once;
+    (void)parameter;
+    (void)context;
+    HMODULE sh = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (sh)
+        get_shell_folder = (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW");
+    return TRUE;
+}
+
 static bool shell_folder(int csidl, WCHAR *dir)
 {
-    typedef HRESULT(WINAPI *PFN_SHGetFolderPathW)(HWND, int, HANDLE, DWORD, LPWSTR);
-    HMODULE sh = LoadLibraryW(L"shell32.dll");
-    PFN_SHGetFolderPathW get = sh ? (PFN_SHGetFolderPathW)(void *)GetProcAddress(sh, "SHGetFolderPathW") : NULL;
-    return get && SUCCEEDED(get(NULL, csidl, NULL, 0, dir));
+    static INIT_ONCE init = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&init, init_shell_folder, NULL, NULL);
+    return get_shell_folder && SUCCEEDED(get_shell_folder(NULL, csidl, NULL, 0, dir));
 }
 
 /* ---- the save dialog, in a process of its own (image.S) ---- */
@@ -1203,13 +1358,21 @@ typedef struct {
     WCHAR dir[MAX_PATH];  /* the folder from the settings, or empty: the desktop */
 } Quick;
 #define QUICK_PX 4096
+_Static_assert(sizeof(Quick) < QUICK_PX, "quick screenshot header fits in the first page");
+
+static size_t quick_bytes(int w, int h)
+{
+    return w > 0 && h > 0 && (int64_t)w * h <= (1 << 28) ? QUICK_PX + (size_t)w * h * 4 : 0;
+}
 
 /* The mapping for a picture w by h and the event "its pixels are in it", both for the helper to
  * inherit. Returns the mapping's view with all but the pixels filled in; NULL: no memory. mid: the
  * point of the screen whose window may name the file. */
 static Quick *quick_open(int w, int h, POINT at, POINT mid, HANDLE give[2])
 {
-    uint64_t bytes = QUICK_PX + (uint64_t)w * h * 4;
+    uint64_t bytes = quick_bytes(w, h);
+    if (!bytes)
+        return NULL;
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     give[0] = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, (DWORD)(bytes >> 32), (DWORD)bytes, NULL);
     give[1] = CreateEventW(&sa, TRUE, FALSE, NULL);
@@ -1312,7 +1475,7 @@ static DWORD WINAPI quick_run(void *run)
  * longer, and a folder can be slow: all that, and the notice, is the helper's. The
  * mapping is made, the helper started and the mapping's pages touched before the
  * screen is read, while the capture waits for the GPU. */
-static void quick_capture(void)
+static void quick_capture(bool window_only)
 {
     POINT at = {0, 0};
     MONITORINFO mi = {sizeof mi};
@@ -1320,16 +1483,36 @@ static void quick_capture(void)
     if (ov_active() || D.asking)
         return;
     GetCursorPos(&at);
-    if (!GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi)) {
-        MessageBeep(MB_ICONWARNING);
-        return;
+    RECT area;
+    if (window_only) {
+        HWND front = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        DWORD cloaked = 0, pid = 0;
+        WCHAR cls[32] = L"";
+        if (front)
+            GetClassNameW(front, cls, COUNTOF(cls));
+        if (!front || !IsWindowVisible(front) || IsIconic(front) ||
+            !GetWindowThreadProcessId(front, &pid) || pid == GetCurrentProcessId() ||
+            !lstrcmpW(cls, L"Progman") || !lstrcmpW(cls, L"WorkerW") || !lstrcmpW(cls, L"Shell_TrayWnd") ||
+            (SUCCEEDED(DwmGetWindowAttribute(front, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) ||
+            (FAILED(DwmGetWindowAttribute(front, DWMWA_EXTENDED_FRAME_BOUNDS, &area, sizeof area)) &&
+             !GetWindowRect(front, &area))) {
+            MessageBeep(MB_ICONWARNING);
+            return;
+        }
+    } else {
+        if (!GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi)) {
+            MessageBeep(MB_ICONWARNING);
+            return;
+        }
+        area = mi.rcMonitor;
     }
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     RECT vs = {vx, vy, vx + GetSystemMetrics(SM_CXVIRTUALSCREEN), vy + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
-    RECT r = rect_isect(mi.rcMonitor, vs);
+    RECT r = rect_isect(area, vs);
     int w = r.right - r.left, h = r.bottom - r.top;
     QuickRun *k = w > 0 && h > 0 ? mem_alloc(sizeof *k) : NULL;
-    Quick *q = k ? quick_open(w, h, at, at, k->give) : NULL; /* the window under the mouse names it */
+    POINT mid = window_only ? (POINT){r.left + w / 2, r.top + h / 2} : at;
+    Quick *q = k ? quick_open(w, h, at, mid, k->give) : NULL;
     HANDLE th = NULL, tt[2] = {NULL, NULL};
     bool ok = false;
     if (q) {
@@ -1338,20 +1521,25 @@ static void quick_capture(void)
     }
     if (th) { /* from here on the view and the handles are quick_run's once the event is set */
         uint8_t *px = (uint8_t *)q + QUICK_PX;
-        size_t half = (size_t)w * h * 2;
-        Touch t[2] = {{px, half}, {px + half, half}};
-        for (int i = 0; i < 2; i++)
+        size_t bytes = (size_t)w * h * 4;
+        /* A worker can cover a small window while its frame comes in. Two
+         * help the larger maps without adding thread setup to tiny regions. */
+        int touches = bytes >= (8u << 20) ? 2 : bytes >= (128u << 10) ? 1 : 0;
+        size_t split = touches == 2 ? (bytes / 2) & ~(size_t)(QUICK_PX - 1) : bytes;
+        Touch t[2] = {{px, split}, {px + split, bytes - split}};
+        for (int i = 0; i < touches; i++)
             tt[i] = CreateThread(NULL, 0, quick_touch, &t[i], 0, NULL);
         ok = shot_take_in(&sh, &r); /* only this monitor */
-        if (ok) { /* the screen as it is now, should it have changed meanwhile: whatever no monitor covers stays black */
+        if (ok) {
             OffsetRect(&r, -sh.vx, -sh.vy);
-            if (!quick_stream(&sh, r, px))
+            ok = !sh.gaps || shot_region_ready(&sh, r);
+            if (ok && !quick_stream(&sh, r, px))
                 shot_copy(&sh, r, (uint32_t *)px, w);
             shot_free(&sh);
-        } else {
-            q->w = 0; /* the helper writes nothing */
         }
-        for (int i = 0; i < 2; i++)
+        if (!ok)
+            q->w = 0; /* the helper writes nothing */
+        for (int i = 0; i < touches; i++)
             if (tt[i]) {
                 WaitForSingleObject(tt[i], INFINITE); /* done long ago as a rule; the view is theirs until then */
                 CloseHandle(tt[i]);
@@ -1421,6 +1609,71 @@ void also_save(const uint32_t *px, int w, int h, int x, int y)
     also_failed();
 }
 
+/* Create missing parents without treating a drive or a network share as a folder to create. */
+static bool ensure_folder(WCHAR *path, int cap)
+{
+    if (!*path)
+        return false;
+    WCHAR full[MAX_PATH * 2];
+    DWORD length = 0;
+    if (!(path_slash(path[0]) && path_slash(path[1])) && !(path[1] == L':' && path_slash(path[2]))) {
+        length = GetFullPathNameW(path, COUNTOF(full), full, NULL);
+        if (!length || length >= COUNTOF(full) || length >= (DWORD)cap)
+            return false;
+        memcpy(path, full, (length + 1) * sizeof(WCHAR));
+    }
+    DWORD a = GetFileAttributesW(path);
+    if (a != INVALID_FILE_ATTRIBUTES)
+        return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    DWORD error = GetLastError();
+    if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND && error != ERROR_BAD_NETPATH)
+        return false;
+
+    if (!length)
+        length = GetFullPathNameW(path, COUNTOF(full), full, NULL);
+    if (!length || length >= COUNTOF(full))
+        return false;
+    size_t root = path_root(full, length);
+    if (!root && length > 12 && wcsncmp(full, L"\\\\?\\", 4) == 0 &&
+        CompareStringOrdinal(full + 4, 7, L"Volume{", 7, TRUE) == CSTR_EQUAL) {
+        WCHAR *end = wcschr(full + 11, L'}');
+        if (end && path_slash(end[1]))
+            root = (size_t)(end + 1 - full);
+    }
+    if (!root)
+        return false;
+    WCHAR *part = full + root;
+    while (path_slash(*part))
+        part++;
+    if (!*part) { /* GetFileAttributes may fail on a share root. */
+        HANDLE h = CreateFileW(full, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (h == INVALID_HANDLE_VALUE)
+            return false;
+        BY_HANDLE_FILE_INFORMATION info;
+        bool ok = GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+        CloseHandle(h);
+        return ok;
+    }
+    while (*part) {
+        while (*part && !path_slash(*part))
+            part++;
+        WCHAR next = *part;
+        *part = 0;
+        bool ok = CreateDirectoryW(full, NULL) != FALSE;
+        if (!ok) { /* It may have been created by another save. */
+            a = GetFileAttributesW(full);
+            ok = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+        }
+        *part = next;
+        if (!ok)
+            return false;
+        while (path_slash(*part))
+            part++;
+    }
+    return true;
+}
+
 /* The helper: write the file under its name, and say so in the corner (when quiet, only a failure). */
 static int quick_save(const WCHAR *arg)
 {
@@ -1428,35 +1681,34 @@ static int quick_save(const WCHAR *arg)
     if (!parse_ints(arg, v, 2))
         return EXIT_USAGE;
     HANDLE map = (HANDLE)(INT_PTR)v[0], ready = (HANDLE)(INT_PTR)v[1];
-    const Quick *q = WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0 ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
-    if (!q || q->w <= 0) /* no pixels: the capture failed, and said so */
+    const Quick *header = WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0 ?
+                          MapViewOfFile(map, FILE_MAP_READ, 0, 0, QUICK_PX) : NULL;
+    CloseHandle(ready);
+    Quick q = {0};
+    if (header) {
+        q = *header;
+        UnmapViewOfFile(header);
+    }
+    size_t bytes = quick_bytes(q.w, q.h);
+    const uint8_t *view = bytes ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, bytes) : NULL;
+    CloseHandle(map);
+    if (!view) /* no pixels: the capture failed, or the mapping is incomplete */
         return EXIT_FAIL;
-    WCHAR dir[MAX_PATH], path[MAX_PATH + 80] = L"";
-    lstrcpynW(dir, q->dir, MAX_PATH);
+    q.name[COUNTOF(q.name) - 1] = 0;
+    q.dir[COUNTOF(q.dir) - 1] = 0;
+    WCHAR dir[MAX_PATH * 2], path[MAX_PATH * 2 + 80] = L"";
+    lstrcpyW(dir, q.dir);
     bool ok = dir[0] || shell_folder(CSIDL_DESKTOPDIRECTORY, dir);
     if (ok) {
-        CreateDirectoryW(dir, NULL); /* a chosen folder that is gone comes back */
-        int n = wsprintfW(path, L"%s\\%s", dir, q->name);
-        lstrcpyW(path + n, L".png"); /* named like one saved by hand; a second one in the same second gets a number */
-        HANDLE f = INVALID_HANDLE_VALUE;
-        for (int k = 2; k < 100; k++) { /* CREATE_NEW: two helpers at once never take the same name */
-            f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (f != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
-                break;
-            wsprintfW(path + n, L"_%d.png", k);
-        }
-        ok = f != INVALID_HANDLE_VALUE;
-        if (ok) {
-            CloseHandle(f);
-            ok = image_save(path, (const uint32_t *)((const uint8_t *)q + QUICK_PX), q->w, q->w, q->h);
-            if (!ok)
-                DeleteFileW(path);
-        }
+        ok = ensure_folder(dir, COUNTOF(dir));
+        int n = lstrlenW(dir);
+        wsprintfW(path, L"%s%s%s.png", dir, n && path_slash(dir[n - 1]) ? L"" : L"\\", q.name);
+        ok = ok && image_save_next_png(path, COUNTOF(path), (const uint32_t *)(view + QUICK_PX),
+                                      q.w, q.w, q.h);
     }
-    if (!ok || !q->quiet)
-        notice_corner(ok ? T(QUICK_SAVED) : T(OV_SAVE_FAILED), path, q->at, ok ? 2000 : 4000);
-    UnmapViewOfFile(q);
-    CloseHandle(map);
+    if (!ok || !q.quiet)
+        notice_corner(ok ? T(QUICK_SAVED) : T(OV_SAVE_FAILED), path, q.at, ok ? 2000 : 4000);
+    UnmapViewOfFile(view);
     notice_wait();
     return ok ? EXIT_OK : EXIT_FAIL;
 }
@@ -1464,100 +1716,87 @@ static int quick_save(const WCHAR *arg)
 /* ---- the end of a capture of `capture` ------------------------------------------------------ */
 
 /* A capture's file in the folder path (made when it is not there, with the folders above it): path becomes the file,
- * named as the settings say, with ".png"; one of the same name gets a number, as a quick capture's does. at: the
+ * named as the settings say, with ".png". The writer claims a free name when it publishes. at: the
  * middle of the capture on the screen. False when the name does not fit in MAX_PATH * 2 characters. */
 static bool folder_file(WCHAR *path, POINT at)
 {
+    if (!ensure_folder(path, MAX_PATH * 2))
+        return false;
     WCHAR name[NAME_CAP];
     int n = lstrlenW(path);
-    if (n && path[n - 1] == L'\\')
-        path[--n] = 0;
-    for (WCHAR *p = path + 1; p <= path + n; p++) /* each folder in turn, the last one too */
-        if (*p == L'\\' || !*p) {
-            WCHAR c = *p;
-            *p = 0;
-            CreateDirectoryW(path, NULL);
-            *p = c;
-        }
+    bool slash = n && path_slash(path[n - 1]);
     int k = file_name(name, at);
-    if (n + k + 9 > MAX_PATH * 2) /* the backslash, the name, "_99.png" and the 0 */
+    if (n + k + (slash ? 8 : 9) > MAX_PATH * 2)
         return false;
-    n += wsprintfW(path + n, L"\\%s", name);
+    n += wsprintfW(path + n, slash ? L"%s" : L"\\%s", name);
     lstrcpyW(path + n, L".png");
-    for (int i = 2; i < 100 && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES; i++)
-        wsprintfW(path + n, L"_%d.png", i);
     return true;
 }
 
 /* Did `capture` ask for outputs in place of the copy? */
-static bool capture_asked(void) { return K.out[0] || K.clip || K.pin; }
+static bool capture_asked(const Capture *capture) { return capture->out[0] || capture->clip || capture->pin; }
 
-/* The one place where a capture of `capture` ends, once it is off the screen: how (END_*), with the picture when it
- * was confirmed the way that copies (px, w by h). What was asked for comes out in place of the copy, and the caller
- * of `capture --wait` is told what came out. */
-static void capture_end(int how, const uint32_t *px, int w, int h)
+/* Tell the waiting caller what came out after the overlay or long screenshot has closed. */
+static void capture_end(int how)
 {
     static const WCHAR *const kHow[] = {L"cancel", L"copy", L"pin", L"save", L"text", L"long"};
     if (K.phase == CAP_NONE)
         return;
+    Capture result = K;
     K.phase = CAP_NONE;
-    K.how = how;
-    bool asked = how == END_COPY && capture_asked();
-    if (asked && px) {
-        Img im;
-        if (K.out[0]) {
-            lstrcpyW(K.file, K.out);
-            K.saved = (!K.folder || folder_file(K.file, (POINT){(K.r.left + K.r.right) / 2, (K.r.top + K.r.bottom) / 2})) &&
-                      image_save(K.file, px, w, w, h);
-        }
-        if (K.clip)
-            K.copied = clip_put_image(D.hwnd, px, w, w, h);
-        if (K.pin && img_create(&im, w, h)) {
-            memcpy(im.px, px, (size_t)w * h * 4);
-            K.pinned = pin_add(&im, K.r.left, K.r.top, false);
-        }
-    }
-    if (!K.waiter)
+    K.waiter = NULL;
+    bool asked = result.used_copy_destinations;
+    if (!result.waiter)
         return;
     /* what had to come out did: each output asked for, else what the button used gives */
-    bool file = asked ? K.out[0] != 0 : how == END_SAVE, clip = asked ? K.clip : how == END_COPY, pin = asked ? K.pin : how == END_PIN;
-    bool ok = (!file || K.saved) && (!clip || K.copied) && (!pin || K.pinned);
-    int code = how == END_CANCEL || (how == END_LONG && !K.saved && !K.copied && !K.pinned) ? EXIT_CANCELLED
+    bool file = asked ? result.out[0] != 0 : how == END_SAVE;
+    bool clip = asked ? result.clip : how == END_COPY, pin = asked ? result.pin : how == END_PIN;
+    bool ok = (!file || result.saved) && (!clip || result.copied) && (!pin || result.pinned);
+    int code = how == END_CANCEL || (how == END_LONG && !result.saved && !result.copied && !result.pinned) ? EXIT_CANCELLED
                : ok ? EXIT_OK : EXIT_FAIL;
-    int rw = K.r.right - K.r.left, rh = K.r.bottom - K.r.top;
+    int rw = result.r.right - result.r.left, rh = result.r.bottom - result.r.top;
     WCHAR c = (WCHAR)(L'0' + code);
-    Str s = {0};
-    str_addn(&s, &c, 1);
-    if (K.json) {
+    /* Even with every UTF-16 unit of the path escaped, the reply fits this
+     * buffer. Finish the request with an error if the allocation fails. */
+    int cap = 512 + lstrlenW(result.file) * (result.json ? 6 : 1);
+    Str s = {mem_alloc((size_t)cap * sizeof(WCHAR)), 0, cap};
+    WCHAR unavailable[96];
+    if (!s.p) {
+        unavailable[0] = L'0' + EXIT_FAIL;
+        lstrcpynW(unavailable + 1, result.json ? L"{\"ok\":false}\n" : T(NO_MEMORY), COUNTOF(unavailable) - 1);
+    } else {
+        str_addn(&s, &c, 1);
+    }
+    if (s.p && result.json) {
         str_addf(&s, L"{\"ok\":%s,\"action\":\"%s\",\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"file\":",
-                 code == EXIT_OK ? L"true" : L"false", kHow[how], (int)K.r.left, (int)K.r.top, rw, rh);
-        if (K.file[0])
-            str_add_json(&s, K.file);
+                 code == EXIT_OK ? L"true" : L"false", kHow[how], (int)result.r.left, (int)result.r.top, rw, rh);
+        if (result.file[0])
+            str_add_json(&s, result.file);
         else
             str_add(&s, L"null");
-        str_addf(&s, L",\"saved\":%s,\"clipboard\":%s,\"pinned\":%s}\n", K.saved ? L"true" : L"false",
-                 K.copied ? L"true" : L"false", K.pinned ? L"true" : L"false");
-    } else if (how == END_CANCEL) {
+        str_addf(&s, L",\"saved\":%s,\"clipboard\":%s,\"pinned\":%s}\n", result.saved ? L"true" : L"false",
+                 result.copied ? L"true" : L"false", result.pinned ? L"true" : L"false");
+    } else if (s.p && how == END_CANCEL) {
         str_add(&s, T(CAP_CANCELLED));
-    } else {
+    } else if (s.p) {
         if (how == END_LONG)
             str_add(&s, T(CAP_LONG));
         else
             str_addf(&s, T(CAP_SEL), rw, rh);
         if (how == END_TEXT)
             str_add(&s, T(CAP_TEXT));
-        if (K.file[0])
-            str_addf(&s, K.saved ? T(SAVED) : T(SAVE_FAILED), K.file);
-        if (clip || K.copied)
-            str_add(&s, K.copied ? T(COPIED) : T(COPY_FAILED));
-        if (pin || K.pinned)
-            str_add(&s, K.pinned ? T(PINNED) : T(PIN_FAILED));
+        if (result.file[0])
+            str_addf(&s, result.saved ? T(SAVED) : T(SAVE_FAILED), result.file);
+        if (clip || result.copied)
+            str_add(&s, result.copied ? T(COPIED) : T(COPY_FAILED));
+        if (pin || result.pinned)
+            str_add(&s, result.pinned ? T(PINNED) : T(PIN_FAILED));
     }
-    COPYDATASTRUCT cd = {IPC_DONE, (DWORD)((s.n + 1) * sizeof(WCHAR)), s.p};
+    WCHAR *reply = s.p ? s.p : unavailable;
+    COPYDATASTRUCT cd = {IPC_DONE, (DWORD)((lstrlenW(reply) + 1) * sizeof(WCHAR)), reply};
     /* a caller that is gone (Ctrl+C, its window closed) fails at once, one that hangs is not waited for long */
-    if (s.p && IsWindow(K.waiter))
-        SendMessageTimeoutW(K.waiter, WM_COPYDATA, (WPARAM)D.hwnd, (LPARAM)&cd, SMTO_ABORTIFHUNG, 1000, NULL);
-    K.waiter = NULL;
+    if (IsWindow(result.waiter))
+        SendMessageTimeoutW(result.waiter, WM_COPYDATA, (WPARAM)D.hwnd, (LPARAM)&cd, SMTO_ABORTIFHUNG, 1000, NULL);
     str_free(&s);
 }
 
@@ -1565,12 +1804,19 @@ void capture_note(int how, const WCHAR *file, bool ok)
 {
     if (K.phase == CAP_NONE)
         return;
+    if (how == END_LONG_EDIT) {
+        if (K.phase == CAP_LONG)
+            K.phase = CAP_LONG_EDIT;
+        return;
+    }
     if (how == END_LONG_DONE) {
         if (K.phase == CAP_LONG)
-            capture_end(END_LONG, NULL, 0, 0);
+            capture_end(END_LONG);
         once_check();
         return;
     }
+    if (K.phase == CAP_LONG && image_editing && how < END_LONG)
+        return; /* an independent pin editor is not an output of the scrolling capture */
     if (how == END_LONG)
         K.phase = CAP_LONG;
     if (K.how != END_LONG) /* what a long screenshot gives is told with it */
@@ -1585,50 +1831,111 @@ void capture_note(int how, const WCHAR *file, bool ok)
     }
 }
 
-/* ov_cancel, while the selection is still there. The end is told from the message loop, so the copy or the pin the
- * same message goes on to make is part of it; a long screenshot tells its own end. */
-void capture_closing(void)
+static RECT capture_selection(void)
 {
     const Shot *sh = (const Shot *)(O + OV_SHOT);
     const RECT *sel = (const RECT *)(O + OV_SEL);
-    if (K.phase != CAP_OPEN && K.phase != CAP_LONG)
-        return;
-    SetRectEmpty(&K.r);
     if (*(int32_t *)(O + OV_PHASE) == PH_EDIT)
-        SetRect(&K.r, sh->vx + sel->left, sh->vy + sel->top, sh->vx + sel->right, sh->vy + sel->bottom);
-    if (K.phase == CAP_OPEN) {
-        K.phase = CAP_CLOSED;
-        PostMessageW(D.hwnd, WM_APP_CAPTURE_END, 0, 0);
+        return (RECT){sh->vx + sel->left, sh->vy + sel->top, sh->vx + sel->right, sh->vy + sel->bottom};
+    return (RECT){0};
+}
+
+/* ov_cancel, while the selection is still there. A long screenshot tells its own end. */
+void capture_closing(void)
+{
+    if (K.phase == CAP_LONG && !image_editing) {
+        K.r = capture_selection();
+        return;
+    }
+    if (K.phase != CAP_OPEN && K.phase != CAP_LONG_EDIT)
+        return;
+    if (K.phase == CAP_OPEN)
+        K.r = capture_selection();
+    K.phase = CAP_CLOSED;
+    PostMessageW(D.hwnd, WM_APP_CAPTURE_END, 0, 0);
+}
+
+void capture_image_size(int w, int h)
+{
+    if (K.phase == CAP_LONG_EDIT || (K.phase == CAP_LONG && !image_editing)) {
+        K.r.right = K.r.left + w;
+        K.r.bottom = K.r.top + h;
     }
 }
 
-bool capture_copy(HWND owner, const uint32_t *px, int stride, int w, int h)
+static bool capture_requested(HWND owner, const uint32_t *px, int stride, int w, int h)
 {
-    if (K.phase == CAP_OPEN && capture_asked())
-        return true; /* capture_end, once the capture is gone */
+    RECT r = K.phase == CAP_OPEN ? capture_selection() : K.r;
+    POINT at = {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+    if (K.out[0]) {
+        lstrcpyW(K.file, K.out);
+        K.saved = K.folder ? folder_file(K.file, at) &&
+                                 image_save_next_png(K.file, COUNTOF(K.file), px, stride, w, h)
+                           : image_save(K.file, px, stride, w, h);
+    }
+    if (K.clip)
+        K.copied = clip_put_image(owner, px, stride, w, h);
+    Img im;
+    if (K.pin && img_create(&im, w, h)) {
+        for (int y = 0; y < h; y++)
+            memcpy(im.px + (size_t)y * w, px + (size_t)y * stride, (size_t)w * sizeof(*px));
+        K.pinned = pin_add(&im, r.left, r.top, false);
+    }
+    /* Keep the selection for a retry if every destination failed. A partial
+     * success closes it and reports the outcome of each destination to the caller. */
+    if (K.saved || K.copied || K.pinned) {
+        capture_image_size(w, h);
+        if (K.how != END_LONG)
+            K.how = END_COPY;
+        K.used_copy_destinations = true;
+        return true;
+    }
+    if (K.out[0])
+        notice_corner(T(OV_SAVE_FAILED), K.file, at, 4000);
+    K.file[0] = 0;
+    return false;
+}
+
+CaptureCopy capture_copy(HWND owner, const uint32_t *px, int stride, int w, int h)
+{
+    bool owns_output = K.phase == CAP_OPEN || K.phase == CAP_LONG_EDIT || (K.phase == CAP_LONG && !image_editing);
+    if (owns_output && capture_asked(&K))
+        return capture_requested(owner, px, stride, w, h) ? COPY_EXPLICIT : COPY_NO_OUTPUT;
     bool ok = clip_put_image(owner, px, stride, w, h);
-    capture_note(END_COPY, NULL, ok);
-    return ok;
+    if (ok) {
+        capture_image_size(w, h);
+        capture_note(END_COPY, NULL, true);
+    }
+    return ok ? COPY_DEFAULT : COPY_NO_OUTPUT;
 }
 
 void capture_copied(const uint32_t *px, int w, int h, int x, int y)
 {
-    if (K.phase != CAP_CLOSED || !capture_asked())
+    bool asked = K.phase == CAP_CLOSED && K.used_copy_destinations;
+    if (K.phase == CAP_CLOSED)
+        capture_end(K.how == END_LONG ? END_LONG : END_COPY);
+    if (!asked)
         also_save(px, w, h, x, y);
-    capture_end(END_COPY, px, w, h);
 }
 
 bool capture_pin(Img *img, int x, int y, bool at_cursor)
 {
+    int w = img->w, h = img->h;
     bool ok = pin_add(img, x, y, at_cursor);
-    capture_note(END_PIN, NULL, ok);
+    if (ok) {
+        capture_image_size(w, h);
+        capture_note(END_PIN, NULL, true);
+    }
     return ok;
 }
 
 bool capture_saved(const WCHAR *path, const uint32_t *px, int stride, int w, int h)
 {
     bool ok = image_save(path, px, stride, w, h);
-    capture_note(END_SAVE, path, ok);
+    if (ok) {
+        capture_image_size(w, h);
+        capture_note(END_SAVE, path, true);
+    }
     return ok;
 }
 
@@ -1644,6 +1951,7 @@ static void once_check(void)
 }
 
 static volatile LONG g_rec_busy; /* a recording is starting or running: its helper process, until it ends */
+static HANDLE g_rec_cancel; /* signaled when the daemon exits during a recording */
 
 /* Is anything left? */
 static bool once_busy(void)
@@ -1668,44 +1976,43 @@ static bool from_startup(void)
     return false;
 }
 
-/* ---- recording: the selection, into an MP4 through a helper ---------------------------------- */
+/* ---- recording: the selection, encoded through a helper ---------------------------------- */
 
 /* What the thread that starts the recorder is given. The name and the folder come from the
  * window thread, so that the settings are read where they are changed. */
 typedef struct {
     int x, y, w, h;
     POINT at;
+    HANDLE stop;
     WCHAR name[NAME_CAP];
     WCHAR dir[MAX_PATH];
+    int format;
 } RecStart;
 
 /* What that thread tells the window thread when the helper has ended. */
 typedef struct {
     int code;
     POINT at;
-    WCHAR path[2 * MAX_PATH];
+    RecOutput output;
 } RecDone;
 
 /* The file's path: as the settings say, on the desktop when they say nothing; a second
- * recording in the same second gets a number. The folder is made when it is gone. */
+ * recording with the same name gets a number when the helper publishes it. */
 static bool rec_path(const RecStart *rs, WCHAR *path, int cap)
 {
-    WCHAR dir[MAX_PATH];
+    WCHAR dir[MAX_PATH * 2];
     if (rs->dir[0])
         lstrcpynW(dir, rs->dir, COUNTOF(dir));
     else if (!shell_folder(CSIDL_DESKTOPDIRECTORY, dir))
         return false;
-    CreateDirectoryW(dir, NULL);
-    int n = wsprintfW(path, L"%s\\%s", dir, rs->name);
-    if (n <= 0 || n + 10 >= cap)
+    if (!ensure_folder(dir, COUNTOF(dir)))
         return false;
-    lstrcpynW(path + n, L".mp4", cap - n);
-    for (int k = 2; k < 100; k++) {
-        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
-            return true;
-        wsprintfW(path + n, L"_%d.mp4", k);
-    }
-    return false;
+    int n = lstrlenW(dir), name = lstrlenW(rs->name);
+    bool slash = n && path_slash(dir[n - 1]);
+    if (n + name + (slash ? 9 : 10) >= cap)
+        return false;
+    wsprintfW(path, L"%s%s%s%s", dir, slash ? L"" : L"\\", rs->name, rs->format == REC_FORMAT_WMV ? L".wmv" : L".mp4");
+    return true;
 }
 
 /* Starting the helper takes some milliseconds, and a folder on a network can take more:
@@ -1715,13 +2022,19 @@ static DWORD WINAPI rec_start_thread(void *arg)
 {
     RecStart *rs = arg;
     WCHAR exe[MAX_PATH], path[2 * MAX_PATH] = L"", cmd[1024];
-    bool ok = rec_path(rs, path, COUNTOF(path)) && GetModuleFileNameW(NULL, exe, COUNTOF(exe)) > 0;
+    DWORD n = GetModuleFileNameW(NULL, exe, COUNTOF(exe));
+    bool ok = n && n < COUNTOF(exe) && rec_path(rs, path, COUNTOF(path));
     if (ok) {
-        wsprintfW(cmd, L"\"%s\" --record %d %d %d %d \"%s\"", exe, rs->x, rs->y, rs->w, rs->h, path);
+        SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+        HANDLE result = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(RecOutput), NULL);
+        const RecOutput *out = result ? MapViewOfFile(result, FILE_MAP_READ, 0, 0, sizeof *out) : NULL;
+        wsprintfW(cmd, L"\"%s\" --record %d %d %d %d \"%s\" %d %d", exe, rs->x, rs->y, rs->w, rs->h, path,
+                  (int)(INT_PTR)rs->stop, (int)(INT_PTR)result);
         STARTUPINFOW si = {sizeof si};
         PROCESS_INFORMATION pi;
         si.dwFlags = STARTF_FORCEOFFFEEDBACK;
-        ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) != 0;
+        HANDLE handles[] = {rs->stop, result};
+        ok = out && spawn_inheriting(exe, cmd, &si, handles, COUNTOF(handles), &pi);
         if (ok) {
             CloseHandle(pi.hThread);
             WaitForSingleObject(pi.hProcess, INFINITE);
@@ -1732,47 +2045,58 @@ static DWORD WINAPI rec_start_thread(void *arg)
             if (d) {
                 d->code = (int)code;
                 d->at = rs->at;
-                lstrcpynW(d->path, path, COUNTOF(d->path));
+                d->output = *out;
             }
             if (!PostMessageW(D.hwnd, WM_APP_REC_DONE, 0, (LPARAM)d) && d) /* without d too: the recording is over */
                 mem_free(d);
-            mem_free(rs);
-            return 0;
         }
+        if (out)
+            UnmapViewOfFile(out);
+        if (result)
+            CloseHandle(result);
     }
     mem_free(rs);
-    PostMessageW(D.hwnd, WM_APP_REC_DONE, 1, 0);
+    if (!ok)
+        PostMessageW(D.hwnd, WM_APP_REC_DONE, 1, 0);
     return 0;
 }
 
 /* Called by the capture overlay (ov_show.S) with the selection in screen coordinates. */
-void record_begin(int x, int y, int w, int h)
+bool record_begin(int x, int y, int w, int h)
 {
     POINT at = {x + w / 2, y + h / 2};
     if (w < 2 || h < 2)
-        return;
+        return false;
     if (InterlockedExchange(&g_rec_busy, 1)) { /* one recording at a time */
         notice_corner(T(REC_BUSY), L"", at, 2000);
-        return;
+        return false;
     }
     RecStart *rs = mem_alloc(sizeof *rs);
-    if (!rs) {
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE stop = rs ? CreateEventW(&sa, TRUE, FALSE, NULL) : NULL;
+    if (!stop) {
+        mem_free(rs);
         InterlockedExchange(&g_rec_busy, 0);
         notice_corner(T(REC_FAILED), L"", at, 4000);
-        return;
+        return false;
     }
     rs->x = x, rs->y = y, rs->w = w, rs->h = h;
     rs->at = at;
+    rs->stop = stop;
+    rs->format = D.cfg.rec_format;
     file_name(rs->name, at);
     lstrcpynW(rs->dir, D.cfg.rec_dir[0] ? D.cfg.rec_dir : D.cfg.save_dir, COUNTOF(rs->dir));
     HANDLE th = CreateThread(NULL, 0, rec_start_thread, rs, 0, NULL);
     if (th) {
+        g_rec_cancel = stop;
         CloseHandle(th);
-        return;
+        return true;
     }
+    CloseHandle(stop);
     mem_free(rs);
     InterlockedExchange(&g_rec_busy, 0);
     notice_corner(T(REC_FAILED), L"", at, 4000);
+    return false;
 }
 
 /* ---- leaving a capture ---------------------------------------------------------------------- */
@@ -1782,19 +2106,22 @@ static INT_PTR CALLBACK leave_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     (void)lp;
     switch (m) {
     case WM_INITDIALOG:
-        if (GetWindow(h, GW_OWNER) != *(HWND *)(O + OV_HWND)) /* a long screenshot goes on beneath it: not in its picture */
-            SetWindowDisplayAffinity(h, 0x11);                /* WDA_EXCLUDEFROMCAPTURE */
-        SetDlgItemTextW(h, IDC_L_TEXT, T(LEAVE_ASK));
+        SetDlgItemTextW(h, IDC_L_TEXT, image_editing ? T(LEAVE_EDIT_ASK) : T(LEAVE_ASK));
         SetDlgItemTextW(h, IDC_L_ASK, T(LEAVE_KEEP));
         SetDlgItemTextW(h, IDOK, T(LEAVE_YES));
-        SetDlgItemTextW(h, IDCANCEL, T(O_CANCEL_BTN));
+        SetDlgItemTextW(h, IDCANCEL, image_editing ? T(LEAVE_EDIT_STAY) : T(LEAVE_STAY));
         CheckDlgButton(h, IDC_L_ASK, BST_CHECKED);
-        return TRUE;
+        SetFocus(GetDlgItem(h, IDCANCEL));
+        return FALSE; /* Enter keeps the selection unless the user focuses Leave. */
     case WM_COMMAND:
         if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
-            if (IsDlgButtonChecked(h, IDC_L_ASK) != BST_CHECKED) { /* not again: for this run, and into the file */
+            bool keep_asking = IsDlgButtonChecked(h, IDC_L_ASK) == BST_CHECKED;
+            if (!keep_asking && config_set_exit_ask(false))
                 D.cfg.exit_ask = false;
-                config_set_exit_ask(false);
+            else if (!keep_asking) {
+                RECT box;
+                if (GetWindowRect(h, &box))
+                    notice_corner(T(SETTINGS_SAVE_FAILED), L"", (POINT){box.left, box.top}, 3000);
             }
             EndDialog(h, LOWORD(wp));
             return TRUE;
@@ -1804,8 +2131,7 @@ static INT_PTR CALLBACK leave_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return FALSE;
 }
 
-/* May a capture that holds something be left? Asked above owner while the settings want it
- * (exit_ask); the question has a box that switches it off. */
+/* May the capture be left? The question has a box that switches it off. */
 bool leave_ok(HWND owner)
 {
     if (!D.cfg.exit_ask)
@@ -1818,11 +2144,18 @@ bool leave_ok(HWND owner)
     return go;
 }
 
-/* The user leaves the capture: Esc, the close button. With a selection made there is work to lose. */
+/* The user leaves the capture: Esc, right click or the close button. */
 void ov_leave(void)
 {
-    if (*(int32_t *)(O + OV_PHASE) == PH_EDIT && !leave_ok(*(HWND *)(O + OV_HWND)))
-        return;
+    DWORD session = *(DWORD *)(O + OV_SESSION);
+    if (!O[OV_PICKER]) {
+        if (!leave_ok(*(HWND *)(O + OV_HWND))) {
+            ov_recover_gdi(session);
+            return;
+        }
+        if (session != *(DWORD *)(O + OV_SESSION))
+            return;
+    }
     ov_cancel();
 }
 
@@ -1918,6 +2251,8 @@ static INT_PTR CALLBACK size_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
  * True when it is confirmed: r is then the selection, in the overlay's coordinates, for the overlay to take. */
 bool size_ask(RECT *r)
 {
+    if (image_editing)
+        return false;
     const Shot *sh = (const Shot *)(O + OV_SHOT);
     const RECT *hl = (const RECT *)(O + OV_HL);
     if (D.asking)
@@ -1947,21 +2282,384 @@ bool size_ask(RECT *r)
 
 /* ---- the tray menu ------------------------------------------------------------------------- */
 
+/* The capture toolbar calls this only after a click or a keyboard menu request. */
+typedef struct { int id; RECT rect; } ToolbarItem;
+_Static_assert(sizeof(ToolbarItem) == ITEM_BYTES, "toolbar item layout");
+int tb_items(const void *visual, ToolbarItem *items);
+void on_button(int id);
+void refresh(void);
+#include "annotation_size.inc"
+
+HCURSOR picker_cursor(void)
+{
+    UINT dpi = GetDpiForWindow(*(HWND *)(O + OV_HWND));
+    int side = GetSystemMetricsForDpi(SM_CXCURSOR, dpi);
+    static HCURSOR cursor;
+    static int previous;
+    if (!cursor || previous != side) {
+        HCURSOR next = LoadImageW(D.inst, MAKEINTRESOURCEW(301), IMAGE_CURSOR, side, side, 0);
+        if (next) {
+            HCURSOR old = cursor;
+            cursor = next;
+            previous = side;
+            if (old) {
+                if (GetCursor() == old)
+                    SetCursor(cursor);
+                DestroyCursor(old);
+            }
+        }
+    }
+    return cursor ? cursor : LoadCursorW(NULL, IDC_CROSS);
+}
+void picker_copied(const WCHAR *value)
+{
+    picker_feedback = 1;
+    lstrcpynW(picked_value, value, COUNTOF(picked_value));
+    SetTimer(*(HWND *)(O + OV_HWND), 95, 950, NULL);
+}
+const WCHAR *picker_hint(void)
+{
+    static WCHAR msg[80];
+    if (!picker_feedback)
+        return T(P_PICK_SHORT);
+    wsprintfW(msg, L"%s  %s", T(P_COPIED), picked_value);
+    return msg;
+}
+void picker_readout(unsigned rgb, WCHAR *first, WCHAR *second)
+{
+    wsprintfW(first, L"#%06X", rgb & 0xffffff);
+    wsprintfW(second, L"RGB  %u, %u, %u", (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+}
+extern const int kTbOrder[TB_ITEMS];
+/* Geometry, rendering and hit testing consume the same visible order. */
+int capture_order[TB_ITEMS], capture_count;
+extern int ovp_scale_key;
+
+void prepare_capture_order(void)
+{
+    static int last = -1;
+    int mode = (ocr_there ? 1 : 0) | (image_editing ? 2 : 0);
+    if (mode == last)
+        return;
+    last = mode;
+    capture_count = 0;
+    for (int i = 0; i < TB_ITEMS; ++i) {
+        int id = kTbOrder[i];
+        if (((id == B_OCR || id == B_OCRCOPY) && !ocr_there) || (id == B_LONG && image_editing))
+            continue;
+        capture_order[capture_count++] = id;
+    }
+    ovp_scale_key = -1;
+}
+
+/* Both input and painting enumerate these same rectangles. The second row starts
+ * at the tool/action boundary, anchored to the monitor rather than the selection. */
+int capture_bar_items(const unsigned char *v, ToolbarItem *items)
+{
+    const RECT *bar = (const RECT *)(v + VIS_TB);
+    int pad = v[VIS_HANDLES + 2], size = v[VIS_HANDLES + 1], gap = v[VIS_HANDLES + 3];
+    int x = bar->left + pad, y = bar->top + pad, n = 0;
+    prepare_capture_order();
+    for (int i = 0; i < capture_count; i++) {
+        int id = capture_order[i];
+        if (id < 0) {
+            if (i == 11 && v[VIS_BAR_ROWS] == 2) {
+                x = bar->left + pad;
+                y += size;
+            } else
+                x += gap;
+        } else {
+            items[n++] = (ToolbarItem){id, {x, y, x + size, y + size}};
+            x += size;
+        }
+    }
+    return n;
+}
+int capture_bar_hit(int x, int y)
+{
+    ToolbarItem items[TB_ITEMS];
+    int n = capture_bar_items(O + OV_VIS, items);
+    for (int i = 0; i < n; i++)
+        if (x >= items[i].rect.left && x < items[i].rect.right && y >= items[i].rect.top && y < items[i].rect.bottom)
+            return items[i].id;
+    return -1;
+}
+
+static bool toolbar_enabled(int id)
+{
+    uint64_t key = *(const uint64_t *)(O + OV_VIS + VIS_TB_KEY);
+    return (id != B_REC || !g_rec_busy) &&
+           ((id != B_UNDO && id != B_REDO && id != B_FRONT && id != B_BACK) || (key & (UINT64_C(1) << (id + 4))));
+}
+
+/* The first press of a Windows double-click is delivered as a normal click.
+ * Roll back only the point mark that this press put on previously empty canvas. */
+void undo(void);
+void text_end(bool keep);
+static struct { int tool, session, ops, count; POINT at; } point_click;
+
+void remember_point_tool(POINT at)
+{
+    int tool = ov_int(OV_TOOL);
+    point_click.tool = T_NONE;
+    if ((tool != T_NUMBER && tool != T_PEN && tool != T_MARKER && tool != T_TEXT) ||
+        O[OV_TE_ON])
+        return;
+    point_click.tool = tool;
+    point_click.at = at;
+    point_click.session = ov_int(OV_SESSION);
+    point_click.ops = ov_int(OV_NOPS);
+    point_click.count = ov_int(OV_NANN);
+}
+
+void unwind_point_tool(POINT at)
+{
+    int tool = point_click.tool;
+    point_click.tool = T_NONE;
+    if (!tool || tool != ov_int(OV_TOOL) || point_click.session != ov_int(OV_SESSION) ||
+        abs(at.x - point_click.at.x) > GetSystemMetrics(SM_CXDOUBLECLK) ||
+        abs(at.y - point_click.at.y) > GetSystemMetrics(SM_CYDOUBLECLK))
+        return;
+    if (tool == T_TEXT) {
+        if (O[OV_TE_ON] && !ov_int(OV_TE_LEN) && !ov_int(OV_TE_EDIT1))
+            text_end(false);
+        return;
+    }
+    if (ov_int(OV_NOPS) != point_click.ops + 1 || ov_int(OV_NANN) != point_click.count + 1)
+        return;
+    const uint8_t *a = *(uint8_t **)(O + OV_ANN) + (size_t)point_click.count * AN_BYTES;
+    if (*(const int *)(a + AN_TOOL) != tool)
+        return;
+    const POINT *pts = *(const POINT *const *)(a + AN_PT);
+    for (int i = 1; i < *(const int *)(a + AN_NPT); ++i)
+        if (pts[i].x != pts[0].x || pts[i].y != pts[0].y)
+            return;
+    undo();
+}
+
+static struct { POINT grab, origin, position; int session; bool moved, placed; } toolbars;
+
+void toolbar_drag_begin(POINT p)
+{
+    RECT *bar = (RECT *)(O + OV_VIS + VIS_TB);
+    toolbars.grab = p;
+    toolbars.origin = (POINT){bar->left, bar->top};
+    toolbars.moved = false;
+}
+
+bool toolbar_drag_to(POINT p)
+{
+    int dx = p.x - toolbars.grab.x, dy = p.y - toolbars.grab.y;
+    if (!toolbars.moved && abs(dx) < GetSystemMetrics(SM_CXDRAG) && abs(dy) < GetSystemMetrics(SM_CYDRAG))
+        return false;
+    toolbars.session = ov_int(OV_SESSION);
+    toolbars.position = (POINT){toolbars.origin.x + dx, toolbars.origin.y + dy};
+    toolbars.placed = toolbars.moved = true;
+    *(int *)(O + OV_DRAG) = DR_BAR;
+    *(int *)(O + OV_BTN_DOWN) = *(int *)(O + OV_HOVER) = *(int *)(O + OV_TIP) = 0;
+    return true;
+}
+
+void toolbar_apply_position(uint8_t *visual, const RECT *bounds)
+{
+    if (!toolbars.placed || toolbars.session != ov_int(OV_SESSION))
+        return;
+    RECT *bar = (RECT *)(visual + VIS_TB), *props = (RECT *)(visual + VIS_PB);
+    RECT group = *bar;
+    bool has_props = props->right > props->left;
+    if (has_props)
+        UnionRect(&group, bar, props);
+    int dx = CLAMPI(toolbars.position.x - bar->left, bounds->left - group.left, bounds->right - group.right);
+    int dy = CLAMPI(toolbars.position.y - bar->top, bounds->top - group.top, bounds->bottom - group.bottom);
+    OffsetRect(bar, dx, dy);
+    if (has_props)
+        OffsetRect(props, dx, dy);
+}
+
+static void toolbar_step(bool backward)
+{
+    ToolbarItem items[BAR_ITEM_CAP];
+    int *focus = (int *)(O + OV_KEY_FOCUS);
+    int count = tb_items(O + OV_VIS, items), slot = 0;
+    while (slot < count && items[slot].id != *focus)
+        slot++;
+    if (slot == count)
+        slot = backward ? 0 : -1;
+    for (int i = 0; i < count; i++) {
+        slot += backward ? -1 : 1;
+        if (slot < 0)
+            slot = count - 1;
+        else if (slot == count)
+            slot = 0;
+        if (toolbar_enabled(items[slot].id)) {
+            *focus = items[slot].id;
+            refresh();
+            return;
+        }
+    }
+}
+
+bool overlay_toolbar_key(UINT key, bool backward, bool repeated)
+{
+    if (*(int *)(O + OV_PHASE) != PH_EDIT || *(int *)(O + OV_DRAG) != DR_NONE)
+        return false;
+    if (key == VK_TAB) {
+        toolbar_step(backward);
+        return true;
+    }
+    const int id = *(int *)(O + OV_KEY_FOCUS);
+    if (!id)
+        return false;
+    if (id == B_FINE) {
+        if (key == VK_LEFT || key == VK_RIGHT || key == VK_HOME || key == VK_END) {
+            int tool = size_tool();
+            int value = key == VK_HOME ? size_min(tool) : key == VK_END ? size_max(tool)
+                                                                        : size_value() + (key == VK_RIGHT ? 1 : -1);
+            adjust_size(value, -1);
+            refresh();
+        }
+        return true;
+    }
+    if (!repeated && toolbar_enabled(id)) {
+        DWORD session = *(DWORD *)(O + OV_SESSION);
+        on_button(id);
+        if (ov_active() && session == *(DWORD *)(O + OV_SESSION) && !toolbar_enabled(id))
+            toolbar_step(false);
+    }
+    return true;
+}
+
+const WCHAR *toolbar_override[B_LAST + 1];
+extern unsigned char toolbar_tip_valid[64];
+static void update_toolbar_labels(const Config *cfg)
+{
+    static WCHAR labels[BK_COUNT][128];
+    static const BYTE ids[BK_COUNT] = {
+        [BK_COPY] = B_OK,          [BK_SAVE] = B_SAVE, [BK_PIN] = B_PIN,         [BK_OCR] = B_OCR,
+        [BK_OCR_COPY] = B_OCRCOPY, [BK_LONG] = B_LONG, [BK_RECORD] = B_REC,      [BK_UNDO] = B_UNDO,
+        [BK_REDO] = B_REDO,        [BK_RECT] = T_RECT, [BK_ELLIPSE] = T_ELLIPSE, [BK_LINE] = T_LINE,
+        [BK_ARROW] = T_ARROW,      [BK_PEN] = T_PEN,   [BK_MARKER] = T_MARKER,   [BK_MOSAIC] = T_MOSAIC,
+        [BK_NUMBER] = T_NUMBER,    [BK_TEXT] = T_TEXT, [BK_SPOT] = T_SPOT,       [BK_LENS] = T_LENS};
+    for (int i = 0; i < BK_COUNT; i++) {
+        int id = ids[i];
+        if (!id)
+            continue;
+        Binding b = cfg->builtin[i];
+        if (b.mod == builtin_defaults[i].mod && b.vk == builtin_defaults[i].vk) {
+            if (toolbar_override[id])
+                toolbar_tip_valid[id] = 0;
+            toolbar_override[id] = NULL;
+            continue;
+        }
+        int text = id >= B_UNDO ? S_TIP_UNDO + id - B_UNDO : S_TIP_TOOL1 + id - T_RECT;
+        WCHAR *label = labels[i];
+        lstrcpynW(label, g_tr[text], 72);
+        WCHAR *cut = wcsstr(label, L"  ");
+        if (cut)
+            *cut = 0;
+        if (b.vk) {
+            lstrcatW(label, L"  ");
+            hotkey_format(b.mod, b.vk, label + lstrlenW(label));
+        }
+        toolbar_override[id] = label;
+        toolbar_tip_valid[id] = 0;
+    }
+}
+static void capture_menu_item(HMENU menu, int id, int text, UINT state)
+{
+    WCHAR label[128];
+    lstrcpynW(label, id >= 0 && id <= B_LAST && toolbar_override[id] ? toolbar_override[id] : g_tr[text],
+              COUNTOF(label));
+    for (WCHAR *p = label; p[0] && p[1]; ++p) {
+        if (p[0] == L' ' && p[1] == L' ') {
+            *p = L'\t';
+            memmove(p + 1, p + 2, (lstrlenW(p + 2) + 1) * sizeof *p);
+            break;
+        }
+    }
+    AppendMenuW(menu, MF_STRING | state, (UINT)id, label);
+}
+
+bool overlay_popup_active(HWND owner)
+{
+    GUITHREADINFO mode = {sizeof mode};
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &mode) && (mode.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)))
+        return true;
+    HWND popup = GetWindow(owner, GW_ENABLEDPOPUP);
+    return popup && popup != owner;
+}
+
+/* Zero means unbound. A matched command is its bindings.def index plus one. */
+Binding scroll_save_binding(void)
+{
+    return D.cfg.builtin[BK_SAVE];
+}
+
+unsigned editor_binding(UINT key, UINT mods)
+{
+    if (GetKeyState(VK_MENU) < 0)
+        mods |= MOD_ALT;
+    if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0)
+        return 0;
+    for (int i = 0; i < BK_COUNT; i++) {
+        Binding b = D.cfg.builtin[i];
+        if (b.vk == key && b.mod == mods)
+            return i + 1;
+    }
+    if (key == 'Z' && mods == (MOD_CONTROL | MOD_SHIFT) && D.cfg.builtin[BK_REDO].vk == 'Y' &&
+        D.cfg.builtin[BK_REDO].mod == MOD_CONTROL)
+        return BK_REDO + 1;
+    return 0;
+}
+
+int overlay_more(void)
+{
+    if (*(int *)(O + OV_PHASE) != PH_EDIT || *(int *)(O + OV_DRAG) != DR_NONE)
+        return 0;
+    HWND owner = *(HWND *)(O + OV_HWND);
+    HMENU menu = CreatePopupMenu();
+    if (!menu)
+        return 0;
+    static const uint8_t tools[] = {T_ELLIPSE, T_LINE, T_MARKER, T_NUMBER, T_SPOT, T_LENS};
+    int tool = *(int *)(O + OV_TOOL);
+    for (int i = 0; i < COUNTOF(tools); ++i)
+        capture_menu_item(menu, tools[i], S_TIP_TOOL1 + tools[i] - T_RECT, tool == tools[i] ? MF_CHECKED : 0);
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    bool can_redo = *(int *)(O + OV_NOPS) < *(int *)(O + OV_NOPS_ALL);
+    capture_menu_item(menu, B_REDO, S_TIP_REDO, can_redo ? 0 : MF_GRAYED);
+    if (!image_editing || ocr_there) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        if (ocr_there) {
+            capture_menu_item(menu, B_OCR, S_TIP_OCR, 0);
+            capture_menu_item(menu, B_OCRCOPY, S_TIP_OCRCOPY, 0);
+        }
+        if (!image_editing) {
+            capture_menu_item(menu, B_LONG, S_TIP_LONG, 0);
+            capture_menu_item(menu, B_REC, S_TIP_REC, g_rec_busy ? MF_GRAYED : 0);
+        }
+    }
+
+    TPMPARAMS position = {sizeof position, *(RECT *)(O + OV_VIS + VIS_TB)};
+    MapWindowPoints(owner, NULL, (POINT *)&position.rcExclude, 2);
+    UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+    int x = align ? position.rcExclude.right : position.rcExclude.left;
+    int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_VERTICAL | align,
+                               x, position.rcExclude.bottom, owner, &position);
+    DestroyMenu(menu);
+    return ov_active() && *(int *)(O + OV_PHASE) == PH_EDIT ? cmd : 0;
+}
+
 enum {
     TM_CAPTURE = 1,
     TM_PIN,
     TM_PICK,
     TM_RECORD,
-    TM_RULER,
-    TM_EDGE_RULER,
-    TM_EDGE_CROSS,
     TM_TOGGLE,
     TM_CLOSE_PINS,
     TM_DISABLE_HK,
     TM_SETTINGS,
     TM_HELP,
-    TM_UPDATE,
-    TM_ABOUT,
     TM_EXIT
 };
 
@@ -1975,34 +2673,28 @@ static void menu_item(HMENU m, UINT id, const WCHAR *text, int hk, bool enabled)
     AppendMenuW(m, MF_STRING | (enabled ? 0 : MF_GRAYED), id, t);
 }
 
-/* The edge ruler's two items, ticked while shown. Not in tray_menu itself: daemon_proc takes that in whole, and
- * these would keep values in one more register there, saved on the way to the capture key too. */
-static __attribute__((noinline)) void menu_edge_items(HMENU m)
-{
-    AppendMenuW(m, MF_STRING | (edge_ruler_visible() ? MF_CHECKED : 0), TM_EDGE_RULER, T(SC_EDGE_RULER));
-    AppendMenuW(m, MF_STRING | (edge_ruler_cross_visible() ? MF_CHECKED : 0), TM_EDGE_CROSS, T(SC_EDGE_CROSS));
-}
-
 static void tray_menu(POINT at)
 {
     HMENU m = CreatePopupMenu();
-    bool pins = pin_count() > 0;
+    if (!m)
+        return;
     menu_item(m, TM_CAPTURE, T(M_CAPTURE), HK_CAPTURE, true);
     menu_item(m, TM_PIN, T(M_PIN), HK_PIN, true);
     menu_item(m, TM_PICK, T(SC_PICKER), HK_PICK, true);
     menu_item(m, TM_RECORD, T(SC_REC), HK_RECORD, !g_rec_busy);
-    menu_item(m, TM_RULER, T(SC_RULER), 0, true);
-    menu_edge_items(m);
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    menu_item(m, TM_TOGGLE, pins && !pin_any_visible() ? T(M_SHOW_PINS) : T(M_HIDE_PINS), HK_TOGGLE, pins);
-    menu_item(m, TM_CLOSE_PINS, T(M_CLOSE_PINS), 0, pins);
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING | (D.hk_disabled ? MF_CHECKED : 0), TM_DISABLE_HK, T(M_DISABLE_HK));
+    if (pin_count()) {
+        HMENU pins = CreatePopupMenu();
+        if (pins) {
+            menu_item(pins, TM_TOGGLE, pin_any_visible() ? T(M_HIDE_PINS) : T(M_SHOW_PINS), HK_TOGGLE, true);
+            menu_item(pins, TM_CLOSE_PINS, T(M_CLOSE_PINS), 0, true);
+            if (!AppendMenuW(m, MF_POPUP, (UINT_PTR)pins, T(TRAY_PINS)))
+                DestroyMenu(pins);
+        }
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     menu_item(m, TM_SETTINGS, T(M_SETTINGS), 0, true);
     menu_item(m, TM_HELP, T(M_HELP), 0, true);
-    menu_item(m, TM_UPDATE, T(M_UPDATE), 0, true);
-    menu_item(m, TM_ABOUT, T(M_ABOUT), 0, true);
+    AppendMenuW(m, MF_STRING | (D.hk_disabled ? MF_CHECKED : 0), TM_DISABLE_HK, T(M_DISABLE_HK));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     menu_item(m, TM_EXIT, T(M_EXIT), 0, true);
     SetMenuDefaultItem(m, TM_CAPTURE, FALSE); /* bold: what a left click does */
@@ -2027,16 +2719,6 @@ static void tray_menu(POINT at)
         if (!ov_active() && !g_rec_busy)
             ov_begin_record();
         break;
-    case TM_RULER:
-        if (!ov_active())
-            ov_begin_ruler();
-        break;
-    case TM_EDGE_RULER:
-        edge_ruler_toggle();
-        break;
-    case TM_EDGE_CROSS:
-        edge_ruler_cross_toggle();
-        break;
     case TM_TOGGLE:
         pin_toggle_all();
         break;
@@ -2053,14 +2735,8 @@ static void tray_menu(POINT at)
     case TM_SETTINGS:
         settings_open(NULL);
         break;
-    case TM_UPDATE:
-        settings_open(L"update");
-        break;
     case TM_HELP:
         run_helper(L" --shortcuts", false);
-        break;
-    case TM_ABOUT:
-        settings_open(L"about");
         break;
     case TM_EXIT:
         PostMessageW(D.hwnd, WM_CLOSE, 0, 0);
@@ -2077,16 +2753,21 @@ static __attribute__((noinline)) void rec_message(WPARAM failed, LPARAM lp)
         GetCursorPos(&at);
         notice_corner(T(REC_FAILED), L"", at, 4000);
     } else if (d) {
-        if (d->code == 0) {
-            notice_corner(T(REC_SAVED), d->path, d->at, 3000);
+        if (d->output.path[0]) {
+            bool complete = d->code == EXIT_OK;
+            notice_corner(complete ? T(REC_SAVED) : T(REC_INTERRUPTED), d->output.path, d->at,
+                          complete ? 3000 : 4500);
         } else {
-            DeleteFileW(d->path); /* a helper that crashed can leave it half written */
             notice_corner(T(REC_FAILED), L"", d->at, 4000);
         }
         mem_free(d);
     }
     if (D.once && (failed || d)) /* a once process: the notice is seen before the process goes */
         notice_wait();
+    if (g_rec_cancel) {
+        CloseHandle(g_rec_cancel);
+        g_rec_cancel = NULL;
+    }
     InterlockedExchange(&g_rec_busy, 0);
     once_check();
 }
@@ -2138,8 +2819,11 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_SETTINGCHANGE: /* Windows went dark or light */
-        if (lp && !lstrcmpW((const WCHAR *)lp, L"ImmersiveColorSet"))
+        if (wp == SPI_SETHIGHCONTRAST || (lp && !lstrcmpW((const WCHAR *)lp, L"ImmersiveColorSet")))
             theme_apply();
+        return 0;
+    case WM_SYSCOLORCHANGE:
+        theme_apply();
         return 0;
     case WM_APP_SETTINGS_DONE:
         settings_done();
@@ -2149,11 +2833,15 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_APP_CAPTURE_END: /* what the capture began in the message that closed it is done (0), or something else (1) */
         if (K.phase == CAP_CLOSED && !wp)
-            capture_end(K.how, NULL, 0, 0);
+            capture_end(K.how);
         if (D.once && !once_busy()) /* a once process: nothing is left */
             SendMessageW(h, WM_CLOSE, 0, 0);
         return 0;
     case WM_HOTKEY:
+        /* Windows may already have queued a key when Preferences released it. */
+        if (wp < 1 || wp >= HK_COUNT || !D.hk[wp].registered ||
+            (LOWORD(lp) & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN)) != D.hk[wp].mod || HIWORD(lp) != D.hk[wp].vk)
+            return 0;
         if (wp == HK_CAPTURE) {
             if (!ov_active())
                 ov_begin();
@@ -2164,8 +2852,8 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 if (!ov_begin())
                     ov_auto_copy = 0;
             }
-        } else if (wp == HK_QUICK) {
-            quick_capture();
+        } else if (wp == HK_QUICK || wp == HK_WINDOW) {
+            quick_capture(wp == HK_WINDOW);
         } else if (wp == HK_PIN) {
             if (ov_active())
                 ov_pin_hotkey();
@@ -2191,21 +2879,26 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_APP_GPU_READY:
         gpu_ready((void *)lp);
         return 0;
+    case WM_APP_PRESENT_LOST:
+        if (!D.asking)
+            ov_recover_gdi((DWORD)wp);
+        return 0;
     case WM_DISPLAYCHANGE:
         gpu_display_changed();
-        edge_ruler_refresh();
         if (D.cfg.block_fullscreen) /* a game that takes its screen often changes the display mode */
             front_check(NULL);
         return 0;
     case WM_CLOSE:
+        if (g_rec_cancel)
+            SetEvent(g_rec_cancel);
         ov_cancel();
+        long_cancel();
         pin_close_all();
-        edge_ruler_hide();
         ipc_close(ipc_find_dialog(SHORTCUTS_MARK)); /* its windows go with it */
         ipc_close(ipc_find_dialog(SETTINGS_MARK));
         tray_remove();
         for (int id = 1; id < HK_COUNT; id++)
-            UnregisterHotKey(h, id);
+            hotkey_release(id);
         gpu_stop();
         DestroyWindow(h);
         return 0;
@@ -2221,23 +2914,10 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
-/* Started with the rights of an administrator, more than the user's programs have? */
-static bool elevated(void)
-{
-    typedef BOOL(WINAPI *PFN_GetTokenInformation)(HANDLE, TOKEN_INFORMATION_CLASS, void *, DWORD, DWORD *);
-    PFN_GetTokenInformation get = (PFN_GetTokenInformation)(void *)kernelbase("GetTokenInformation");
-    TOKEN_ELEVATION e = {0};
-    DWORD n;
-    return get && get(GetCurrentProcessToken(), TokenElevation, &e, sizeof e, &n) && e.TokenIsElevated;
-}
-
 /* open: 1 a capture right away, 2 the preferences (opened by hand, see wWinMain) */
 static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, int open)
 {
     D.inst = inst;
-    WCHAR cwd[MAX_PATH * 2];
-    if (!GetCurrentDirectoryW(COUNTOF(cwd), cwd))
-        cwd[0] = 0;
 
     /* Wake up fast: above-normal priority, and never put into EcoQoS/efficiency mode.
      * Both cost nothing while idle because the thread sleeps in GetMessage. */
@@ -2251,21 +2931,36 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, in
      * here and in the helpers, which take this over. */
     SetErrorMode(SEM_FAILCRITICALERRORS);
     /* Do not keep the caller's directory locked. */
+    WCHAR cwd[MAX_PATH * 2];
+    DWORD cwd_n = GetCurrentDirectoryW(COUNTOF(cwd), cwd);
+    if (!cwd_n || cwd_n >= COUNTOF(cwd))
+        cwd[0] = 0;
+    int file = command_path_arg(argc, argv);
+    WCHAR full[MAX_PATH * 2];
+    if (file) {
+        const WCHAR *named = caller_path(argv[file], cwd[0] != 0, full, COUNTOF(full));
+        if (!named)
+            return EXIT_FAIL;
+        if (named == full)
+            argv[file] = full;
+    }
     WCHAR exe_dir[MAX_PATH];
-    if (GetModuleFileNameW(NULL, exe_dir, MAX_PATH)) {
+    DWORD exe_chars = GetModuleFileNameW(NULL, exe_dir, COUNTOF(exe_dir));
+    if (exe_chars && exe_chars < COUNTOF(exe_dir)) {
         WCHAR *sl = wcsrchr(exe_dir, L'\\');
         if (sl) {
             *sl = 0;
-            SetCurrentDirectoryW(exe_dir);
-            /* left by an update that had to move running files aside */
-            WIN32_FIND_DATAW fd;
-            HANDLE fh = FindFirstFileW(L"sniplite.*.old", &fd);
-            if (fh != INVALID_HANDLE_VALUE) {
-                do
-                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                        DeleteFileW(fd.cFileName);
-                while (FindNextFileW(fh, &fd));
-                FindClose(fh);
+            if (SetCurrentDirectoryW(exe_dir)) {
+                /* left by an update that had to move running files aside */
+                WIN32_FIND_DATAW fd;
+                HANDLE fh = FindFirstFileW(L"sniplite.*.old", &fd);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    do
+                        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && old_install_image(fd.cFileName))
+                            DeleteFileW(fd.cFileName);
+                    while (FindNextFileW(fh, &fd));
+                    FindClose(fh);
+                }
             }
         }
     }
@@ -2279,10 +2974,7 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, in
     D.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, DAEMON_CLASS, L"sniplite", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
     if (!D.hwnd)
         return EXIT_FAIL;
-    /* Commands from programs with fewer rights only when this one runs as administrator, so that the user's
-     * own programs, sniplite.com among them, still reach it. Else Windows keeps those programs out. */
-    if (elevated())
-        ChangeWindowMessageFilterEx(D.hwnd, WM_COPYDATA, MSGFLT_ALLOW, NULL);
+    /* Keep the default UIPI filter. Commands execute with this process's rights. */
     D.wm_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(D.hwnd, D.wm_taskbar, MSGFLT_ALLOW, NULL);
     ocr_refresh();
@@ -2311,7 +3003,7 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, in
         }
     if (so.backend)
         c.gdi = so.backend == 2;
-    apply_config(&c, true);
+    apply_config(&c);
 
     if (!from_cli && !hotkeys_ok()) {
         Str msg = {0};
@@ -2327,7 +3019,7 @@ static int daemon_main(HINSTANCE inst, int argc, WCHAR **argv, bool from_cli, in
         settings_open(NULL);
     if (!start) { /* e.g. `sniplite.exe capture` or `sniplite.exe pin a.png` */
         Str out = {0};
-        int code = cmd_run(argc, argv, cwd, &out);
+        int code = cmd_run(argc, argv, cwd, NULL, &out);
         if (code && out.n && !from_cli)
             MessageBoxW(NULL, out.p, L"sniplite", MB_OK | MB_ICONWARNING);
         str_free(&out);
@@ -2380,8 +3072,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
             from_cli = true;
         else if (arg_eq(argv[i], L"--once")) /* a process that quits when what it was started for is done */
             once = true;
-        else if (ac < COUNTOF(av))
-            av[ac++] = argv[i];
+        else {
+            if (ac < COUNTOF(av))
+                av[ac++] = argv[i];
+            /* A directly launched capture can have an output named --once or --daemon. */
+            if (ac && arg_eq(av[0], L"capture") && capture_option_takes_value(argv[i]) && i + 1 < argc) {
+                i++;
+                if (ac < COUNTOF(av))
+                    av[ac++] = argv[i];
+            }
+        }
     }
     /* Opened by hand, without arguments, while the settings say so (not by the Startup folder's shortcut, which
      * keeps it in the tray), or with --once alone: a capture right away, by the sniplite that runs or by this one,

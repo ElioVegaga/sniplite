@@ -23,9 +23,8 @@ enum { LG_AUTO = -1, LG_ZH_CN, LG_ZH_TW, LG_EN, LG_JA, LG_KO, LG_FR, LG_DE, LG_E
 extern const WCHAR *const *g_tr; /* the texts of the language in use, by S_<name> */
 #define T(name) (g_tr[S_##name])
 
-void ini_path(WCHAR *out, int cap); /* sniplite.ini next to this program; "" if that path is too long */
 void lang_init(const WCHAR *ini); /* the choice in that file; NULL: sniplite.ini next to this program */
-void lang_choose(int lang);       /* LG_AUTO or a language; takes effect at once (config_save keeps it) */
+void lang_choose(int lang);       /* LG_AUTO or a language; takes effect in this process */
 int lang_choice(void);            /* what was chosen: LG_AUTO or a language */
 int lang_system(void);            /* the language LG_AUTO stands for on this computer */
 const WCHAR *lang_name(int lang); /* in that language itself: "English", "日本語" */

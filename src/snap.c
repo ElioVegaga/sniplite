@@ -18,9 +18,11 @@
 #define SNAP_BUDGET 150  /* ms after which a search asks nothing more */
 #define SNAP_TIMEOUT 200 /* ms a program has for an answer */
 #define SNAP_DEPTH 32
+#define SNAP_POINT_DEPTH 12 /* a short walk; the window search can still find deeper neighbours */
 #define SNAP_NODES 512   /* elements a search looks at */
 #define SNAP_CACHE 512   /* elements kept of the window under the mouse */
 #define SNAP_INPUTS 48   /* of those, and of the child windows: the ones under the mouse */
+#define SNAP_WORKERS 2   /* a slow provider can still be leaving a previous capture */
 
 extern uint8_t O[]; /* the capture's state, laid out as ov_layout.inc says */
 #define STATE(type, offset) (*(type *)(O + (offset)))
@@ -51,14 +53,15 @@ typedef struct {
     RECT result[SNAP_CACHE];
     /* the capture's thread only */
     RECT leaf, selected;
-    RECT cached[SNAP_CACHE], incoming[SNAP_CACHE];
-    int ncached, next_cache;
+    RECT cached[SNAP_CACHE];
+    int ncached;
     bool manual, have_leaf;
     /* the session's thread only */
     RECT found[SNAP_CACHE];
 } Session;
 
 Session *snap_session; /* while an area is chosen with elements; ov_show.S asks whether there is one */
+static LONG running_workers;
 
 static bool contains(const RECT *outer, const RECT *inner)
 {
@@ -76,6 +79,14 @@ static RECT moved(RECT r, int dx, int dy)
     return (RECT){r.left + dx, r.top + dy, r.right + dx, r.bottom + dy};
 }
 
+static int find_rect(const RECT *rects, int count, const RECT *r)
+{
+    for (int i = 0; i < count; i++)
+        if (rect_eq(&rects[i], r))
+            return i;
+    return -1;
+}
+
 /* r, cut to clip, joins the candidates when it is under the point and not among them.
  * When they are full the largest gives way: a window with many elements under one
  * point keeps the finest. */
@@ -84,11 +95,8 @@ static void add_rect(RECT *rects, int *n, const RECT *r, const RECT *clip, POINT
     if (!rect_has(r, point.x, point.y))
         return;
     RECT cut = rect_isect(*r, *clip);
-    if (!rect_has(&cut, point.x, point.y))
+    if (!rect_has(&cut, point.x, point.y) || find_rect(rects, *n, &cut) >= 0)
         return;
-    for (int i = 0; i < *n; i++)
-        if (rect_eq(&rects[i], &cut))
-            return;
     if (*n < SNAP_INPUTS) {
         rects[(*n)++] = cut;
         return;
@@ -125,10 +133,7 @@ static int merge_rects(RECT *out, RECT *rects, int n, RECT client, RECT window, 
         /* between two displays the monitor is the nearest one: the point is not in it */
         if (rect_empty(r) || (i < 2 && !rect_has(r, point.x, point.y)))
             continue;
-        bool repeat = false;
-        for (int j = 0; j < used; j++)
-            repeat |= rect_eq(&out[j], r);
-        if (!repeat && (i == 2 || !used || contains(r, &out[used - 1])))
+        if (find_rect(out, used, r) < 0 && (i == 2 || !used || contains(r, &out[used - 1])))
             out[used++] = *r;
     }
     return used;
@@ -141,11 +146,17 @@ static bool window_bounds(HWND target, RECT *bounds)
            GetWindowRect(target, bounds);
 }
 
+static bool window_unchanged(HWND target, const RECT *bounds)
+{
+    RECT current;
+    return IsWindowVisible(target) && !IsIconic(target) && window_bounds(target, &current) && rect_eq(&current, bounds);
+}
+
 static bool current_request(Session *s, const Request *r)
 {
-    AcquireSRWLockExclusive(&s->lock);
+    AcquireSRWLockShared(&s->lock);
     bool current = s->active && s->version == r->version;
-    ReleaseSRWLockExclusive(&s->lock);
+    ReleaseSRWLockShared(&s->lock);
     return current;
 }
 
@@ -153,10 +164,7 @@ static bool current_request(Session *s, const Request *r)
 static bool valid_target(const Request *r)
 {
     DWORD pid = 0;
-    RECT bounds;
-    return IsWindow(r->target) && IsWindowVisible(r->target) && !IsIconic(r->target) &&
-           GetWindowThreadProcessId(r->target, &pid) && pid == r->pid && window_bounds(r->target, &bounds) &&
-           rect_eq(&bounds, &r->bounds);
+    return GetWindowThreadProcessId(r->target, &pid) && pid == r->pid && window_unchanged(r->target, &r->bounds);
 }
 
 /* ---- the session's thread ---- */
@@ -174,17 +182,14 @@ typedef struct {
     Provider *provider;
     DWORD start;    /* GetTickCount */
     int visited, n; /* elements looked at; rectangles in session->found */
+    int nbranches;
+    IUIAutomationElement *branch[SNAP_NODES]; /* retained children to visit after their siblings */
 } Search;
 
 static void search_cache(Search *q, RECT bounds)
 {
     RECT *found = q->session->found, r = rect_isect(bounds, q->request->bounds);
-    if (rect_empty(&r))
-        return;
-    for (int i = 0; i < q->n; i++)
-        if (rect_eq(&found[i], &r))
-            return;
-    if (q->n < SNAP_CACHE)
+    if (!rect_empty(&r) && q->n < SNAP_CACHE && find_rect(found, q->n, &r) < 0)
         found[q->n++] = r;
 }
 
@@ -198,6 +203,68 @@ static bool component_type(CONTROLTYPEID type)
     return type != UIA_TextControlTypeId && type != UIA_ToolTipControlTypeId && type != UIA_SeparatorControlTypeId;
 }
 
+static bool component_bounds(IUIAutomationElement *e, const RECT *bounds)
+{
+    BOOL control = FALSE;
+    CONTROLTYPEID type = 0;
+    return !rect_empty(bounds) && SUCCEEDED(IUIAutomationElement_get_CachedIsControlElement(e, &control)) && control &&
+           SUCCEEDED(IUIAutomationElement_get_CachedControlType(e, &type)) && component_type(type);
+}
+
+/* A provider can answer the point directly even when its tree is too large to
+ * search. Keep the hit and its ancestors only once their native window belongs
+ * to the original target. In particular, the visible capture overlay can win
+ * the system's hit test; the search rooted in the target still runs in that case. */
+static void search_point(Search *q)
+{
+    const Provider *p = q->provider;
+    IUIAutomationElement *element = NULL;
+    if (FAILED(IUIAutomation2_ElementFromPointBuildCache(p->automation, q->request->point, p->cache, &element)) ||
+        !element) {
+        if (element)
+            IUIAutomationElement_Release(element);
+        return;
+    }
+    IUIAutomationTreeWalker *walker = NULL;
+    RECT candidates[SNAP_POINT_DEPTH];
+    int count = 0;
+    for (int depth = 0; depth < SNAP_POINT_DEPTH && current_request(q->session, q->request); depth++) {
+        UIA_HWND handle = NULL;
+        RECT bounds = {0};
+        BOOL offscreen = FALSE;
+        if (FAILED(IUIAutomationElement_get_CachedNativeWindowHandle(element, &handle)))
+            handle = NULL;
+        if (handle && GetAncestor((HWND)handle, GA_ROOT) != q->request->target)
+            break;
+        if (SUCCEEDED(IUIAutomationElement_get_CachedBoundingRectangle(element, &bounds)) &&
+            rect_has(&bounds, q->request->point.x, q->request->point.y) &&
+            SUCCEEDED(IUIAutomationElement_get_CachedIsOffscreen(element, &offscreen)) && !offscreen &&
+            component_bounds(element, &bounds))
+            candidates[count++] = bounds;
+        if (handle) {
+            for (int i = 0; i < count; i++)
+                search_cache(q, candidates[i]);
+            break;
+        }
+        if (depth + 1 == SNAP_POINT_DEPTH || !search_more(q))
+            break;
+        if (!walker && (FAILED(IUIAutomation2_get_ControlViewWalker(p->automation, &walker)) || !walker))
+            break;
+        IUIAutomationElement *parent = NULL;
+        if (FAILED(IUIAutomationTreeWalker_GetParentElementBuildCache(walker, element, p->cache, &parent)) ||
+            !parent) {
+            if (parent)
+                IUIAutomationElement_Release(parent);
+            break;
+        }
+        IUIAutomationElement_Release(element);
+        element = parent;
+    }
+    IUIAutomationElement_Release(element);
+    if (walker)
+        IUIAutomationTreeWalker_Release(walker);
+}
+
 /* The raw tree below parent, one call per level, which brings everything read here.
  * Kept: the controls that show, the neighbours of the ones under the point too. Only
  * what is under the point is entered, and what has no rectangle: that is structure,
@@ -208,32 +275,51 @@ static void search_children(Search *q, IUIAutomationElement *parent, int depth)
     const POINT at = q->request->point;
     IUIAutomationElementArray *children = NULL;
     int length = 0;
-    if (depth >= SNAP_DEPTH || !search_more(q) ||
-        FAILED(IUIAutomationElement_FindAllBuildCache(parent, TreeScope_Children, p->all, p->cache, &children)) ||
-        !children)
+    if (depth >= SNAP_DEPTH || !search_more(q))
         return;
-    IUIAutomationElementArray_get_Length(children, &length);
-    /* the level is here, even if it took longer than the budget: all of it is used */
+    if (FAILED(IUIAutomationElement_FindAllBuildCache(parent, TreeScope_Children, p->all, p->cache, &children)) ||
+        !children) {
+        if (children)
+            IUIAutomationElementArray_Release(children);
+        return;
+    }
+    if (FAILED(IUIAutomationElementArray_get_Length(children, &length))) {
+        IUIAutomationElementArray_Release(children);
+        return;
+    }
+    /* A deeper branch can spend the remaining budget. First use the sibling
+     * geometry already returned by the provider. Every retained branch counts
+     * toward visited, so the shared branch array needs only SNAP_NODES entries. */
+    int first = q->nbranches;
     for (int i = 0; i < length && q->visited < SNAP_NODES && current_request(q->session, q->request); i++) {
         IUIAutomationElement *e = NULL;
         RECT bounds = {0};
-        BOOL offscreen = FALSE, control = FALSE;
-        CONTROLTYPEID type = 0;
+        BOOL offscreen = FALSE;
         q->visited++;
-        if (FAILED(IUIAutomationElementArray_GetElement(children, i, &e)) || !e)
+        if (FAILED(IUIAutomationElementArray_GetElement(children, i, &e)) || !e) {
+            if (e)
+                IUIAutomationElement_Release(e);
             continue;
+        }
         if (SUCCEEDED(IUIAutomationElement_get_CachedBoundingRectangle(e, &bounds)) &&
             SUCCEEDED(IUIAutomationElement_get_CachedIsOffscreen(e, &offscreen)) && !offscreen) {
             bool empty = rect_empty(&bounds);
-            if (!empty && SUCCEEDED(IUIAutomationElement_get_CachedIsControlElement(e, &control)) && control &&
-                SUCCEEDED(IUIAutomationElement_get_CachedControlType(e, &type)) && component_type(type))
+            if (component_bounds(e, &bounds))
                 search_cache(q, bounds);
-            if (empty || rect_has(&bounds, at.x, at.y))
-                search_children(q, e, depth + 1);
+            if (empty || rect_has(&bounds, at.x, at.y)) {
+                q->branch[q->nbranches++] = e;
+                continue;
+            }
         }
         IUIAutomationElement_Release(e);
     }
     IUIAutomationElementArray_Release(children);
+    for (int i = first, end = q->nbranches; i < end; i++) {
+        IUIAutomationElement *e = q->branch[i];
+        search_children(q, e, depth + 1);
+        IUIAutomationElement_Release(e);
+    }
+    q->nbranches = first;
 }
 
 /* UI Automation for this thread, in an apartment of its own kind (multithreaded: it
@@ -244,7 +330,8 @@ static bool provider_open(Provider *p)
     typedef HRESULT(WINAPI *PFN_CoCreateInstance)(REFCLSID, IUnknown *, DWORD, REFIID, void **);
     typedef void(WINAPI *PFN_CoUninitialize)(void);
     static const PROPERTYID kRead[] = {UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-                                       UIA_IsControlElementPropertyId, UIA_IsOffscreenPropertyId};
+                                      UIA_IsControlElementPropertyId, UIA_IsOffscreenPropertyId,
+                                      UIA_NativeWindowHandlePropertyId};
     HMODULE ole = GetModuleHandleW(L"ole32.dll");
     if (!ole)
         ole = LoadLibraryW(L"ole32.dll");
@@ -255,10 +342,11 @@ static bool provider_open(Provider *p)
         return false;
     p->leave = leave;
     if (FAILED(create(&CLSID_CUIAutomation8, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation2, (void **)&p->automation)) ||
+        !p->automation ||
         FAILED(IUIAutomation2_put_ConnectionTimeout(p->automation, SNAP_TIMEOUT)) ||
         FAILED(IUIAutomation2_put_TransactionTimeout(p->automation, SNAP_TIMEOUT)) ||
-        FAILED(IUIAutomation2_CreateCacheRequest(p->automation, &p->cache)) ||
-        FAILED(IUIAutomation2_CreateTrueCondition(p->automation, &p->all)))
+        FAILED(IUIAutomation2_CreateCacheRequest(p->automation, &p->cache)) || !p->cache ||
+        FAILED(IUIAutomation2_CreateTrueCondition(p->automation, &p->all)) || !p->all)
         return false;
     for (int i = 0; i < COUNTOF(kRead); i++)
         if (FAILED(IUIAutomationCacheRequest_AddProperty(p->cache, kRead[i])))
@@ -298,7 +386,8 @@ static bool next_request(Session *s, DWORD last, Request *r)
         ReleaseSRWLockExclusive(&s->lock);
         if (!active || take)
             return active;
-        WaitForSingleObject(s->wake, wait);
+        if (WaitForSingleObject(s->wake, wait) == WAIT_FAILED)
+            return false;
     }
 }
 
@@ -306,9 +395,10 @@ static bool next_request(Session *s, DWORD last, Request *r)
  * about, and as it was. The capture is told. */
 static void publish(Session *s, const Request *r, int n)
 {
-    bool valid = valid_target(r);
+    if (!current_request(s, r) || !valid_target(r))
+        return;
     AcquireSRWLockExclusive(&s->lock);
-    bool current = valid && s->active && s->version == r->version;
+    bool current = s->active && s->version == r->version;
     if (current) {
         memcpy(s->result, s->found, (size_t)n * sizeof(RECT));
         s->nresult = n;
@@ -333,18 +423,26 @@ static DWORD WINAPI snap_worker(void *arg)
     Provider p = {0};
     Request r;
     DWORD start = GetTickCount() - SNAP_INTERVAL; /* the first search need not wait */
-    if (provider_open(&p)) /* else: windows and child windows are all there is */
-        while (next_request(s, start, &r)) {
-            start = GetTickCount();
-            Search q = {s, &r, &p, start, 0, 0};
-            IUIAutomationElement *root = NULL;
-            if (valid_target(&r) && SUCCEEDED(IUIAutomation2_ElementFromHandle(p.automation, r.target, &root)) && root) {
-                search_children(&q, root, 0);
-                IUIAutomationElement_Release(root);
-            }
-            publish(s, &r, q.n);
-        }
+    while (next_request(s, start, &r)) {
+        if (!current_request(s, &r) || !valid_target(&r))
+            continue;
+        /* An empty desktop or the app's own windows need no UI Automation. */
+        if (!p.automation && !provider_open(&p))
+            break;
+        if (!current_request(s, &r))
+            continue;
+        start = GetTickCount();
+        Search q = {.session = s, .request = &r, .provider = &p, .start = start};
+        search_point(&q);
+        IUIAutomationElement *root = NULL;
+        if (search_more(&q) && SUCCEEDED(IUIAutomation2_ElementFromHandle(p.automation, r.target, &root)) && root)
+            search_children(&q, root, 0);
+        if (root)
+            IUIAutomationElement_Release(root);
+        publish(s, &r, q.n);
+    }
     provider_close(&p);
+    InterlockedDecrement(&running_workers);
     session_release(s);
     return 0;
 }
@@ -392,6 +490,8 @@ static HWND window_at(POINT point, RECT *bounds)
 void snap_end(void)
 {
     Session *s = snap_session;
+    if (!s)
+        return;
     snap_session = NULL;
     AcquireSRWLockExclusive(&s->lock);
     s->active = false;
@@ -402,9 +502,15 @@ void snap_end(void)
 
 void snap_begin(void)
 {
-    Session *s = mem_alloc(sizeof *s);
-    if (!s)
+    if (InterlockedIncrement(&running_workers) > SNAP_WORKERS) {
+        InterlockedDecrement(&running_workers);
         return;
+    }
+    Session *s = mem_alloc(sizeof *s);
+    if (!s) {
+        InterlockedDecrement(&running_workers);
+        return;
+    }
     s->refs = 2;
     s->active = true;
     s->overlay = STATE(HWND, OV_HWND);
@@ -414,6 +520,7 @@ void snap_begin(void)
         if (s->wake)
             CloseHandle(s->wake);
         mem_free(s);
+        InterlockedDecrement(&running_workers);
         return;
     }
     CloseHandle(thread);
@@ -422,41 +529,24 @@ void snap_begin(void)
     RECT bounds = {0};
     snap_request(s, window_at(point, &bounds), &bounds, point); /* searched at once, not only after a move */
     s->leaf = moved(STATE(RECT, OV_CHAIN), shot->vx, shot->vy); /* update_chain's innermost: the wheel's choice holds on it */
-    s->have_leaf = true;
+    s->have_leaf = STATE(int, OV_NCHAIN) > 0;
     snap_session = s;
 }
 
-/* A result not yet seen, into s->incoming: how many, or -1 when there is none. */
+/* The latest search replaces the old geometry, including when it found none.
+ * Its window-level neighbours are still available before the next reply. */
 static int snap_take(Session *s)
 {
     int n = -1;
     AcquireSRWLockExclusive(&s->lock);
     if (s->ready) {
         n = s->nresult;
-        memcpy(s->incoming, s->result, (size_t)n * sizeof(RECT));
+        memcpy(s->cached, s->result, (size_t)n * sizeof(RECT));
+        s->ncached = n;
         s->ready = false;
     }
     ReleaseSRWLockExclusive(&s->lock);
     return n;
-}
-
-/* The cache takes what it does not have yet; when it is full the oldest go. */
-static void cache_merge(Session *s, int n)
-{
-    for (int i = 0; i < n; i++) {
-        const RECT *r = &s->incoming[i];
-        int j = 0;
-        while (j < s->ncached && !rect_eq(r, &s->cached[j]))
-            j++;
-        if (j < s->ncached)
-            continue;
-        if (s->ncached < SNAP_CACHE) {
-            s->cached[s->ncached++] = *r;
-        } else {
-            s->cached[s->next_cache] = *r;
-            s->next_cache = (s->next_cache + 1) % SNAP_CACHE;
-        }
-    }
 }
 
 void snap_remember(void)
@@ -471,37 +561,60 @@ void snap_remember(void)
 
 /* The session follows the mouse to this window and point: its cache is of one window,
  * what the wheel chose holds while the mouse is on the same innermost rectangle. The
- * thread is asked, and what it has found since the last time joins the cache.
+ * thread is asked, and its latest result is used when ready.
  * Returns how many rectangles that was, or -1 when it had nothing. */
 static int session_follow(Session *s, HWND target, const RECT *bounds, POINT point)
 {
     bool new_target = snap_request(s, target, bounds, point);
     if (new_target)
-        s->ncached = s->next_cache = 0;
+        s->ncached = 0;
     if (new_target || (s->have_leaf && !rect_has(&s->leaf, point.x, point.y)))
         s->manual = s->have_leaf = false;
-    int received = snap_take(s);
-    if (received > 0)
-        cache_merge(s, received);
-    return received;
+    return snap_take(s);
 }
 
 /* The level shown: the innermost, or the one the wheel chose. A choice outlives the
  * arrival of finer rectangles (received >= 0), not another change of the innermost. */
 static int session_level(Session *s, const RECT *chain, int count, int received)
 {
-    int level = 0;
     if (received < 0 && !(s->have_leaf && rect_eq(&chain[0], &s->leaf)))
         s->manual = false;
-    if (s->manual)
-        for (int i = 0; i < count; i++)
-            if (rect_eq(&chain[i], &s->selected)) {
-                level = i;
-                break;
-            }
+    int level = s->manual ? find_rect(chain, count, &s->selected) : -1;
+    s->manual = level >= 0;
     s->leaf = chain[0];
     s->have_leaf = true;
-    return level;
+    return MAXI(level, 0);
+}
+
+/* MapWindowPoints can return zero for a valid zero-offset map. Using it for
+ * points and client RECTs keeps both consistent on mirrored windows. */
+static bool map_points(HWND from, HWND to, POINT *points, UINT n)
+{
+    SetLastError(ERROR_SUCCESS);
+    return MapWindowPoints(from, to, points, n) || GetLastError() == ERROR_SUCCESS;
+}
+
+static bool client_bounds(HWND window, RECT *bounds)
+{
+    return GetClientRect(window, bounds) && map_points(window, NULL, (POINT *)bounds, 2);
+}
+
+static void child_rects(RECT *rects, int *n, HWND child, RECT clip, POINT point)
+{
+    for (int depth = 0; depth < 12 && rect_has(&clip, point.x, point.y); depth++) {
+        POINT local = point;
+        if (!map_points(NULL, child, &local, 1))
+            break;
+        HWND next = ChildWindowFromPointEx(child, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+        RECT bounds, client;
+        if (!next || next == child || !GetWindowRect(next, &bounds))
+            break;
+        add_rect(rects, n, &bounds, &clip, point);
+        if (!client_bounds(next, &client))
+            break;
+        clip = rect_isect(rect_isect(clip, bounds), client);
+        child = next;
+    }
 }
 
 /* O.chain, O.nchain, O.level and O.hl for where the mouse is, as update_chain (ov_base.S)
@@ -514,38 +627,46 @@ void snap_update(void)
     const Shot *shot = (const Shot *)(O + OV_SHOT);
     const POINT cur = STATE(POINT, OV_CUR), point = {cur.x + shot->vx, cur.y + shot->vy};
     RECT desktop = {shot->vx, shot->vy, shot->vx + shot->vw, shot->vy + shot->vh};
-    RECT monitor = moved(shot->tile[shot_tile_at(shot, cur.x, cur.y)].rc, shot->vx, shot->vy);
-    RECT bounds = {0}, client = {0}, r;
+    RECT monitor = shot->ntile ? moved(shot->tile[shot_tile_at(shot, cur.x, cur.y)].rc, shot->vx, shot->vy) : desktop;
+    RECT bounds = {0}, client = {0};
     HWND target = window_at(point, &bounds);
     RECT window = rect_isect(bounds, desktop), clip = target ? window : desktop;
+    HWND live = target && window_unchanged(target, &bounds) ? target : NULL;
 
     RECT rects[SNAP_INPUTS]; /* what is under the mouse: of the session's elements, then the child windows */
     int n = 0, received = -1;
     if (s) {
-        received = session_follow(s, target, &bounds, point);
+        received = session_follow(s, live, &bounds, point);
         for (int i = 0; i < s->ncached; i++)
             add_rect(rects, &n, &s->cached[i], &clip, point);
     }
-    HWND child = target;
-    for (int depth = 0; child && depth < 12; depth++) { /* as update_chain walks them */
-        POINT local = point;
-        if (!ScreenToClient(child, &local))
-            break;
-        HWND next = ChildWindowFromPointEx(child, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
-        if (!next || next == child || !GetWindowRect(next, &r))
-            break;
-        add_rect(rects, &n, &r, &clip, point);
-        child = next;
+    if (live && client_bounds(live, &client)) {
+        client = rect_isect(client, clip);
+        child_rects(rects, &n, live, client, point);
+    } else {
+        client = (RECT){0};
     }
-    if (target && GetClientRect(target, &client))
-        MapWindowPoints(target, NULL, (POINT *)&client, 2); /* right for a mirrored window too */
 
     RECT *chain = (RECT *)(O + OV_CHAIN);
-    int count = merge_rects(chain, rects, n, rect_isect(client, clip), window, monitor, point);
-    int level = s ? session_level(s, chain, count, received) : CLAMPI(STATE(int, OV_LEVEL), 0, count - 1);
+    bool have_previous = !s && STATE(int, OV_NCHAIN) > 0;
+    RECT last_leaf, last_selection;
+    if (have_previous) {
+        last_leaf = moved(chain[0], shot->vx, shot->vy);
+        last_selection = moved(STATE(RECT, OV_HL), shot->vx, shot->vy);
+    }
+    int count = merge_rects(chain, rects, n, client, window, monitor, point);
+    int level = 0;
+    if (s && count)
+        level = session_level(s, chain, count, received);
+    else if (s)
+        s->manual = s->have_leaf = false;
+    else if (count && have_previous && rect_eq(&last_leaf, &chain[0])) {
+        int old_level = find_rect(chain, count, &last_selection);
+        level = MAXI(old_level, 0);
+    }
     for (int i = 0; i < count; i++)
         chain[i] = moved(chain[i], -shot->vx, -shot->vy);
     STATE(int, OV_NCHAIN) = count;
     STATE(int, OV_LEVEL) = level;
-    STATE(RECT, OV_HL) = chain[level];
+    STATE(RECT, OV_HL) = count ? chain[level] : (RECT){0};
 }

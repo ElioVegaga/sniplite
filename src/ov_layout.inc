@@ -10,6 +10,7 @@
 #define TIMER_TIP                    1
 #define TIMER_CARET                  2
 #define WM_APP_SNAP_READY            (WM_APP + 5) /* from snap.c's thread: elements were found */
+#define WM_APP_PRESENT_LOST          (WM_APP + 9) /* move this capture to the GDI window */
 #define ACCENT                       0x1A8CFF
 #define MAX_WINS                     1024
 #define MAX_CHAIN                    16
@@ -33,6 +34,7 @@
 #define T_LENS                       11
 #define T_LAST                       T_LENS /* the tools are T_RECT .. T_LAST */
 #define T_COUNT                      12
+#define MORE_TOOLS                   ((1 << T_ELLIPSE) | (1 << T_LINE) | (1 << T_MARKER) | (1 << T_NUMBER) | (1 << T_SPOT) | (1 << T_LENS))
 #define LENS_Z0                      2     /* the magnifier's factor at size 0 */
 #define DR_NONE                      0
 #define DR_MOVE                      1
@@ -41,6 +43,8 @@
 #define DR_BUTTON                    4
 #define DR_AMOVE                     5
 #define DR_AGRAB                     6
+#define DR_BAR                       9
+#define DR_SLIDER                    8
 #define DR_TSEL                      7 /* selecting in the text being typed */
 #define EDGE_L                       1
 #define EDGE_T                       2
@@ -66,8 +70,12 @@
 #define B_BACK                       30
 #define B_REC                        31
 #define B_LAST                       B_REC /* the commands are B_UNDO .. B_LAST */
-#define TB_ITEMS                     23    /* entries of kTbOrder, separators included; kTbPlain has two less */
+#define B_MORE                       32
+#define TB_ITEMS                     22    /* entries of kTbOrder, separators included */
 #define B_SIZE                       40
+#define B_FINE                       58
+#define SLIDER_UNITS                 3
+#define BAR_ITEM_CAP                 (TB_ITEMS + 14)
 #define B_COLOR                      50
 #define ACT_COPY                     0
 #define ACT_SAVE                     1
@@ -112,6 +120,7 @@
 #define AN_TOOL                      0
 #define AN_COLOR                     4
 #define AN_SIZE                      8
+#define AN_CUSTOM                    12    /* byte: size chosen independently of the presets */
 #define AN_PT                        16
 #define AN_NPT                       24
 #define AN_CAP                       28
@@ -145,6 +154,9 @@
 #define VIS_CANVAS_VER               228
 #define VIS_CRECT                    232
 #define VIS_BYTES                    248
+#define TBKEY_PROP_TOOL              35
+#define TBKEY_SIZE                   48    /* high word: slider value, in source pixels */
+#define TBKEY_FOCUS                  40
 
 /* Item */
 #define ITEM_ID                      0
@@ -210,6 +222,7 @@
 #define OV_HAS_ACT                   2176
 #define OV_TE                        2184
 #define OV_TE_ON                     2184
+#define OV_TE_CUSTOM                 2185  /* byte: text editing retains the size mode */
 #define OV_TE_POS                    2188
 #define OV_TE_CARET                  2196 /* WORD: the caret, in WCHARs of buf */
 #define OV_TE_ANCHOR                 2198 /* WORD: the selection's other end (= caret: none) */
@@ -249,19 +262,13 @@
 #define OV_C_NWSE                    2736
 #define OV_C_NESW                    2744
 #define OV_PICK_MON                  2752 /* the picker's monitor, client coordinates */
-#define OV_RULER_AX                  2768 /* RulerGeom (ruler.h): ax, ay, bx, by, cx, cy, px, py */
-#define OV_RULER_AY                  2772
-#define OV_RULER_BX                  2776
-#define OV_RULER_BY                  2780
-#define OV_RULER_CX                  2784
-#define OV_RULER_CY                  2788
-#define OV_RULER_PX                  2792
-#define OV_RULER_PY                  2796
-#define OV_RULER_DRAG                2800 /* 0 none, 1 A, 2 B */
-#define OV_RULER                     2804 /* byte: this overlay is the screen ruler */
-#define OV_RULER_ON                  2805 /* byte: there is a measurement to show */
-#define OV_RECORD                    2806 /* byte: the selection starts a screen recording */
-#define OV_BYTES                     2808
+#define OV_RECORD                    2768 /* byte: the selection starts a screen recording */
+#define OV_FINISHING                 2769 /* byte: an output action is in progress */
+#define OV_STARTING                  2770 /* byte: the overlay is preparing the first frame */
+#define OV_PRESENT_LOST              2771 /* byte: a GDI recovery has been queued */
+#define OV_SESSION                   2772 /* dword: changes when a new overlay becomes active */
+#define OV_KEY_FOCUS                 2776 /* toolbar item id or zero */
+#define OV_BYTES                     2784
 
 /* element sizes */
 #define OV_FONTS_BYTES               16
@@ -278,7 +285,7 @@
 #define P_ICON                        6
 #define P_ICON_ON                     7    /* the tool in use */
 #define P_ICON_OFF                    8    /* nothing to undo or redo */
-#define P_OK                          9    /* the check mark */
+#define P_OK                          9    /* the main copy action */
 #define P_HIDE                        10   /* a color that would not show on the bar ... */
 #define P_SHOWN                       11   /* ... is drawn as this in the size discs */
 #define P_RING                        12   /* around the color in use */
@@ -290,3 +297,5 @@
 #define P_WARN                        18   /* its text when the page was lost, */
 #define P_ACCENT                      19   /* its check mark */
 #define P_COUNT                       20
+
+#define VIS_BAR_ROWS 145 /* byte; one or two compact rows */

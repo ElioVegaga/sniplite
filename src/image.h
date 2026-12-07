@@ -10,6 +10,8 @@ int clip_get_image(HWND owner, Img *out, bool text);
 
 bool image_load(const WCHAR *path, Img *out);
 bool image_save(const WCHAR *path, const uint32_t *px, int stride, int w, int h); /* by extension */
+/* Publish a PNG without replacing one already there; path receives the actual name. */
+bool image_save_next_png(WCHAR *path, int cap, const uint32_t *px, int stride, int w, int h);
 bool text_image(const WCHAR *text, Img *out); /* sized for the monitor under the cursor */
 bool text_image_at(const WCHAR *text, float scale, int max_width, Img *out);
 

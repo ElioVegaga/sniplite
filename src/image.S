@@ -21,6 +21,7 @@
 #define K_WICBitmapPaletteTypeCustom 0
 #define K_GMEM_MOVEABLE 2
 #define K_CF_DIB 8
+#define K_CF_DIBV5 17
 #define K_CF_UNICODETEXT 13
 #define K_CF_HDROP 15
 #define K_BI_RGB 0
@@ -538,7 +539,7 @@ SFUNC white_matte
 
 /* ---- WIC files --------------------------------------------------------------------- */
 
-/* bool image_save(const WCHAR *path, const uint32_t *px, int stride, int w, int h) */
+/* Encode to a private file. Pick the encoder using the final name. */
 #define IS_ST 40
 #define IS_ENC 48
 #define IS_FR 56
@@ -553,7 +554,8 @@ SFUNC white_matte
 #define IS_N 112
 #define IS_J 116
 #define IS_H 224                        /* the 5th argument */
-FUNC image_save
+#define IS_FORMAT_PATH 232              /* the 6th argument */
+FUNC image_encode_file
         PUSHREG rbx
         PUSHREG rbp
         PUSHREG rsi
@@ -592,7 +594,7 @@ FUNC image_save
         test eax, eax
         js .Lis_out
         mov byte ptr [rsp + IS_CREATED], 1
-        mov rcx, r12
+        mov rcx, qword ptr [rsp + IS_FORMAT_PATH]
         call container_for
         mov rcx, rbx
         mov rdx, rax
@@ -937,6 +939,8 @@ FUNC clip_put_image
         mov rsi, rax                    /* g */
         mov rcx, rax
         API GlobalLock
+        test rax, rax
+        jz .Lpi_free
         xorps xmm0, xmm0
         movups xmmword ptr [rax], xmm0
         movups xmmword ptr [rax + 16], xmm0
@@ -977,6 +981,8 @@ FUNC clip_put_image
         test eax, eax
         jz .Lpi_free
         API EmptyClipboard
+        test eax, eax
+        jz .Lpi_close_fail
         mov ecx, K_CF_DIB
         mov rdx, rsi
         API SetClipboardData
@@ -986,6 +992,8 @@ FUNC clip_put_image
         jz .Lpi_free
         mov eax, 1
         jmp .Lpi_ret
+.Lpi_close_fail:
+        API CloseClipboard
 .Lpi_free:
         mov rcx, rsi
         API GlobalFree
@@ -1030,6 +1038,8 @@ FUNC clip_put_text
         mov rdi, rax
         mov rcx, rax
         API GlobalLock
+        test rax, rax
+        jz .Lpt_free
         mov rdx, rdi
         mov rdi, rax
         mov rcx, r12
@@ -1042,6 +1052,8 @@ FUNC clip_put_text
         test eax, eax
         jz .Lpt_free
         API EmptyClipboard
+        test eax, eax
+        jz .Lpt_close_fail
         mov ecx, K_CF_UNICODETEXT
         mov rdx, rdi
         API SetClipboardData
@@ -1051,6 +1063,8 @@ FUNC clip_put_text
         jz .Lpt_free
         mov eax, 1
         jmp .Lpt_ret
+.Lpt_close_fail:
+        API CloseClipboard
 .Lpt_free:
         mov rcx, rdi
         API GlobalFree
@@ -1079,13 +1093,23 @@ SFUNC dib_to_img
         mov rbx, rcx                    /* bh */
         mov rsi, rdx                    /* size */
         mov rdi, r8                     /* out */
+        mov byte ptr [rsp + 96], 0      /* explicit alpha mask */
         cmp rsi, BIH_BYTES
         jb .Ldi_fail
         mov eax, dword ptr [rbx + BIH_SIZE]
-        cmp rax, BIH_BYTES
-        jb .Ldi_fail
         cmp rax, rsi
         ja .Ldi_fail
+        cmp eax, BIH_BYTES
+        je .Ldi_size_ok
+        cmp eax, BIH_BYTES + 12        /* headers with three or four inline masks */
+        je .Ldi_size_ok
+        cmp eax, BIH_BYTES + 16
+        je .Ldi_size_ok
+        cmp eax, 108                    /* BITMAPV4HEADER */
+        je .Ldi_size_ok
+        cmp eax, 124                    /* BITMAPV5HEADER */
+        jne .Ldi_fail
+.Ldi_size_ok:
         mov r12d, dword ptr [rbx + BIH_WIDTH]   /* w */
         mov r13d, dword ptr [rbx + BIH_HEIGHT]
         mov ecx, r13d
@@ -1096,6 +1120,10 @@ SFUNC dib_to_img
         jle .Ldi_fail
         test r13d, r13d
         jle .Ldi_fail
+        mov eax, r12d
+        imul rax, r13
+        cmp rax, 1 << 28               /* the same pixel limit as img_create */
+        ja .Ldi_fail
         cmp word ptr [rbx + BIH_PLANES], 1
         jne .Ldi_fail
         /* off = biSize + colors * 4 (+ the masks of a plain BITMAPINFOHEADER) */
@@ -1126,6 +1154,8 @@ SFUNC dib_to_img
         add r15, 16
 .Ldi_stride:
         movzx ecx, word ptr [rbx + BIH_BITCOUNT]
+        cmp ecx, 32
+        ja .Ldi_fail
         mov r14d, r12d
         imul r14, rcx
         add r14, 31
@@ -1163,16 +1193,29 @@ SFUNC dib_to_img
         test eax, eax
         jz .Ldi_std32
         cmp eax, K_BI_BITFIELDS
+        je .Ldi_masks
+        cmp eax, K_BI_ALPHABITFIELDS
         jne .Ldi_gdi
+.Ldi_masks:
         cmp dword ptr [rbx + BIH_BYTES], 0xFF0000       /* masks after the 40-byte header */
         jne .Ldi_gdi
         cmp dword ptr [rbx + BIH_BYTES + 4], 0xFF00
         jne .Ldi_gdi
         cmp dword ptr [rbx + BIH_BYTES + 8], 0xFF
         jne .Ldi_gdi
+        cmp dword ptr [rbx + BIH_SIZE], BIH_BYTES + 16
+        jae .Ldi_alpha_mask
+        cmp eax, K_BI_ALPHABITFIELDS
+        jne .Ldi_std32
+        cmp dword ptr [rbx + BIH_SIZE], BIH_BYTES
+        jne .Ldi_gdi
+.Ldi_alpha_mask:
+        /* An explicit mask also covers the all-transparent case. */
+        cmp dword ptr [rbx + BIH_BYTES + 12], 0xFF000000
+        sete byte ptr [rsp + 96]
 .Ldi_std32:
-        /* Use alpha only when it carries information (all 0 or all 255 means opaque):
-         * the AND and OR of every pixel tell whether any alpha is below 255 or above 0. */
+        /* The AND and OR of every pixel tell whether any alpha is below 255 or
+         * above 0. An unmarked all-zero alpha channel is unused. */
         mov eax, r12d
         mov ecx, r13d
         imul rcx, rax                   /* w * h pixels */
@@ -1218,7 +1261,9 @@ SFUNC dib_to_img
         je 1f
         shr r9d, 24
         setnz bpl
-1:      /* rows: d = out->px + y * w, s = bits + stride * (top-down ? y : h - 1 - y) */
+        or bpl, byte ptr [rsp + 96]
+1:
+        /* rows: d = out->px + y * w, s = bits + stride * (top-down ? y : h - 1 - y) */
         mov r15, rsi
         cmp dword ptr [rbx + BIH_HEIGHT], 0
         jl 1f
@@ -1302,6 +1347,8 @@ SFUNC hdrop_first
         cmp rdi, DF_BYTES
         jb .Lhd_unlock
         mov eax, dword ptr [rsi + DF_PFILES]
+        cmp eax, DF_BYTES
+        jb .Lhd_unlock
         cmp rax, rdi
         jae .Lhd_unlock
         lea r13, [rsi + rax]            /* p */
@@ -1309,6 +1356,8 @@ SFUNC hdrop_first
         sub r14, rax                    /* bytes after pFiles */
         cmp dword ptr [rsi + DF_FWIDE], 0
         je .Lhd_ansi
+        test al, 1
+        jnz .Lhd_unlock
         shr r14, 1
         xor edx, edx
 .Lhd_wlen:
@@ -1323,6 +1372,8 @@ SFUNC hdrop_first
         jz .Lhd_unlock
         cmp rdx, r14
         jae .Lhd_unlock                 /* no terminator */
+        cmp rdx, 32767
+        ja .Lhd_unlock
         mov rcx, r13
         call wcs_dup
         mov r12, rax
@@ -1339,6 +1390,10 @@ SFUNC hdrop_first
 .Lhd_aend:
         test rax, rax
         jz .Lhd_unlock
+        cmp rax, r14
+        jae .Lhd_unlock                 /* no terminator */
+        cmp rax, 32767
+        ja .Lhd_unlock
         mov r14, rax                    /* n */
         xor ecx, ecx
         xor edx, edx
@@ -1377,6 +1432,53 @@ SFUNC hdrop_first
         ret
         ENDF
 
+/* int clip_read_dib(UINT format, Img *out): the clipboard is already open. */
+SFUNC clip_read_dib
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        ALLOC 32
+        ENDPROLOG
+        mov ebx, ecx
+        mov rsi, rdx
+        API IsClipboardFormatAvailable
+        test eax, eax
+        jz .Lcr_none
+        mov ecx, ebx
+        API GetClipboardData
+        test rax, rax
+        jz .Lcr_fail
+        mov rbx, rax
+        mov rcx, rax
+        API GlobalLock
+        test rax, rax
+        jz .Lcr_fail
+        mov rdi, rax
+        mov rcx, rbx
+        API GlobalSize
+        mov rcx, rdi
+        mov rdx, rax
+        mov r8, rsi
+        call dib_to_img
+        movzx esi, al
+        mov rcx, rbx
+        API GlobalUnlock
+        mov eax, esi
+        xor eax, 1
+        jmp .Lcr_ret
+.Lcr_fail:
+        mov eax, EXIT_FAIL
+        jmp .Lcr_ret
+.Lcr_none:
+        mov eax, EXIT_NOTHING
+.Lcr_ret:
+        add rsp, 32
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+        ENDF
+
 /* int clip_get_image(HWND owner, Img *out, bool text) */
 #define GI_TEXT 112                     /* the caller's slot of the third argument */
 FUNC clip_get_image
@@ -1401,35 +1503,37 @@ FUNC clip_get_image
         jnz 1f
         mov eax, EXIT_FAIL
         jmp .Lgi_ret
-1:      mov edi, EXIT_NOTHING           /* rc */
+1:
+        mov edi, EXIT_NOTHING           /* neither image format was offered yet */
         xor r12d, r12d                  /* file */
         xor r13d, r13d                  /* text */
-        mov ecx, K_CF_DIB
-        API IsClipboardFormatAvailable
+        xor ecx, ecx
+.Lgi_format:
+        API EnumClipboardFormats        /* original formats precede synthetic conversions */
         test eax, eax
         jz .Lgi_drop
-        mov ecx, K_CF_DIB
-        API GetClipboardData
-        test rax, rax
-        jz .Lgi_drop
-        mov rbx, rax
-        mov rcx, rax
-        API GlobalLock
-        test rax, rax
+        cmp eax, K_CF_DIBV5
+        je .Lgi_primary
+        cmp eax, K_CF_DIB
+        je .Lgi_primary
+        mov ecx, eax
+        jmp .Lgi_format
+.Lgi_primary:
+        mov r14d, eax
+        mov ecx, eax
+        mov rdx, rsi
+        call clip_read_dib
+        mov edi, eax
+        test eax, eax
         jz .Lgi_close
-        mov r14, rax
-        mov rcx, rbx
-        API GlobalSize
-        mov rcx, r14
-        mov rdx, rax
-        mov r8, rsi
-        call dib_to_img
-        xor edi, edi
-        test al, al
-        setz dil                        /* EXIT_OK or EXIT_FAIL */
-        mov rcx, rbx
-        API GlobalUnlock
-        jmp .Lgi_close
+        mov ecx, K_CF_DIB + K_CF_DIBV5
+        sub ecx, r14d                   /* try the other image format if the first failed */
+        mov rdx, rsi
+        call clip_read_dib
+        cmp eax, EXIT_NOTHING
+        cmovne edi, eax
+        cmp edi, EXIT_NOTHING
+        jne .Lgi_close
 .Lgi_drop:
         mov ecx, K_CF_HDROP
         API IsClipboardFormatAvailable
@@ -1474,6 +1578,14 @@ FUNC clip_get_image
         inc rdx
         jmp .Lgi_tlen
 .Lgi_tend:
+        cmp edx, 20000
+        jne 1f
+        movzx ecx, word ptr [r14 + rdx*2 - 2]
+        sub ecx, 0xD800
+        cmp ecx, 0x400
+        jae 1f
+        dec edx                         /* keep the UTF-16 limit between characters */
+1:
         mov rcx, r14
         call wcs_dup
         mov r13, rax
