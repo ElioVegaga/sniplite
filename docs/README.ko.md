@@ -41,7 +41,7 @@
 
 [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest)에서 최신 설치 파일을 받으세요.
 
-설치가 필요 없는 포터블 버전도 두 가지 있습니다. `sniplite_<버전>_portable_x64.exe` 와 텍스트 인식 모듈을 포함한 `sniplite_<버전>_portable_with_OCR_x64.zip` 입니다.
+일반 포터블 버전은 `sniplite_<버전>_portable_x64.exe`입니다. 오프라인 OCR을 사용하려면 쓰기 권한이 있는 폴더에서 `sniplite_<버전>_portable_with_OCR_x64.exe`를 실행하세요. 처음 텍스트를 인식할 때 같은 위치에 `ocr/` 폴더가 생깁니다. 7-Zip으로 이 EXE의 압축을 풀고 안에 있는 `sniplite.exe`를 실행해도 됩니다.
 
 > [!TIP]
 > 아이콘은 작업 표시줄 오른쪽 끝에 있습니다. 보이지 않으면 그곳의 작은 화살표를 누르세요. 항상 보이게 하려면 Windows 설정에서 "기타 시스템 트레이 아이콘"을 검색해 sniplite를 켜세요.

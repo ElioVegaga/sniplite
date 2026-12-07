@@ -41,7 +41,7 @@
 
 Récupérez le dernier installeur dans [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
-Il existe aussi deux versions portables, sans installation : `sniplite_<version>_portable_x64.exe`, et `sniplite_<version>_portable_with_OCR_x64.zip`, qui contient le module de reconnaissance de texte.
+La version portable standard est `sniplite_<version>_portable_x64.exe`. Pour la reconnaissance de texte hors ligne, lancez `sniplite_<version>_portable_with_OCR_x64.exe` depuis un dossier où vous pouvez écrire. À la première reconnaissance, le programme y crée le dossier `ocr/`. Vous pouvez aussi extraire cet EXE avec 7-Zip et lancer le fichier `sniplite.exe` qu’il contient.
 
 > [!TIP]
 > L'icône se trouve à droite de la barre des tâches ; si vous ne la voyez pas, cliquez sur la petite flèche. Pour la garder visible, cherchez « Autres icônes de la barre d'état système » dans les paramètres de Windows et activez sniplite.

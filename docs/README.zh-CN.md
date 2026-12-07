@@ -41,7 +41,7 @@
 
 到 [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest) 下载最新版安装。
 
-也有两个免安装的便携版：`sniplite_<版本>_portable_x64.exe`，以及自带文字识别模块的 `sniplite_<版本>_portable_with_OCR_x64.zip`。解压 ZIP 后，直接运行与 `ocr/` 文件夹同级的 `sniplite.exe`。
+普通便携版是 `sniplite_<版本>_portable_x64.exe`。需要离线文字识别，可以把 `sniplite_<版本>_portable_with_OCR_x64.exe` 放在可写目录中运行，首次识别时会在旁边生成 `ocr/` 文件夹。也可以用 7-Zip 解压这个 EXE，再运行里面的 `sniplite.exe`。
 
 > [!TIP]
 > 图标在任务栏右下角，没看到的话点一下那里的小箭头。想让它一直显示，在 Windows 设置里搜索“其他系统托盘图标”，把 sniplite 打开。

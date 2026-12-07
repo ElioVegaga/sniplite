@@ -31,7 +31,7 @@ function PlainDirectory([string]$Path) {
     }
 }
 
-function Plan([string]$Name, [string]$Ver) {
+function Plan([string]$Name, [string]$Ver, [string]$Format) {
     if ($Name -notmatch '^pack-[0-9]+-[0-9]+$' -or $Ver -notmatch '^[0-9]+(\.[0-9]+){2}([.-][A-Za-z0-9]+)*$') {
         throw 'Invalid package stage or version.'
     }
@@ -39,8 +39,11 @@ function Plan([string]$Name, [string]$Ver) {
     PlainDirectory $stageDir
     $previous = Join-Path $stageDir 'previous'
     if ($null -ne (Attributes $previous)) { PlainDirectory $previous }
-    foreach ($file in @('sniplite_win_setup_amd64.exe', "sniplite_${Ver}_portable_x64.exe",
-            "sniplite_${Ver}_portable_with_OCR_x64.zip", 'sniplite_ocr.zip', 'sniplite_ocr_runtime.zip')) {
+    $ocr = if ($Format -ceq 'SNIPLITE_PACK_1') { "sniplite_${Ver}_portable_with_OCR_x64.zip" }
+           else { "sniplite_${Ver}_portable_with_OCR_x64.exe" }
+    $files = @('sniplite_win_setup_amd64.exe', "sniplite_${Ver}_portable_x64.exe",
+        $ocr, 'sniplite_ocr.zip', 'sniplite_ocr_runtime.zip')
+    foreach ($file in $files) {
         $parent = if ($file -eq 'sniplite_ocr.zip' -or $file -eq 'sniplite_ocr_runtime.zip') { $build } else { $dist }
         [pscustomobject]@{
             New = Join-Path $stageDir $file
@@ -64,7 +67,12 @@ function HashFile([string]$Path) {
 
 function ReadJournal {
     $lines = [IO.File]::ReadAllLines($journal)
-    if ($lines.Length -ne 8 -or $lines[0] -cne 'SNIPLITE_PACK_1') {
+    # The first writer used a literal backslash and n between records.
+    if ($lines.Length -eq 1 -and $lines[0].StartsWith('SNIPLITE_PACK_1\n')) {
+        $lines = $lines[0] -split '\\n'
+    }
+    if (-not (($lines.Length -eq 8 -and $lines[0] -ceq 'SNIPLITE_PACK_1') -or
+              ($lines.Length -eq 8 -and $lines[0] -ceq 'SNIPLITE_PACK_2'))) {
         throw 'Unknown package journal format.'
     }
     $entries = @(
@@ -76,7 +84,7 @@ function ReadJournal {
             [pscustomobject]@{ OldHash = $old; NewHash = $Matches[2] }
         }
     )
-    [pscustomobject]@{ Stage = $lines[1]; Version = $lines[2]; Entries = $entries }
+    [pscustomobject]@{ Format = $lines[0]; Stage = $lines[1]; Version = $lines[2]; Entries = $entries }
 }
 
 function CleanStage([string]$Name, $Plan) {
@@ -94,7 +102,7 @@ function CleanStage([string]$Name, $Plan) {
 }
 
 function Restore($State) {
-    $plan = @(Plan $State.Stage $State.Version)
+    $plan = @(Plan $State.Stage $State.Version $State.Format)
     if ($State.Entries.Count -ne $plan.Count) { throw 'Incomplete package journal.' }
     $moves = [Collections.Generic.List[object]]::new()
     for ($i = $plan.Count - 1; $i -ge 0; $i--) {
@@ -135,7 +143,8 @@ try {
         Restore (ReadJournal)
     }
 
-    $plan = @(Plan $Stage $Version)
+    $format = 'SNIPLITE_PACK_2'
+    $plan = @(Plan $Stage $Version $format)
     $stageDir = Join-Path $build $Stage
     if ([IO.Directory]::GetFileSystemEntries($stageDir).Length -ne $plan.Count) {
         throw "Unexpected files in the package stage: $stageDir"
@@ -157,18 +166,18 @@ try {
             [pscustomobject]@{ NewHash = HashFile $item.New; OldHash = $oldHash }
         }
     )
-    $state = [pscustomobject]@{ Stage = $Stage; Version = $Version; Entries = $entries }
+    $state = [pscustomobject]@{ Format = $format; Stage = $Stage; Version = $Version; Entries = $entries }
     $null = [IO.Directory]::CreateDirectory($dist)
     $null = [IO.Directory]::CreateDirectory((Join-Path $stageDir 'previous'))
     $record = Join-Path $stageDir 'transaction'
     $file = [IO.File]::Open($record, 'CreateNew', 'Write', 'None')
     try {
-        $lines = @('SNIPLITE_PACK_1', $Stage, $Version)
+        $lines = @($format, $Stage, $Version)
         foreach ($entry in $entries) {
             $old = if ($entry.OldHash) { $entry.OldHash } else { '-' }
             $lines += "$old $($entry.NewHash)"
         }
-        $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join "\n"))
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($lines -join [Environment]::NewLine))
         $file.Write($bytes, 0, $bytes.Length)
         $file.Flush($true)
     } finally { $file.Dispose() }

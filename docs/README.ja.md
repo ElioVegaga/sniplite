@@ -41,7 +41,7 @@
 
 [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest) から最新版のインストーラーを入手してください。
 
-インストール不要のポータブル版も 2 つあります。`sniplite_<バージョン>_portable_x64.exe` と、文字認識モジュールを含む `sniplite_<バージョン>_portable_with_OCR_x64.zip` です。
+通常のポータブル版は `sniplite_<バージョン>_portable_x64.exe` です。オフライン文字認識を使う場合は、書き込み可能なフォルダーで `sniplite_<バージョン>_portable_with_OCR_x64.exe` を実行してください。初回の文字認識時に同じ場所に `ocr/` フォルダーが作成されます。この EXE を 7-Zip で展開し、中の `sniplite.exe` を実行することもできます。
 
 > [!TIP]
 > アイコンはタスクバーの右端にあります。見当たらないときは、そこの小さな矢印をクリックしてください。常に表示するには、Windows の設定で **その他のシステム トレイ アイコン** を検索し、sniplite をオンにします。

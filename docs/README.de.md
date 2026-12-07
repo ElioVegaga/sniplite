@@ -41,7 +41,7 @@
 
 Den neuesten Installer gibt es unter [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
-Dazu gibt es zwei portable Versionen ohne Installation: `sniplite_<Version>_portable_x64.exe` und `sniplite_<Version>_portable_with_OCR_x64.zip`, die das Texterkennungsmodul mitbringt.
+Die portable Standardausgabe heißt `sniplite_<Version>_portable_x64.exe`. Für die Offline-Texterkennung starten Sie `sniplite_<Version>_portable_with_OCR_x64.exe` in einem beschreibbaren Ordner. Bei der ersten Texterkennung legt das Programm dort den Ordner `ocr/` an. Alternativ können Sie die EXE mit 7-Zip entpacken und die enthaltene `sniplite.exe` starten.
 
 > [!TIP]
 > Das Symbol sitzt am rechten Ende der Taskleiste; ist es nicht zu sehen, klicken Sie dort auf den kleinen Pfeil. Damit es sichtbar bleibt, suchen Sie in den Windows-Einstellungen nach „Weitere Taskleistensymbole“ und schalten sniplite ein.

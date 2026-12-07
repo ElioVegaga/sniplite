@@ -41,7 +41,7 @@
 
 Get the latest installer from [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
-There are two portable versions too, with nothing to install: `sniplite_<version>_portable_x64.exe`, and `sniplite_<version>_portable_with_OCR_x64.zip`, with the text recognition module. Extract the ZIP and run the executable beside its `ocr/` folder.
+The standard portable is `sniplite_<version>_portable_x64.exe`. For offline text recognition, run `sniplite_<version>_portable_with_OCR_x64.exe` from a writable folder. It creates the `ocr/` folder on first use. You can also extract the EXE with 7-Zip and run the `sniplite.exe` inside.
 
 > [!TIP]
 > The icon is at the right end of the taskbar; click the small arrow there if you do not see it. To keep it in view, search Windows Settings for "Other system tray icons" and turn sniplite on.

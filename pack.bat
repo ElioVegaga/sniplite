@@ -1,11 +1,11 @@
 @echo off
-rem The three files of a release, into build\dist. Run build.bat first.
+rem The three executables of a release, into build\dist. Run build.bat first.
 rem
 rem   sniplite_win_setup_amd64.exe                    the installer. Its name never changes: installed
 rem                                                   copies ask for it by name when they update
 rem   sniplite_<version>_portable_x64.exe             sniplite.exe by itself: nothing to install, it runs
 rem                                                   from wherever it is put
-rem   sniplite_<version>_portable_with_OCR_x64.zip    the program and the ready-to-use ocr folder next to it
+rem   sniplite_<version>_portable_with_OCR_x64.exe    runs directly, or extracts to sniplite.exe and ocr/
 rem
 rem The module is zipped here, with the tar that comes with Windows, out of build\ocr: onnxruntime.dll,
 rem the two models, the four files of the Visual C++ runtime that DLL needs and the licenses of its
@@ -62,7 +62,8 @@ set STAGE=build\%STAGE_NAME%
 mkdir %STAGE% || exit /b 1
 set INSTALLER=sniplite_win_setup_amd64.exe
 set PORTABLE=sniplite_%V%_portable_x64.exe
-set PORTABLE_OCR=sniplite_%V%_portable_with_OCR_x64.zip
+set OCR_EXE=sniplite_%V%_portable_with_OCR_x64.exe
+set PAYLOAD=portable.zip
 set ZIP=sniplite_ocr.zip
 set RUNTIME_ZIP=sniplite_ocr_runtime.zip
 "%TAR%" -a -c -f %STAGE%\%ZIP% -C build %MODULE% ocr/NOTICE.txt %LICENSES% || goto :fail
@@ -71,15 +72,17 @@ call :sized %STAGE%\%ZIP% MODULE_BYTES || goto :fail
 call :sized %STAGE%\%RUNTIME_ZIP% RUNTIME_BYTES || goto :fail
 copy /y build\%INSTALLER% %STAGE%\%INSTALLER% >nul || goto :fail
 copy /y build\sniplite.exe %STAGE%\%PORTABLE% >nul || goto :fail
-"%TAR%" -a -c -f %STAGE%\%PORTABLE_OCR% -C build sniplite.exe %MODULE% ocr/NOTICE.txt %LICENSES% || goto :fail
+"%TAR%" -a -c -f %STAGE%\%PAYLOAD% -C build sniplite.exe %MODULE% ocr/NOTICE.txt %LICENSES% || goto :fail
+copy /b /y build\sniplite.exe+%STAGE%\%PAYLOAD% %STAGE%\%OCR_EXE% >nul || goto :fail
+del /q %STAGE%\%PAYLOAD% || goto :fail
 
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command ^
  "$publish=[scriptblock]::Create([IO.File]::ReadAllText('pack-publish.ps1')); & $publish -Stage $env:STAGE_NAME -Version $env:V" || exit /b 1
-for %%f in (%D%\%INSTALLER% %D%\%PORTABLE% %D%\%PORTABLE_OCR% build\%ZIP% build\%RUNTIME_ZIP%) do echo %%~nxf  %%~zf bytes
+for %%f in (%D%\%INSTALLER% %D%\%PORTABLE% %D%\%OCR_EXE% build\%ZIP% build\%RUNTIME_ZIP%) do echo %%~nxf  %%~zf bytes
 exit /b 0
 
 :fail
-for %%f in (%INSTALLER% %PORTABLE% %PORTABLE_OCR% %ZIP% %RUNTIME_ZIP%) do if exist %STAGE%\%%f del /q %STAGE%\%%f
+for %%f in (%INSTALLER% %PORTABLE% %OCR_EXE% %PAYLOAD% %ZIP% %RUNTIME_ZIP%) do if exist %STAGE%\%%f del /q %STAGE%\%%f
 rmdir %STAGE%
 exit /b 1
 
