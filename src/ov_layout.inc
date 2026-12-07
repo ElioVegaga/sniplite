@@ -69,6 +69,9 @@
 #define TB_ITEMS                     23    /* entries of kTbOrder, separators included; kTbPlain has two less */
 #define B_SIZE                       40
 #define B_COLOR                      50
+#define B_CUSTOM                     58 /* custom color swatch and color dialog */
+#define B_SAMPLE                     59 /* pick an annotation color from the screenshot */
+#define B_FILL                       60 /* outline, solid fill */
 #define ACT_COPY                     0
 #define ACT_SAVE                     1
 #define ACT_PIN                      2
@@ -118,6 +121,7 @@
 #define AN_TEXT                      32
 #define AN_NTEXT                     40
 #define AN_NUM                       44
+#define AN_FILL                      44 /* rectangle/ellipse only; shares the number tool's field */
 #define AN_BYTES                     48
 
 /* Op */
@@ -261,7 +265,10 @@
 #define OV_RULER                     2804 /* byte: this overlay is the screen ruler */
 #define OV_RULER_ON                  2805 /* byte: there is a measurement to show */
 #define OV_RECORD                    2806 /* byte: the selection starts a screen recording */
-#define OV_BYTES                     2808
+#define OV_STYLE_PICK                2807 /* byte: sampling a drawing color, keeping the capture */
+#define OV_FILL                      2808 /* default for new rectangles/ellipses */
+#define OV_STYLE_SKIP                2812 /* byte: suppress the sampler's second click */
+#define OV_BYTES                     2816
 
 /* element sizes */
 #define OV_FONTS_BYTES               16

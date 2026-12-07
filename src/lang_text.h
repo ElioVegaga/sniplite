@@ -1028,6 +1028,10 @@ X(COLOR_BLUE, "蓝色", "藍色", "Blue", "青", "파랑", "Bleu", "Blau", "Azul
 X(COLOR_PURPLE, "紫色", "紫色", "Purple", "紫", "보라", "Violet", "Violett", "Morado")
 X(COLOR_BLACK, "黑色", "黑色", "Black", "黒", "검정", "Noir", "Schwarz", "Negro")
 X(COLOR_WHITE, "白色", "白色", "White", "白", "흰색", "Blanc", "Weiß", "Blanco")
+X(COLOR_CUSTOM, "自定义颜色…", "自訂顏色…", "Custom color…", "色を選択…", "사용자 지정 색…", "Couleur personnalisée…", "Eigene Farbe…", "Color personalizado…")
+X(COLOR_SAMPLE, "屏幕取色（Esc 或右键取消）", "螢幕取色（Esc 或右鍵取消）", "Pick screen color (Esc or right click to cancel)", "画面から色を取得（Esc または右クリックで取消）", "화면 색 선택 (Esc 또는 오른쪽 클릭으로 취소)", "Prélever une couleur (Échap ou clic droit pour annuler)", "Bildschirmfarbe wählen (Esc oder Rechtsklick: abbrechen)", "Elegir color de pantalla (Esc o clic derecho para cancelar)")
+X(SHAPE_OUTLINE, "空心", "空心", "Outline", "枠線", "윤곽선", "Contour", "Umriss", "Contorno")
+X(SHAPE_FILL, "实心填充", "實心填滿", "Solid fill", "塗りつぶし", "단색 채우기", "Remplissage uni", "Vollfüllung", "Relleno sólido")
 X(OV_SAVE_FAILED,
   "保存失败，请检查路径和权限。", "儲存失敗，請檢查路徑和權限。", "Save failed. Check the path and permissions.",
   "保存に失敗しました。パスと権限を確認してください。", "저장 실패. 경로와 권한을 확인하세요.",

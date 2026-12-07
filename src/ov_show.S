@@ -949,6 +949,9 @@ FUNC ov_begin_ex
         mov dword ptr OV(OV_TOOL), T_NONE
         mov dword ptr OV(OV_SIZE_IDX), 1
         mov dword ptr OV(OV_COLOR_IDX), 0
+        mov byte ptr OV(OV_STYLE_PICK), 0
+        mov byte ptr OV(OV_STYLE_SKIP), 0
+        mov dword ptr OV(OV_FILL), 0
         mov qword ptr OV(OV_HOVER), 0   /* hover, tip */
         mov dword ptr OV(OV_LEVEL), 0
         mov byte ptr OV(OV_HAS_ACT), 0
@@ -1984,6 +1987,22 @@ FUNC grab_target
         imul rcx, rcx, AN_BYTES
         add rcx, qword ptr OV(OV_ANN)
         mov eax, dword ptr [rcx + AN_TOOL]
+        lea edx, [rax - T_RECT]
+        cmp edx, T_ELLIPSE - T_RECT
+        ja .Lgt_solid
+        cmp dword ptr [rcx + AN_FILL], 0
+        je 1f
+        /* With a drawing tool active, keep the interior available for drawing over it. */
+        movups xmm0, xmmword ptr [rcx]
+        movups xmm1, xmmword ptr [rcx + 16]
+        movups xmm2, xmmword ptr [rcx + 32]
+        lea rcx, [rsp + GT_A]
+        movups xmmword ptr [rcx], xmm0
+        movups xmmword ptr [rcx + 16], xmm1
+        movups xmmword ptr [rcx + 32], xmm2
+        mov dword ptr [rcx + AN_FILL], 0
+        jmp 1f
+.Lgt_solid:
         MOSAIC_OR_LENS eax
         jne 1f
         movups xmm0, xmmword ptr [rcx]          /* solid: held by its frame, like a */
@@ -2014,6 +2033,8 @@ HFUNC cursor_for, 48
         ALLOC 32
         ENDPROLOG
         mov rbx, rcx
+        cmp byte ptr OV(OV_STYLE_PICK), 0
+        jne .Lcf_cross
         cmp byte ptr OV(OV_PICKER), 0
         jne .Lcf_cross
         cmp dword ptr OV(OV_PHASE), PH_EDIT
@@ -2229,6 +2250,8 @@ FUNC begin_draw
         mov edx, dword ptr OV(OV_SIZE_IDX)
         call tool_px
         mov dword ptr OV(OV_ACT + AN_SIZE), eax
+        lea rcx, OV(OV_ACT)
+        call ov_style_begin
         lea rcx, OV(OV_ACT)
         mov rdx, rbx
         call anno_push
@@ -2678,6 +2701,9 @@ FUNC on_button
         ALLOC 32
         ENDPROLOG
         mov ebx, ecx
+        call ov_style_command
+        test al, al
+        jnz .Lob_refresh
         cmp byte ptr OV(OV_TE_ON), 0
         je .Lob_normal
         lea eax, [rbx - B_SIZE]

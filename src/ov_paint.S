@@ -66,6 +66,7 @@
 #define PB_SIZES 1
 #define PB_COLORS 2
 #define PB_ORDER 4                      /* "to the front", "to the back", at the left: an annotation is picked */
+#define PB_FILL 8                       /* outline and solid fill, for rectangles and ellipses */
 /* present.h parts */
 #define PR_TOP 0
 #define PR_LABEL 1
@@ -138,7 +139,7 @@
 .Lpanel_pass: .byte PASS_LABEL, PASS_MAG, PASS_BAR, PASS_BAR, PASS_TIP
 /* by tool: the runs of its property bar (a mosaic has no color, a spotlight neither
  * size nor color; the magnifier's sizes are its factors) */
-.Lpb_of: .byte 0, PB_SIZES | PB_COLORS, PB_SIZES | PB_COLORS, PB_SIZES | PB_COLORS, PB_SIZES | PB_COLORS
+.Lpb_of: .byte 0, PB_SIZES | PB_COLORS | PB_FILL, PB_SIZES | PB_COLORS | PB_FILL, PB_SIZES | PB_COLORS, PB_SIZES | PB_COLORS
          .byte PB_SIZES | PB_COLORS, PB_SIZES | PB_COLORS, PB_SIZES, PB_SIZES | PB_COLORS, PB_SIZES | PB_COLORS
          .byte 0, PB_SIZES | PB_COLORS
         .if . - .Lpb_of - T_COUNT
@@ -183,7 +184,7 @@ ovp_scale_key:
 .Lrad:          .space 12               /* the size discs' radii: rad[i] * O.s */
 .Ltw:           .space 4                /* tool bar width */
 .Lth:           .space 4                /* bar height */
-.Lpw:           .space 4 * PB_ORDER * 2 /* property bar width by what it holds (PB_*); 0: no bar */
+.Lpw:           .space 4 * PB_FILL * 2 /* property bar width by what it holds (PB_*); 0: no bar */
 .Lmag_w:        .space 4
 .Lmag_h:        .space 4
 /* measured text widths: valid for one font (handle, scale), measuring DC and language */
@@ -370,14 +371,19 @@ SFUNC scale_tab
 3:      test edx, PB_COLORS
         jz 4f
         lea eax, [rax + rcx*8]
+        lea eax, [rax + rcx*2]                 /* eight swatches, custom color, screen sampler */
         add eax, dword ptr [rip + .Ls9]
 4:      test edx, PB_ORDER
         jz 5f
         lea eax, [rax + rcx*2]
         add eax, dword ptr [rip + .Ls9]
-5:      mov dword ptr [r8 + rdx*4], eax
+5:      test edx, PB_FILL
+        jz 6f
+        lea eax, [rax + rcx*2]
+        add eax, dword ptr [rip + .Ls9]
+6:      mov dword ptr [r8 + rdx*4], eax
         inc edx
-        cmp edx, PB_ORDER * 2
+        cmp edx, PB_FILL * 2
         jb 2b
         mov eax, dword ptr Ov(OV_S)
         mov dword ptr [rip + .Lst_key], eax
@@ -915,6 +921,9 @@ ENDF
  * the text is the run's first one plus the id's place in the run. Clobbers rcx. */
 SFUNC tip_text
         ENDPROLOG
+        lea eax, [rcx - B_CUSTOM]
+        cmp eax, B_FILL + 1 - B_CUSTOM
+        jbe .Ltip_style
         lea eax, [rcx - T_RECT]
         cmp eax, T_LAST - T_RECT
         ja 1f
@@ -945,6 +954,8 @@ SFUNC tip_text
         ret
 4:      lea rax, [rip + .Lw_empty]
         ret
+.Ltip_style:
+        jmp ov_style_tip
 ENDF
 
 /* eax = what the property bar holds (PB_*), ecx = the picked annotation's tool, else
@@ -1078,12 +1089,18 @@ FUNC tb_items
         jb 3b
         add r8d, dword ptr [rip + .Ls9]
 4:      test al, PB_COLORS
-        jz .Lti_count
+        jz .Lti_fill
         mov edx, B_COLOR
 5:      TB_ITEM edx
         inc edx
-        cmp edx, B_COLOR + 8
+        cmp edx, B_COLOR + 10
         jb 5b
+.Lti_fill:
+        test al, PB_FILL
+        jz .Lti_count
+        add r8d, dword ptr [rip + .Ls9]
+        TB_ITEM B_FILL
+        TB_ITEM B_FILL + 1
 .Lti_count:
         mov rax, rsi                            /* (end - it) / ITEM_BYTES */
         sub rax, qword ptr [rsp + 32]
@@ -1175,8 +1192,11 @@ HFUNC tb_hit, 16
         jz 10f
         HIT_RUN B_SIZE, 3
 10:     test r10d, PB_COLORS
+        jz 11f
+        HIT_RUN B_COLOR, 10
+11:     test r10d, PB_FILL
         jz 8f
-        HIT_RUN B_COLOR, 8
+        HIT_RUN B_FILL, 2
 8:      mov eax, -1                             /* the bars' background */
         jmp 9f
 7:      xor eax, eax
@@ -1730,6 +1750,8 @@ FUNC place_toolbar
 14:     movsxd rax, r12d
         shl rax, 35
         or rsi, rax
+        call ov_style_key
+        or rsi, rax
         mov qword ptr [rbx + VIS_TB_KEY], rsi
         add rsp, 896
         pop r15
@@ -1835,6 +1857,11 @@ FUNC compute_visual
         call place_label
         mov rcx, rbx
         call place_toolbar
+        cmp byte ptr Ov(OV_STYLE_PICK), 0
+        je .Lcv_not_sample
+        mov rcx, rbx
+        call place_magnifier
+.Lcv_not_sample:
         xorps xmm0, xmm0
         movdqu xmmword ptr [rsp + CV_A], xmm0
         movdqu xmmword ptr [rsp + CV_PB], xmm0
@@ -2063,6 +2090,8 @@ ENDF
         .endif
 SFUNC item_look
         ENDPROLOG
+        cmp ecx, B_CUSTOM
+        jae .Lil_style
         xor r8d, r8d                            /* active */
         mov eax, edx
         and eax, 15                             /* O.tool */
@@ -2118,11 +2147,15 @@ SFUNC item_look
         mov r11, rdx                            /* a size disc: its color */
         shr r11, 6
         and r11d, 15                            /* color index + 1 */
+        cmp r11d, 9                             /* the custom color may change without changing its index */
+        je .Lil_style
+        test r11d, r11d
         jz 7f
         shl r11d, 5
         or eax, r11d
         mov r11, rdx
         shr r11, 35
+        and r11d, 15
         cmp r11, T_MOSAIC
         jne 9f
         or eax, 0x10
@@ -2140,6 +2173,9 @@ SFUNC item_look
         cmp r11d, r10d
         jne 9b
         or eax, 0x200
+        ret
+.Lil_style:                              /* styles and the custom swatch depend on the high key bits */
+        mov rax, rdx
         ret
 ENDF
 
@@ -4726,7 +4762,11 @@ FUNC draw_toolbar
         cmp ebp, eax
         jne 2f
         mov r12d, 1
-2:      xor r13d, r13d                          /* disabled */
+2:      mov ecx, ebp
+        call ov_style_active
+        movzx eax, al
+        or r12d, eax
+        xor r13d, r13d                          /* disabled */
         cmp ebp, B_UNDO
         jne 3f
         cmp dword ptr Ov(OV_NOPS), 0
@@ -4769,7 +4809,13 @@ FUNC draw_toolbar
 5:      mov rcx, rbx
         lea rdx, [rsp + DT_TMP]
         call d_fill
-6:      mov eax, r14d                           /* ix = r.left + (bs - isz) * 0.5f, iy alike */
+6:      mov rcx, rbx
+        mov edx, ebp
+        lea r8, [rdi + ITEM_RC]
+        call ov_style_button
+        test al, al
+        jnz .Ldt_next
+        mov eax, r14d                           /* ix = r.left + (bs - isz) * 0.5f, iy alike */
         sub eax, dword ptr [rip + .Ls18]
         xorps xmm0, xmm0
         cvtsi2ss xmm0, eax
@@ -4908,6 +4954,7 @@ FUNC draw_toolbar
         mov ecx, dword ptr Ov(OV_TIP)
         mov rdx, qword ptr [rsi + VIS_TB_KEY]
         shr rdx, 35                             /* the property bar's tool */
+        and edx, 15
         call tip_text
         mov r8, rax
         lea rcx, [rsp + DT_B]
@@ -5148,6 +5195,12 @@ SFUNC paint_rect
         call draw_magnifier
         jmp 5f
 4:      call draw_toolbar
+        cmp byte ptr Ov(OV_STYLE_PICK), 0
+        je 5f
+        lea rcx, [rsp + PB_S]
+        lea rdx, [rsp + PB_B]
+        lea r8, Ov(OV_VIS)
+        call draw_magnifier
 5:      test r14d, D_HANDLE                     /* the selection handle, as draw_frame draws it */
         jz 6f
         RCOPY([rsp+PB_TMP], [rsp+PB_B])
@@ -5298,8 +5351,11 @@ SFUNC tall_rows
         OVERLAP rcx, r11, 3f
         jmp 9f
 3:      lea r11, [r10 + VIS_TIP]                /* draw_toolbar's text */
+        cmp byte ptr Ov(OV_STYLE_PICK), 0
+        jne .Lrows_mag
         cmp dword ptr Ov(OV_PHASE), PH_SELECT
         jne 4f
+.Lrows_mag:
         lea r11, [r10 + VIS_MAG]                /* draw_magnifier's */
 4:      OVERLAP rcx, r11, 5f
         jmp 9f

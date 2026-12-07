@@ -76,6 +76,8 @@ A click on the size label above a selection opens the same box: the position and
 
 With no tool chosen, anything drawn on a capture can be dragged to another place; with the text tool, a click on a text types into it and a drag moves it.
 
+Rectangle and ellipse have **Outline** and **Solid fill** buttons at the right of the property bar. Choose a style before drawing, or select a shape to change it; color and fill changes can be undone. The **+ color swatch** opens a custom color dialog. The **eyedropper** beside it picks a color from the captured screen: click a pixel to use it for the selected annotation and the next drawing, or press Esc / right click to cancel without losing the capture.
+
 While typing a text, the arrow keys, Home, End and a click move the caret; Shift or a drag selects, and what you type replaces the selection.
 
 Capture and copy has no key until you set one on the Hotkeys page of Settings: with it, a selection is copied as soon as the mouse lets go of it, with no tool bar in between. The color picker has no key either until you set one there; it is also in the tray menu, and `sniplite pick` opens it. A click copies the color under the cursor as #RRGGBB, Shift switches between that and R, G, B, and Esc or a right click closes it.

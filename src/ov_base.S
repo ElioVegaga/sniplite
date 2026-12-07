@@ -118,8 +118,11 @@ kPalLight:      .long 0xF7F7F7, 0xBDBDBD, 0xD0D0D0, 0xCCE4F7, 0xE5E5E5, 0xD4D4D4
         .globl kPalDark
 kPalDark:       .long 0x2B2B2B, 0x4F4F4F, 0x4A4A4A, 0x1F4E79, 0x3D3D3D, 0x4A4A4A, 0xE4E4E4, 0x8CC8FF, 0x6A6A6A, 0x6CCB5F
                 .long 0x000000, 0x7A7A7A, 0x8CC8FF, 0x767676, 0x2B2B2B, 0x5A5A5A, 0xF0F0F0, 0xCFCFCF, 0xFFB060, 0x60B0FF
+        .section .data$ov_colors,"dw"
+        .balign 4
         .globl kColors
-kColors:        .long 0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA, 0x000000, 0xFFFFFF
+kColors:        .long 0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA, 0x000000, 0xFFFFFF, 0x1A8CFF
+        .section .rdata$ov_base,"dr"
 /* tool_px indexes these five as one table: keep them together, in this order */
         .globl kStroke
 kStroke:        .long 2, 4, 8
@@ -1794,9 +1797,22 @@ FUNC anno_render
         lea rdx, [rsp + AR_RC]
         mov r8d, dword ptr [rbx + AN_SIZE]
         mov r9d, dword ptr [rbx + AN_COLOR]
+        cmp dword ptr [rbx + AN_FILL], 0
+        je .Lar_rect_outline
+        mov r8d, r9d
+        call d_fill
+        jmp .Lar_ret
+.Lar_rect_outline:
         call d_frame
         jmp .Lar_ret
 .Lar_ellipse:
+        cmp dword ptr [rbx + AN_FILL], 0
+        je .Lar_ellipse_outline
+        mov rcx, rbx
+        mov rdx, rsi
+        call ov_style_ellipse
+        jmp .Lar_ret
+.Lar_ellipse_outline:
         CORNERS eax, edx, r8d, r9d, r11, r13, ecx
         xorps xmm4, xmm4
         cvtsi2ss xmm4, dword ptr [rbx + AN_SIZE]        /* w */

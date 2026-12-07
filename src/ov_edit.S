@@ -875,6 +875,17 @@ FUNC ove_hit
         mov ecx, dword ptr [rbx + AN_TOOL]
         cmp ecx, T_LAST
         ja .Lh_ret
+        lea eax, [rcx - T_RECT]
+        cmp eax, T_ELLIPSE - T_RECT
+        ja .Lh_outline
+        cmp dword ptr [rbx + AN_FILL], 0
+        je .Lh_outline
+        mov rcx, rbx
+        mov rdx, qword ptr [rsi + CX_PX]
+        mov r8d, dword ptr [rsi + CX_S4]
+        call ov_style_hit
+        jmp .Lh_ret
+.Lh_outline:
         mov rdi, qword ptr [rbx + AN_PT]        /* p0 */
         lea r12, [rdi + r8*8 - 8]               /* p1 */
         lea rdx, [rip + .Lh_tab]
@@ -2720,7 +2731,7 @@ FUNC prop_color_idx
         cmp dword ptr [rdx + rax*4], ecx
         je .Lpo_ret
         inc eax
-        cmp eax, 8
+        cmp eax, 9
         jb .Lpo_loop
         mov eax, -1
 .Lpo_ret:
