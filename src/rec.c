@@ -8,6 +8,7 @@
 #include "draw.h"
 #include "rec.h"
 #include "config.h"
+#include "image.h"
 #include "lang.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -114,6 +115,8 @@ typedef struct {
     RECT region;
     uint8_t *nv12;
     bool staging_ready;
+    bool gdi_mode;
+    Img gdi;
     RECT cursor_patch;
 
     IMFSinkWriter *writer;
@@ -483,6 +486,57 @@ static HRESULT rec_open_output(Rec *r, HMONITOR mon, RECT region)
     return selected;
 }
 
+static HRESULT rec_open_gdi(Rec *r, HMONITOR mon, RECT region)
+{
+    MONITORINFO mi = {sizeof mi};
+    if (!GetMonitorInfoW(mon, &mi))
+        return E_FAIL;
+    RECT selected;
+    if (!IntersectRect(&selected, &region, &mi.rcMonitor))
+        return E_INVALIDARG;
+    int w = (selected.right - selected.left) & ~1;
+    int h = (selected.bottom - selected.top) & ~1;
+    if (w < 2 || h < 2)
+        return E_INVALIDARG;
+    if (!img_create(&r->gdi, w, h))
+        return E_OUTOFMEMORY;
+    r->gdi_mode = true;
+    r->out_w = w;
+    r->out_h = h;
+    r->region = (RECT){selected.left, selected.top, selected.left + w, selected.top + h};
+    r->rotation = DXGI_MODE_ROTATION_IDENTITY;
+    return S_OK;
+}
+
+static HRESULT rec_grab_gdi(Rec *r, bool *got)
+{
+    *got = false;
+    HDC sdc = GetDC(NULL);
+    if (!sdc)
+        return E_FAIL;
+    bool ok = BitBlt(r->gdi.dc, 0, 0, r->out_w, r->out_h, sdc, r->region.left, r->region.top, SRCCOPY) != FALSE;
+    ReleaseDC(NULL, sdc);
+    if (!ok)
+        return E_FAIL;
+    CURSORINFO ci = {sizeof ci};
+    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
+        ICONINFO ii = {0};
+        if (GetIconInfo(ci.hCursor, &ii)) {
+            int cx = ci.ptScreenPos.x - (int)ii.xHotspot - r->region.left;
+            int cy = ci.ptScreenPos.y - (int)ii.yHotspot - r->region.top;
+            DrawIconEx(r->gdi.dc, cx, cy, ci.hCursor, 0, 0, 0, NULL, DI_NORMAL);
+            if (ii.hbmMask)
+                DeleteObject(ii.hbmMask);
+            if (ii.hbmColor)
+                DeleteObject(ii.hbmColor);
+        }
+    }
+    GdiFlush();
+    bgra_to_nv12(r, (const uint8_t *)r->gdi.px, r->out_w * 4, (RECT){0, 0, r->out_w, r->out_h});
+    *got = true;
+    return S_OK;
+}
+
 static HRESULT rec_open_staging(Rec *r)
 {
     D3D11_TEXTURE2D_DESC d = {0};
@@ -499,6 +553,8 @@ static HRESULT rec_open_staging(Rec *r)
 
 static HRESULT rec_grab(Rec *r, UINT timeout, bool *got)
 {
+    if (r->gdi_mode)
+        return rec_grab_gdi(r, got);
     *got = false;
     DXGI_OUTDUPL_FRAME_INFO fi = {0};
     IDXGIResource *res = NULL;
@@ -698,6 +754,8 @@ static HRESULT rec_close(Rec *r)
     }
     mem_free(r->nv12);
     r->nv12 = NULL;
+    img_destroy(&r->gdi);
+    r->gdi_mode = false;
     mem_free(r->cur.data);
     if (r->mf_started && r->mf_shutdown)
         r->mf_shutdown();
@@ -753,9 +811,23 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, RecOptions optio
 
     HMONITOR mon = MonitorFromRect(&region, MONITOR_DEFAULTTONEAREST);
     hr = rec_open_output(r, mon, region);
-    if (FAILED(hr))
-        return hr;
-    hr = rec_open_staging(r);
+    if (SUCCEEDED(hr))
+        hr = rec_open_staging(r);
+    if (FAILED(hr)) {
+        if (r->dupl) {
+            IDXGIOutputDuplication_Release(r->dupl);
+            r->dupl = NULL;
+        }
+        if (r->ctx) {
+            ID3D11DeviceContext_Release(r->ctx);
+            r->ctx = NULL;
+        }
+        if (r->dev) {
+            ID3D11Device_Release(r->dev);
+            r->dev = NULL;
+        }
+        hr = rec_open_gdi(r, mon, region);
+    }
     if (FAILED(hr))
         return hr;
 
@@ -888,7 +960,7 @@ static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause, HANDLE c
             continue;
         }
         bool got = false;
-        HRESULT hr = r->dupl ? rec_grab(r, have ? 0 : 100, &got) : DXGI_ERROR_ACCESS_LOST;
+        HRESULT hr = (r->gdi_mode || r->dupl) ? rec_grab(r, have ? 0 : 100, &got) : DXGI_ERROR_ACCESS_LOST;
         if (hr == DXGI_ERROR_ACCESS_LOST) { /* made again, four times a second; until then the last frame goes on */
             if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
                 break;
