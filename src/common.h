@@ -21,7 +21,7 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define SNIPLITE_VERSION L"1.7.1"
+#define SNIPLITE_VERSION L"1.7.2"
 
 #ifndef DAEMON_CLASS
 #define DAEMON_CLASS L"sniplite.daemon"

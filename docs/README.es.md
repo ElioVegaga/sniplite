@@ -157,7 +157,7 @@ sniplite sigue el idioma de Windows. Para usar otro, abre los ajustes desde el i
 
 **¿Cómo se actualiza?**
 
-Una vez al día, sniplite pregunta a GitHub si hay una versión más reciente. Si la hay, aparece un aviso abajo a la derecha que abre la página de actualización. La instalación automática requiere un instalador de confianza firmado con la misma clave. También puedes descargarlo desde Releases. Solo se comprueba el número de versión y no se envía nada; puedes desactivarlo en los ajustes. Las versiones portables no buscan actualizaciones: descarga la nueva en [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+Una vez al día, sniplite pregunta a GitHub si hay una versión más reciente. Si la hay, aparece un aviso abajo a la derecha que abre la página de actualización. La actualización usa el instalador de la versión oficial en GitHub. También puedes descargarlo desde Releases. Solo se comprueba el número de versión y no se envía nada; puedes desactivarlo en los ajustes. Las versiones portables no buscan actualizaciones: descarga la nueva en [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
 **¿Cómo se desinstala?**
 

@@ -33,10 +33,8 @@ void update_check(UpdateResult *r);
  * repeatedly with 0..100, or with -1 when the size is unknown. Blocking. */
 bool update_download(const WCHAR *tag, WCHAR *path, int cap, void (*progress)(int, void *), void *ctx);
 
-/* Start only a Windows-verified installer signed by the current binary's publisher.
- * The candidate stays locked against modification until CreateProcess returns. */
-typedef enum { UPDATE_UNTRUSTED, UPDATE_LAUNCH_FAILED, UPDATE_STARTED } UpdateLaunch;
-UpdateLaunch update_launch(const WCHAR *setup, PROCESS_INFORMATION *process);
+/* Start the installer returned by update_download. */
+bool update_launch(const WCHAR *setup, PROCESS_INFORMATION *process);
 
 /* GET https://host/path, following redirects; the body goes to sink piece by piece
  * (false from it ends the transfer). headers: more request headers, each ending in

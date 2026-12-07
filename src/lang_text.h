@@ -5,13 +5,6 @@
  * sniplite.com (CONSOLE), the installer (SETUP), sniplite.exe (neither).
  * A row's texts take the same % arguments in the same order. */
 
-#if !defined(SETUP)
-X(U_UNTRUSTED, "无法验证更新，请手动安装。", "無法驗證更新，請手動安裝。", "Update unverified. Install manually.",
-  "更新を検証できません。手動でインストールしてください。", "업데이트를 검증할 수 없습니다. 직접 설치하세요.",
-  "Mise à jour non vérifiée. Installez-la manuellement.", "Update ungeprüft. Bitte manuell installieren.",
-  "Actualización sin verificar. Instálala manualmente.")
-#endif
-
 #if defined(CONSOLE)
 
 X(HELP,

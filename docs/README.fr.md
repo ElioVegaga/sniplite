@@ -157,7 +157,7 @@ sniplite suit la langue de Windows. Pour en utiliser une autre, ouvrez les préf
 
 **Comment le mettre à jour ?**
 
-Une fois par jour, sniplite demande à GitHub s'il existe une version plus récente. Si oui, une notification apparaît en bas à droite, et ouvre la page de mise à jour. L'installation automatique exige un installeur approuvé et signé avec la même clé. Il est aussi disponible dans Releases. Seul le numéro de version est vérifié, rien n'est envoyé ; vous pouvez désactiver cela dans les préférences. Les versions portables ne recherchent pas les mises à jour : téléchargez la nouvelle depuis [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+Une fois par jour, sniplite demande à GitHub s'il existe une version plus récente. Si oui, une notification apparaît en bas à droite, et ouvre la page de mise à jour. La mise à jour utilise l’installeur de la version officielle sur GitHub. Il est aussi disponible dans Releases. Seul le numéro de version est vérifié, rien n'est envoyé ; vous pouvez désactiver cela dans les préférences. Les versions portables ne recherchent pas les mises à jour : téléchargez la nouvelle depuis [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
 **Comment le désinstaller ?**
 

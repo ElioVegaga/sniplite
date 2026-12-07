@@ -159,7 +159,7 @@ F3 贴出当前剪贴板的内容。直接贴图时会保留剪贴板，要让 F
 
 **怎么更新？**
 
-软件每天会到 GitHub 看一眼有没有新版本，有的话右下角会提示，点击提示会打开更新页。自动安装要求安装程序可信，并且使用同一签名密钥。也可以在 Releases 手动下载。只查版本号，不上传任何数据，不想要可以在首选项里关掉。便携版不检查更新，需要新版本时到 [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest) 重新下载。
+软件每天会到 GitHub 看一眼有没有新版本，有的话右下角会提示，点击提示会打开更新页。更新时会从 GitHub 官方发布页下载安装包。也可以在 Releases 手动下载。只查版本号，不上传任何数据，不想要可以在首选项里关掉。便携版不检查更新，需要新版本时到 [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest) 重新下载。
 
 **怎么卸载？**
 

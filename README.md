@@ -157,7 +157,7 @@ sniplite follows the language of Windows. To use another, open Settings from the
 
 **How do I update?**
 
-Once a day sniplite asks GitHub whether there is a newer version. If there is, a notification appears at the bottom right, and opens the update page. Automatic installation requires a trusted installer signed with the same key. You can also download it from Releases. Only the version number is checked and nothing is uploaded; you can turn this off in Settings. The portable versions do not look for updates: get the new one from [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+Once a day sniplite asks GitHub whether there is a newer version. If there is, a notification appears at the bottom right, and opens the update page. Updates use the installer from the official GitHub release. You can also download it from Releases. Only the version number is checked and nothing is uploaded; you can turn this off in Settings. The portable versions do not look for updates: get the new one from [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
 **How do I uninstall it?**
 

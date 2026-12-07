@@ -702,8 +702,7 @@ static void upd_fetched(bool ok)
     PROCESS_INFORMATION pi;
     HANDLE t = NULL;
     S.installing = true;
-    UpdateLaunch launch = update_launch(S.setup, &pi);
-    if (launch == UPDATE_STARTED) {
+    if (update_launch(S.setup, &pi)) {
         CloseHandle(pi.hThread);
         t = CreateThread(NULL, 0, install_thread, pi.hProcess, 0, NULL);
         if (t)
@@ -714,7 +713,7 @@ static void upd_fetched(bool ok)
     if (!t) {
         S.busy = S.installing = false;
         DeleteFileW(S.setup);
-        upd_status(launch == UPDATE_UNTRUSTED ? T(U_UNTRUSTED) : T(U_INSTALL_FAILED));
+        upd_status(T(U_INSTALL_FAILED));
         upd_buttons(true, true);
     }
 }

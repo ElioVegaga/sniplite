@@ -97,7 +97,7 @@ static int cmd_update(int ac, WCHAR **av, bool json)
     static const WCHAR *kState[] = {L"error", L"none", L"latest", L"newer"};
     UpdateResult r;
     update_check(&r);
-    bool installed = false, untrusted = false;
+    bool installed = false;
     int code = r.state == UPD_ERROR ? EXIT_FAIL : EXIT_OK;
     if (install && r.state == UPD_NEWER) {
         WCHAR setup[MAX_PATH];
@@ -106,9 +106,7 @@ static int cmd_update(int ac, WCHAR **av, bool json)
         code = EXIT_FAIL;
         if (update_download(r.tag, setup, MAX_PATH, NULL, NULL)) {
             PROCESS_INFORMATION pi;
-            UpdateLaunch launch = update_launch(setup, &pi);
-            untrusted = launch == UPDATE_UNTRUSTED;
-            if (launch == UPDATE_STARTED) {
+            if (update_launch(setup, &pi)) {
                 DWORD rc = 1;
                 WaitForSingleObject(pi.hProcess, 120000);
                 if (GetExitCodeProcess(pi.hProcess, &rc) && rc == 0) {
@@ -127,14 +125,9 @@ static int cmd_update(int ac, WCHAR **av, bool json)
                  SNIPLITE_VERSION, r.tag);
         if (install)
             str_addf(&out, L",\"installed\":%s", installed ? L"true" : L"false");
-        if (untrusted)
-            str_add(&out, L",\"error\":\"untrusted_installer\"");
         str_add(&out, L"}\n");
     } else if (installed) {
         str_addf(&out, T(UPDATED), r.tag);
-    } else if (untrusted) {
-        str_add(&out, T(U_UNTRUSTED));
-        str_add(&out, L"\n");
     } else if (code != EXIT_OK) {
         str_add(&out, r.state == UPD_ERROR ? T(NET_FAILED) : T(UPD_FAILED));
     } else if (r.state == UPD_NEWER) {

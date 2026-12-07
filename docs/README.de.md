@@ -157,7 +157,7 @@ sniplite richtet sich nach der Sprache von Windows. Für eine andere öffnen Sie
 
 **Wie aktualisiere ich es?**
 
-Einmal am Tag fragt sniplite bei GitHub nach einer neueren Version. Gibt es eine, erscheint unten rechts ein Hinweis, der die Update-Seite öffnet. Für die automatische Installation muss das Installationsprogramm vertrauenswürdig und mit demselben Schlüssel signiert sein. Es steht auch unter Releases zum Download bereit. Geprüft wird nur die Versionsnummer, hochgeladen wird nichts; in den Einstellungen lässt sich das abschalten. Die portablen Versionen suchen nicht nach Updates: Die neue Version gibt es unter [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
+Einmal am Tag fragt sniplite bei GitHub nach einer neueren Version. Gibt es eine, erscheint unten rechts ein Hinweis, der die Update-Seite öffnet. Updates verwenden das Installationsprogramm aus dem offiziellen GitHub-Release. Es steht auch unter Releases zum Download bereit. Geprüft wird nur die Versionsnummer, hochgeladen wird nichts; in den Einstellungen lässt sich das abschalten. Die portablen Versionen suchen nicht nach Updates: Die neue Version gibt es unter [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest).
 
 **Wie deinstalliere ich es?**
 

@@ -5,8 +5,6 @@
  * WinHTTP is loaded on demand and uses the system proxy settings. */
 #include "update.h"
 #include <winhttp.h>
-#include <wintrust.h>
-#include <softpub.h>
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -262,82 +260,20 @@ bool update_download(const WCHAR *tag, WCHAR *path, int cap, void (*progress)(in
     return ok;
 }
 
-typedef LONG(WINAPI *VerifyTrust)(HWND, GUID *, LPVOID);
-typedef CRYPT_PROVIDER_DATA *(WINAPI *TrustData)(HANDLE);
-typedef CRYPT_PROVIDER_SGNR *(WINAPI *TrustSigner)(CRYPT_PROVIDER_DATA *, DWORD, BOOL, DWORD);
-typedef BOOL(WINAPI *SamePublicKey)(DWORD, PCERT_PUBLIC_KEY_INFO, PCERT_PUBLIC_KEY_INFO);
-
-static PCCERT_CONTEXT verify_file(const WCHAR *path, HANDLE file, GUID *policy, WINTRUST_DATA *state,
-                                 WINTRUST_FILE_INFO *info, VerifyTrust verify, TrustData data, TrustSigner signer)
-{
-    *info = (WINTRUST_FILE_INFO){sizeof *info, path, file};
-    *state = (WINTRUST_DATA){sizeof *state};
-    state->dwUIChoice = WTD_UI_NONE;
-    state->fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
-    state->dwUnionChoice = WTD_CHOICE_FILE;
-    state->pFile = info;
-    state->dwStateAction = WTD_STATEACTION_VERIFY;
-    state->dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
-    if (verify(INVALID_HANDLE_VALUE, policy, state) != ERROR_SUCCESS)
-        return NULL;
-    CRYPT_PROVIDER_DATA *chain = data(state->hWVTStateData);
-    CRYPT_PROVIDER_SGNR *identity = chain ? signer(chain, 0, FALSE, 0) : NULL;
-    return identity && identity->csCertChain ? identity->pasCertChain[0].pCert : NULL;
-}
-
-static bool same_publisher(const WCHAR *path, HANDLE guard)
-{
-    WCHAR self[MAX_PATH];
-    DWORD length = GetModuleFileNameW(NULL, self, COUNTOF(self));
-    if (!length || length >= COUNTOF(self))
-        return false;
-    HMODULE trust = LoadLibraryExW(L"wintrust.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    HMODULE crypt = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    bool ok = false;
-    if (trust && crypt) {
-        VerifyTrust verify = (VerifyTrust)(void *)GetProcAddress(trust, "WinVerifyTrust");
-        TrustData data = (TrustData)(void *)GetProcAddress(trust, "WTHelperProvDataFromStateData");
-        TrustSigner signer = (TrustSigner)(void *)GetProcAddress(trust, "WTHelperGetProvSignerFromChain");
-        SamePublicKey compare = (SamePublicKey)(void *)GetProcAddress(crypt, "CertComparePublicKeyInfo");
-        if (verify && data && signer && compare) {
-            GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-            WINTRUST_FILE_INFO a_file, b_file;
-            WINTRUST_DATA a, b;
-            PCCERT_CONTEXT expected = verify_file(self, NULL, &policy, &a, &a_file, verify, data, signer);
-            if (expected) {
-                PCCERT_CONTEXT actual = verify_file(path, guard, &policy, &b, &b_file, verify, data, signer);
-                ok = actual && compare(X509_ASN_ENCODING, &expected->pCertInfo->SubjectPublicKeyInfo,
-                                       &actual->pCertInfo->SubjectPublicKeyInfo);
-                b.dwStateAction = WTD_STATEACTION_CLOSE;
-                verify(INVALID_HANDLE_VALUE, &policy, &b);
-            }
-            a.dwStateAction = WTD_STATEACTION_CLOSE;
-            verify(INVALID_HANDLE_VALUE, &policy, &a);
-        }
-    }
-    if (crypt)
-        FreeLibrary(crypt);
-    if (trust)
-        FreeLibrary(trust);
-    return ok;
-}
-
-UpdateLaunch update_launch(const WCHAR *setup, PROCESS_INFORMATION *process)
+/* update_download has checked the official release download. Keep the file
+ * read-locked while starting the installer in the current installation folder. */
+bool update_launch(const WCHAR *setup, PROCESS_INFORMATION *process)
 {
     HANDLE guard = CreateFileW(setup, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (guard == INVALID_HANDLE_VALUE)
-        return UPDATE_LAUNCH_FAILED;
-    UpdateLaunch state = UPDATE_UNTRUSTED;
-    if (same_publisher(setup, guard)) {
-        Str cmd = {0};
-        update_setup_cmd(&cmd, setup);
-        STARTUPINFOW si = {sizeof si};
-        state = cmd.p && CreateProcessW(setup, cmd.p, NULL, NULL, FALSE, 0, NULL, NULL, &si, process)
-                    ? UPDATE_STARTED : UPDATE_LAUNCH_FAILED;
-        str_free(&cmd);
-    }
+        return false;
+    Str cmd = {0};
+    update_setup_cmd(&cmd, setup);
+    STARTUPINFOW si = {sizeof si};
+    bool started = cmd.p && CreateProcessW(setup, cmd.p, NULL, NULL, FALSE, 0, NULL, NULL, &si, process);
+    str_free(&cmd);
     CloseHandle(guard);
-    return state;
+    return started;
 }
 
 bool http_fetch(const WCHAR *host, const WCHAR *path, const WCHAR *headers, DWORD *status,

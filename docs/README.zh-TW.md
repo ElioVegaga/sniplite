@@ -157,7 +157,7 @@
 
 **怎麼更新？**
 
-軟體每天會到 GitHub 看一眼有沒有新版本，有的話右下角會提示，點擊提示會開啟更新頁面。自動安裝需要使用同一簽署金鑰的可信任安裝程式。也可以在 Releases 手動下載。只查版本號，不上傳任何資料，不想要可以在偏好設定裡關掉。免安裝版不檢查更新，需要新版本時到 [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest) 重新下載。
+軟體每天會到 GitHub 看一眼有沒有新版本，有的話右下角會提示，點擊提示會開啟更新頁面。更新時會從 GitHub 官方發布頁下載安裝程式。也可以在 Releases 手動下載。只查版本號，不上傳任何資料，不想要可以在偏好設定裡關掉。免安裝版不檢查更新，需要新版本時到 [Releases](https://github.com/MrTangLuyao/sniplite/releases/latest) 重新下載。
 
 **怎麼解除安裝？**
 
