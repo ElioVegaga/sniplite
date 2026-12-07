@@ -659,6 +659,7 @@ static void hotkeys_configure(const Config *config)
 }
 
 static void update_toolbar_labels(const Config *cfg);
+static HWND tray_recorder(void);
 bool picker_live;
 BYTE picker_feedback;
 static WCHAR picked_value[40];
@@ -695,6 +696,11 @@ static void apply_config(const Config *in)
     } else if (!check && D.update_timer) {
         KillTimer(D.hwnd, TIMER_UPDATE);
         D.update_timer = false;
+    }
+    if (D.cfg.rec_border != c->rec_border) {
+        HWND recorder = tray_recorder();
+        if (recorder)
+            PostMessageW(recorder, REC_WM_BORDER, c->rec_border, 0);
     }
     D.cfg = *c;
     tray_refresh_tip();
@@ -1951,6 +1957,7 @@ static void once_check(void)
 }
 
 static volatile LONG g_rec_busy; /* a recording is starting or running: its helper process, until it ends */
+static volatile LONG g_rec_pid;  /* the helper this daemon launched */
 static HANDLE g_rec_cancel; /* signaled when the daemon exits during a recording */
 
 /* Is anything left? */
@@ -1987,6 +1994,8 @@ typedef struct {
     WCHAR name[NAME_CAP];
     WCHAR dir[MAX_PATH];
     int format;
+    RecOptions options;
+    bool border;
 } RecStart;
 
 /* What that thread tells the window thread when the helper has ended. */
@@ -2028,16 +2037,21 @@ static DWORD WINAPI rec_start_thread(void *arg)
         SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
         HANDLE result = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(RecOutput), NULL);
         const RecOutput *out = result ? MapViewOfFile(result, FILE_MAP_READ, 0, 0, sizeof *out) : NULL;
-        wsprintfW(cmd, L"\"%s\" --record %d %d %d %d \"%s\" %d %d", exe, rs->x, rs->y, rs->w, rs->h, path,
-                  (int)(INT_PTR)rs->stop, (int)(INT_PTR)result);
+        wsprintfW(cmd, L"\"%s\" --record %d %d %d %d \"%s\" %d %d %d %d %d %d %d", exe, rs->x, rs->y, rs->w, rs->h, path,
+                  (int)(INT_PTR)rs->stop, (int)(INT_PTR)result, (int)(INT_PTR)D.hwnd,
+                  rs->options.fps, rs->options.quality, rs->options.kbps, rs->border);
         STARTUPINFOW si = {sizeof si};
         PROCESS_INFORMATION pi;
         si.dwFlags = STARTF_FORCEOFFFEEDBACK;
         HANDLE handles[] = {rs->stop, result};
         ok = out && spawn_inheriting(exe, cmd, &si, handles, COUNTOF(handles), &pi);
         if (ok) {
+            InterlockedExchange(&g_rec_pid, (LONG)pi.dwProcessId);
+            PostMessageW(D.hwnd, WM_APP_REC_CHANGED, 0, 0);
             CloseHandle(pi.hThread);
             WaitForSingleObject(pi.hProcess, INFINITE);
+            InterlockedExchange(&g_rec_pid, 0);
+            PostMessageW(D.hwnd, WM_APP_REC_CHANGED, 0, 0);
             DWORD code = 1;
             GetExitCodeProcess(pi.hProcess, &code);
             CloseHandle(pi.hProcess);
@@ -2084,6 +2098,8 @@ bool record_begin(int x, int y, int w, int h)
     rs->at = at;
     rs->stop = stop;
     rs->format = D.cfg.rec_format;
+    rs->options = D.cfg.recording;
+    rs->border = D.cfg.rec_border;
     file_name(rs->name, at);
     lstrcpynW(rs->dir, D.cfg.rec_dir[0] ? D.cfg.rec_dir : D.cfg.save_dir, COUNTOF(rs->dir));
     HANDLE th = CreateThread(NULL, 0, rec_start_thread, rs, 0, NULL);
@@ -2338,14 +2354,16 @@ extern int ovp_scale_key;
 void prepare_capture_order(void)
 {
     static int last = -1;
-    int mode = (ocr_there ? 1 : 0) | (image_editing ? 2 : 0);
+    bool can_record = !image_editing && !g_rec_busy;
+    int mode = (ocr_there ? 1 : 0) | (image_editing ? 2 : 0) | (can_record ? 4 : 0);
     if (mode == last)
         return;
     last = mode;
     capture_count = 0;
     for (int i = 0; i < TB_ITEMS; ++i) {
         int id = kTbOrder[i];
-        if (((id == B_OCR || id == B_OCRCOPY) && !ocr_there) || (id == B_LONG && image_editing))
+        if (((id == B_OCR || id == B_OCRCOPY) && !ocr_there) || (id == B_LONG && image_editing) ||
+            (id == B_REC && !can_record))
             continue;
         capture_order[capture_count++] = id;
     }
@@ -2660,8 +2678,34 @@ enum {
     TM_DISABLE_HK,
     TM_SETTINGS,
     TM_HELP,
-    TM_EXIT
+    TM_EXIT,
+    TM_REC_PAUSE,
+    TM_REC_RESUME,
+    TM_REC_END
 };
+
+/* Private copies and --once processes can record on the same desktop. */
+static HWND tray_recorder(void)
+{
+    DWORD pid = (DWORD)InterlockedCompareExchange(&g_rec_pid, 0, 0);
+    HWND h = NULL;
+    if (!pid)
+        return NULL;
+    while ((h = FindWindowExW(NULL, h, REC_CLASS, NULL))) {
+        DWORD owner = 0;
+        GetWindowThreadProcessId(h, &owner);
+        if (owner == pid)
+            return h;
+    }
+    return NULL;
+}
+
+static int tray_rec_state(HWND h)
+{
+    return h ? (int)(INT_PTR)GetPropW(h, REC_STATE_PROP) : REC_IDLE;
+}
+
+static int tray_menu_rec_state = -1; /* snapshot while TrackPopupMenu runs */
 
 static void menu_item(HMENU m, UINT id, const WCHAR *text, int hk, bool enabled)
 {
@@ -2675,6 +2719,8 @@ static void menu_item(HMENU m, UINT id, const WCHAR *text, int hk, bool enabled)
 
 static void tray_menu(POINT at)
 {
+    if (tray_menu_rec_state != -1)
+        return;
     HMENU m = CreatePopupMenu();
     if (!m)
         return;
@@ -2682,6 +2728,13 @@ static void tray_menu(POINT at)
     menu_item(m, TM_PIN, T(M_PIN), HK_PIN, true);
     menu_item(m, TM_PICK, T(SC_PICKER), HK_PICK, true);
     menu_item(m, TM_RECORD, T(SC_REC), HK_RECORD, !g_rec_busy);
+    HWND recorder = tray_recorder();
+    int state = tray_rec_state(recorder);
+    if (state == REC_RUNNING || state == REC_ON_PAUSE) {
+        bool paused = state == REC_ON_PAUSE;
+        menu_item(m, paused ? TM_REC_RESUME : TM_REC_PAUSE, paused ? T(REC_TRAY_RESUME) : T(REC_TRAY_PAUSE), 0, true);
+        menu_item(m, TM_REC_END, T(REC_TRAY_END), 0, true);
+    }
     if (pin_count()) {
         HMENU pins = CreatePopupMenu();
         if (pins) {
@@ -2700,8 +2753,10 @@ static void tray_menu(POINT at)
     SetMenuDefaultItem(m, TM_CAPTURE, FALSE); /* bold: what a left click does */
     SetForegroundWindow(D.hwnd);              /* so the menu closes when clicking elsewhere */
     UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
+    tray_menu_rec_state = state;
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | align | TPM_BOTTOMALIGN, at.x, at.y,
                              0, D.hwnd, NULL);
+    tray_menu_rec_state = -1;
     PostMessageW(D.hwnd, WM_NULL, 0, 0);
     DestroyMenu(m);
     switch (cmd) {
@@ -2718,6 +2773,13 @@ static void tray_menu(POINT at)
     case TM_RECORD:
         if (!ov_active() && !g_rec_busy)
             ov_begin_record();
+        break;
+    case TM_REC_PAUSE:
+    case TM_REC_RESUME:
+    case TM_REC_END:
+        if (recorder && recorder == tray_recorder() && tray_rec_state(recorder) != REC_IDLE)
+            PostMessageW(recorder, REC_WM_CONTROL,
+                         cmd == TM_REC_END ? REC_CTL_END : cmd == TM_REC_PAUSE ? REC_CTL_PAUSE : REC_CTL_RESUME, 0);
         break;
     case TM_TOGGLE:
         pin_toggle_all();
@@ -2909,6 +2971,17 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     /* not a case of the switch: more cases there change the order of its tests, and put some before the capture key */
     if (m == WM_APP_REC_DONE) {
         rec_message(wp, lp);
+        return 0;
+    }
+    /* An already-open menu must not offer a stale action while the bar changes state. */
+    if (m == WM_APP_REC_CHANGED) {
+        HWND recorder = tray_recorder();
+        int state = tray_rec_state(recorder);
+        /* Catch a preference change made while the helper was starting. */
+        if (state != REC_IDLE)
+            PostMessageW(recorder, REC_WM_BORDER, D.cfg.rec_border, 0);
+        if (tray_menu_rec_state != -1 && state != tray_menu_rec_state)
+            EndMenu();
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);

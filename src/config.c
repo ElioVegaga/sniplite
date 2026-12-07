@@ -122,6 +122,42 @@ bool binding_allowed(UINT mod, UINT vk)
     return (mod & (MOD_CONTROL | MOD_ALT)) && ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'));
 }
 
+const int rec_frame_rates[] = {15, 24, 25, 30, 50, 60};
+
+int rec_fps_index(int fps)
+{
+    for (int i = 0; i < COUNTOF(rec_frame_rates); i++)
+        if (rec_frame_rates[i] == fps)
+            return i;
+    return -1;
+}
+
+/* Both the editable INI and the bitrate field accept whole kilobits per second. */
+static bool decimal_value(const WCHAR *text, int limit, int *value)
+{
+    int n = 0;
+    if (!*text)
+        return false;
+    for (; *text; text++) {
+        if (*text < L'0' || *text > L'9')
+            return false;
+        n = n * 10 + (*text - L'0');
+        if (n > limit)
+            return false;
+    }
+    *value = n;
+    return true;
+}
+
+bool rec_parse_kbps(const WCHAR *text, int *value)
+{
+    int n;
+    if (!decimal_value(text, REC_MAX_KBPS, &n) || n < REC_MIN_KBPS)
+        return false;
+    *value = n;
+    return true;
+}
+
 void config_defaults(Config *c)
 {
     memset(c, 0, sizeof *c);
@@ -138,6 +174,8 @@ void config_defaults(Config *c)
     c->auto_update = true;
     c->exit_ask = true;
     c->color_hex = true;
+    c->recording = (RecOptions){30, REC_QUALITY_AUTO, 8000};
+    c->rec_border = true;
 }
 
 void config_path(WCHAR *out, int cap) { ini_path(out, cap); }
@@ -206,7 +244,7 @@ int name_format(int name, const SYSTEMTIME *t, const WCHAR *app, WCHAR *out)
 }
 
 
-enum { KEY_BOOL, KEY_WORD_BOOL, KEY_NONZERO, KEY_CHOICE, KEY_TEXT };
+enum { KEY_BOOL, KEY_WORD_BOOL, KEY_NONZERO, KEY_CHOICE, KEY_TEXT, KEY_FPS, KEY_KBPS };
 typedef struct {
     const WCHAR *name;
     size_t offset;
@@ -215,6 +253,7 @@ typedef struct {
 } ConfigKey;
 
 static const WCHAR *const kRecordingFormats[REC_FORMAT_COUNT] = {L"mp4", L"wmv"};
+static const WCHAR *const kRecordingQuality[REC_QUALITY_COUNT] = {L"auto", L"small", L"high", L"custom"};
 static const WCHAR *kCapture[] = {L"dxgi", L"gdi"};
 #define WIDEN_(value) L##value
 #define WIDEN(value) WIDEN_(value)
@@ -231,6 +270,10 @@ static const ConfigKey kSettings[] = {
     FLAG(pin_text),
     FLAG(exit_ask),
     CHOICE(rec_format, "rec_format", kRecordingFormats),
+    FLAG(rec_border),
+    {L"rec_fps", offsetof(Config, recording.fps), KEY_FPS, 0, NULL},
+    CHOICE(recording.quality, "rec_quality", kRecordingQuality),
+    {L"rec_kbps", offsetof(Config, recording.kbps), KEY_KBPS, 0, NULL},
     CHOICE(theme, "theme", kThemes),
     CHOICE(detect, "detect", kDetects),
     FLAG(also_save),
@@ -290,6 +333,15 @@ static void read_setting(Config *c, const ConfigKey *key, const IniEntry *entry)
     if (!ini_value(entry, v, COUNTOF(v)) || !v[0])
         return;
     switch (key->kind) {
+    case KEY_FPS: {
+        int fps;
+        if (decimal_value(v, 60, &fps) && rec_fps_index(fps) >= 0)
+            *(int *)field = fps;
+        break;
+    }
+    case KEY_KBPS:
+        rec_parse_kbps(v, field);
+        break;
     case KEY_BOOL:
         *(bool *)field = nonzero(v);
         break;
@@ -399,20 +451,21 @@ static bool save_edits(const IniEdit *edits, int n, bool create_only)
 {
     if (!n)
         return true;
-    WCHAR path[MAX_PATH], header[1024];
-    config_path(path, COUNTOF(path));
+    WCHAR header[1024];
     int first = lstrlenW(T(INI_1)), second = lstrlenW(T(INI_2)), third = lstrlenW(T(INI_3));
     if (first + second + third >= COUNTOF(header))
         return false;
     memcpy(header, T(INI_1), (size_t)first * sizeof(WCHAR));
     memcpy(header + first, T(INI_2), (size_t)second * sizeof(WCHAR));
     memcpy(header + first + second, T(INI_3), ((size_t)third + 1) * sizeof(WCHAR));
-    return ini_update(path, header, edits, n, create_only);
+    return ini_update_active(header, edits, n, create_only);
 }
 
 static bool save_fields(const Config *before, const Config *after, int language, bool create_only)
 {
     IniEdit edits[BK_COUNT + HK_COUNT - 1 + COUNTOF(kSettings) + 1];
+    _Static_assert(COUNTOF(edits) <= INI_MAX_EDITS, "configuration edit capacity");
+    WCHAR fps[12], kbps[12];
     WCHAR shortcuts[HK_COUNT][40], commands[BK_COUNT][40];
     int n = 0;
     for (int i = 0; i < BK_COUNT; i++) {
@@ -431,8 +484,16 @@ static bool save_fields(const Config *before, const Config *after, int language,
     for (int i = 0; i < COUNTOF(kSettings); i++) {
         const ConfigKey *key = kSettings + i;
         const void *field = (const char *)after + key->offset;
-        if (!before || !setting_matches(key, (const char *)before + key->offset, field))
-            edits[n++] = (IniEdit){key->name, setting_text(key, field)};
+        if (before && setting_matches(key, (const char *)before + key->offset, field))
+            continue;
+        const WCHAR *value;
+        if (key->kind == KEY_FPS || key->kind == KEY_KBPS) {
+            WCHAR *number = key->kind == KEY_FPS ? fps : kbps;
+            wsprintfW(number, L"%d", *(const int *)field);
+            value = number;
+        } else
+            value = setting_text(key, field);
+        edits[n++] = (IniEdit){key->name, value};
     }
     if (language >= LG_AUTO && language < LG_COUNT)
         edits[n++] = (IniEdit){L"lang", language == LG_AUTO ? L"auto" : lang_code(language)};

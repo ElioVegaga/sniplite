@@ -262,19 +262,13 @@
         .long 0x41200000, 0x41380000
         .long 0x41600000, 0x40F00000
         .byte 0, 0, 0, 0
-/* record: a filled dot inside a ring */
+/* Record: a camcorder body and an open lens hood. Both use the normal toolbar stroke. */
 .Lic_rec:
-        .byte 3, 0, 1, 0
-        .long 0x41200000, 0x41200000, 0x41080000, 0x41080000
-        .byte 2, 8, 0, 0
-        .long 0x41200000, 0x40A00000
-        .long 0x41580000, 0x40D00000
-        .long 0x41700000, 0x41200000
-        .long 0x41580000, 0x41680000
-        .long 0x41200000, 0x41700000
-        .long 0x40D00000, 0x41680000
-        .long 0x40A00000, 0x41200000
-        .long 0x40D00000, 0x40D00000
+        .byte 1, 9, 0, 0
+        .float 3.5, 5, 11.5, 5, 12.5, 6, 12.5, 14, 11.5, 15
+        .float 3.5, 15, 2.5, 14, 2.5, 6, 3.5, 5
+        .byte 1, 4, 0, 0
+        .float 12.5, 8.5, 17.75, 5.5, 17.75, 14.5, 12.5, 11.5
         .byte 0, 0, 0, 0
 /* the mosaic icon's grid lines, (float)(3 + 3.5 * i) */
 .Lic_mosaic_grid: .long 0x40400000, 0x40D00000, 0x41200000, 0x41580000, 0x41880000

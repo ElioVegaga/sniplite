@@ -71,7 +71,7 @@
 #define B_REC                        31
 #define B_LAST                       B_REC /* the commands are B_UNDO .. B_LAST */
 #define B_MORE                       32
-#define TB_ITEMS                     22    /* entries of kTbOrder, separators included */
+#define TB_ITEMS                     23    /* entries of kTbOrder, separators included */
 #define B_SIZE                       40
 #define B_FINE                       58
 #define SLIDER_UNITS                 3

@@ -21,7 +21,7 @@ IDI_APP ICON "sniplite.ico"
 
 /* Preferences uses a flow layout shared by all languages and DPI settings. */
 IDD_SETTINGS DIALOGEX 0, 0, 408, 270
-STYLE DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN
+STYLE DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "SnipLite"
 FONT 9, "Microsoft YaHei UI", 400, 0, 0x86
@@ -69,8 +69,8 @@ END
 #endif
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,7,0,0
-PRODUCTVERSION 1,7,0,0
+FILEVERSION 1,7,1,0
+PRODUCTVERSION 1,7,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -79,9 +79,9 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "FileDescription", FILE_DESC
-      VALUE "FileVersion", "1.7.0"
+      VALUE "FileVersion", "1.7.1"
       VALUE "ProductName", "sniplite"
-      VALUE "ProductVersion", "1.7.0"
+      VALUE "ProductVersion", "1.7.1"
       VALUE "OriginalFilename", FILE_NAME
       VALUE "LegalCopyright", "MIT License"
     END

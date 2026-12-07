@@ -25,6 +25,9 @@ typedef struct {
 } IniEdit;
 
 void ini_path(WCHAR *out, int cap);
+void ini_resolve(WCHAR *default_file, int cap);
+bool ini_use_dir(const WCHAR *dir);
+bool ini_update_active(const WCHAR *header, const IniEdit *edits, int count, bool create_only);
 bool ini_read(const WCHAR *path, Ini *ini);
 void ini_free(Ini *ini);
 IniCursor ini_section(const Ini *ini);

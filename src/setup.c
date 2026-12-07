@@ -24,6 +24,7 @@
  * else the language of Windows. */
 #include "common.h"
 #include "install.h"
+#include "ini.h"
 #include "resource.h"
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -584,7 +585,11 @@ static INT_PTR CALLBACK dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (ok) {
                 I.done = true;
                 WCHAR ini[MAX_PATH]; /* own settings may use other keys */
-                bool own = join(ini, I.dir, L"sniplite.ini") && exists(ini);
+                bool own = join(ini, I.dir, L"sniplite.ini");
+                if (own) {
+                    ini_resolve(ini, COUNTOF(ini));
+                    own = exists(ini);
+                }
                 SetDlgItemTextW(h, IDC_S_PATH, own ? T(S_DONE_OWN) : T(S_DONE));
                 ShowWindow(GetDlgItem(h, IDC_S_AUTOSTART), SW_HIDE);
                 ShowWindow(GetDlgItem(h, IDC_S_OCR), SW_HIDE);
@@ -645,7 +650,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
         if (!ExpandEnvironmentStringsW(INSTALL_DIR, dir, MAX_PATH) || dir[0] == L'%' || !set_dir(dir))
             return 1;
     }
-    lang_init(join(ini, I.dir, L"sniplite.ini") ? ini : L"");
+    if (join(ini, I.dir, L"sniplite.ini"))
+        ini_resolve(ini, COUNTOF(ini));
+    else
+        ini[0] = 0;
+    lang_init(ini);
     if (silent || update) {
         bool ok = install(update || exists(I.exe) ? -1 : 1, false);
         if (ok)

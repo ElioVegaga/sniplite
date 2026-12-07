@@ -3,8 +3,7 @@
 enum {
     PREF_NAV = 3100,
     PREF_TITLE = 3120,
-    PREF_STATUS,
-    PREF_FOLLOW,
+    PREF_FOLLOW = 3122,
     PREF_CUSTOM,
     PREF_REC_APPLY,
     PREF_SCREEN_APPLY,
@@ -16,7 +15,15 @@ enum {
     PREF_PICK_KEYS,
     PREF_TO_BUILTIN,
     PREF_REC_FORMAT,
-    PREF_BIND = 3200
+    PREF_CONFIG_DIR,
+    PREF_FPS,
+    PREF_QUALITY,
+    PREF_RATE_LABEL,
+    PREF_RATE,
+    PREF_RATE_APPLY,
+    PREF_REC_BORDER,
+    PREF_BIND = 3200,
+    PREF_HELP = 6000
 };
 static struct {
     COLORREF paper, rail, ink, muted, field, selected;
@@ -42,7 +49,7 @@ static int dip(HWND h, int value)
 }
 static int button_text_inset(HWND h, bool check)
 {
-    return 2 * dip(h, 1) + dip(h, 10) + dip(h, 8) + (check ? dip(h, 16) + dip(h, 8) : 0);
+    return 2 * dip(h, 1) + dip(h, 10) + dip(h, check ? 2 : 8) + (check ? dip(h, 16) + dip(h, 8) : 0);
 }
 static COLORREF tone(COLORREF a, COLORREF b, int alpha)
 {
@@ -141,8 +148,9 @@ static void ink_wave(HWND h, HDC dc, RECT box, COLORREF bg)
     int radius = 1 + (int)(sqrt((double)dx * dx + (double)dy * dy) * (1.0 - left * left));
     ripple_ellipse(dc, box, dip(h, 2), dip(h, 10), style.ripple.point, radius, tone(bg, style.ink, alpha));
 }
-/* Draw all nine symbols on the same 24-unit grid. Cache coverage rather
+/* Draw the navigation and help symbols on the same 24-unit grid. Cache coverage rather
  * than color so light, dark, hover and high contrast share the same shapes. */
+enum { GLYPH_HELP = PG_COUNT, GLYPH_COUNT };
 static void glyph_line(HDC dc, int x, int y, int x2, int y2)
 {
     MoveToEx(dc, 10 * x, 10 * y, NULL);
@@ -181,8 +189,9 @@ static void glyph_draw(HDC dc, int page)
         GLYPH_PATH({8, 20}, {3, 20}, {3, 15});
         break;
     case PG_PIN:
-        GLYPH_PATH({12, 3}, {21, 12}, {18, 12}, {14, 15}, {14, 18}, {6, 10}, {9, 10}, {12, 6}, {12, 3});
-        glyph_line(dc, 9, 14, 3, 21);
+        GLYPH_PATH({7, 4}, {17, 4}, {16, 6}, {16, 10}, {19, 13}, {19, 15},
+                   {5, 15}, {5, 13}, {8, 10}, {8, 6}, {7, 4});
+        glyph_line(dc, 12, 15, 12, 21);
         break;
     case PG_RECORD:
         RoundRect(dc, 25, 60, 150, 182, 30, 30);
@@ -222,6 +231,16 @@ static void glyph_draw(HDC dc, int page)
         glyph_line(dc, 12, 11, 12, 17);
         glyph_line(dc, 12, 7, 12, 8);
         break;
+    case GLYPH_HELP: {
+        Ellipse(dc, 26, 26, 215, 215);
+        MoveToEx(dc, 86, 100, NULL);
+        const POINT hook[] = {{88, 78}, {103, 70}, {122, 70}, {144, 70}, {155, 82}, {155, 98},
+                              {155, 119}, {121, 124}, {121, 146}};
+        PolyBezierTo(dc, hook, COUNTOF(hook));
+        MoveToEx(dc, 121, 170, NULL);
+        LineTo(dc, 121, 173);
+        break;
+    }
     }
 }
 #undef GLYPH_PATH
@@ -237,7 +256,7 @@ static bool glyph_cache(HDC target, int size)
     HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) : NULL;
     LOGBRUSH lb = {BS_SOLID, RGB(255, 255, 255), 0};
     HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND, 17, &lb, 0, NULL);
-    BYTE *m = mem_alloc((size_t)size * size * (PG_COUNT + sizeof(DWORD)) + 3);
+    BYTE *m = mem_alloc((size_t)size * size * (GLYPH_COUNT + sizeof(DWORD)) + 3);
     bool ok = dc && bmp && bits && pen && m;
     if (ok) {
         HGDIOBJ ob = SelectObject(dc, bmp), op = SelectObject(dc, pen),
@@ -245,7 +264,7 @@ static bool glyph_cache(HDC target, int size)
         SetMapMode(dc, MM_ANISOTROPIC);
         SetWindowExtEx(dc, 240, 240, NULL);
         SetViewportExtEx(dc, hi, hi, NULL);
-        for (int k = 0; k < PG_COUNT; k++) {
+        for (int k = 0; k < GLYPH_COUNT; k++) {
             memset(bits, 0, (size_t)hi * hi * sizeof *bits);
             glyph_draw(dc, k);
             GdiFlush();
@@ -274,13 +293,13 @@ static bool glyph_cache(HDC target, int size)
         DeleteDC(dc);
     return ok;
 }
-static void nav_icon(HDC dc, int page, RECT box, COLORREF fg, COLORREF bg)
+static void pref_icon(HDC dc, int glyph, RECT box, COLORREF fg, COLORREF bg)
 {
     int width = box.right - box.left, size = MINI(width, 48);
     if (size < 1 || !glyph_cache(dc, size))
         return;
-    DWORD *pixels = (DWORD *)(((uintptr_t)(style.glyphs + PG_COUNT * size * size) + 3) & ~(uintptr_t)3);
-    const BYTE *mask = style.glyphs + page * size * size;
+    DWORD *pixels = (DWORD *)(((uintptr_t)(style.glyphs + GLYPH_COUNT * size * size) + 3) & ~(uintptr_t)3);
+    const BYTE *mask = style.glyphs + glyph * size * size;
     int top = (box.top + box.bottom - width) / 2;
     if (dc == style.button_dc && box.left >= 0 && top >= 0 &&
         box.left + width <= style.button_w && top + width <= style.button_h) {
@@ -390,6 +409,24 @@ static void draw_pref_button(HWND h, HDC dc)
     RECT r;
     GetClientRect(h, &r);
     FillRect(dc, &r, nav ? style.rail_brush : style.paper_brush);
+    if (id >= PREF_HELP && id < PREF_HELP + S_COUNT) {
+        bool focus = GetFocus() == h && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+        bool hot = style.hover == h || focus;
+        COLORREF bg = hot ? style.selected : style.paper;
+        COLORREF fg = hot ? (style.high ? GetSysColor(COLOR_HIGHLIGHTTEXT) : style.ink)
+                          : (style.high ? style.ink : style.muted);
+        RECT face = r;
+        InflateRect(&face, -dip(h, 1), -dip(h, 1));
+        if (hot)
+            shape(dc, face, face.bottom - face.top, bg);
+        ink_wave(h, dc, face, bg);
+        int side = dip(h, 19), x = (r.right - side) / 2;
+        RECT glyph = {x, 0, x + side, r.bottom};
+        pref_icon(dc, GLYPH_HELP, glyph, fg, bg);
+        if (focus)
+            DrawFocusRect(dc, &r);
+        return;
+    }
     COLORREF fg = enabled ? style.ink : style.muted, bg = nav ? style.rail : check ? style.paper : style.field;
     if (sel) {
         bg = style.selected;
@@ -411,7 +448,7 @@ static void draw_pref_button(HWND h, HDC dc)
     ink_wave(h, dc, face, bg);
     if (nav && r.right >= dip(h, 106)) {
         RECT glyph = {left, face.top, left + dip(h, 19), face.bottom};
-        nav_icon(dc, id - PREF_NAV, glyph, fg, bg);
+        pref_icon(dc, id - PREF_NAV, glyph, fg, bg);
         left += dip(h, 27);
     }
     if (check) {
@@ -421,7 +458,7 @@ static void draw_pref_button(HWND h, HDC dc)
         left += side + dip(h, 8);
     }
     txt.left += left;
-    txt.right -= dip(h, 8);
+    txt.right -= dip(h, check ? 2 : 8);
     UINT flags = DT_NOPREFIX | DT_WORDBREAK | (nav || check ? DT_LEFT : DT_CENTER);
     RECT tm = txt;
     DrawTextW(dc, text, -1, &tm, flags | DT_CALCRECT);
@@ -480,6 +517,20 @@ static LRESULT CALLBACK pref_button_proc(HWND h, UINT m, WPARAM w, LPARAM l, UIN
     if (m == WM_ERASEBKGND)
         return 1;
     int cid = GetDlgCtrlID(h);
+    if (cid >= PREF_HELP && cid < PREF_HELP + S_COUNT) {
+        if ((m == WM_MOUSEMOVE && style.hover != h) || m == WM_SETFOCUS || m == BM_CLICK ||
+            (m == WM_KEYDOWN && (w == VK_SPACE || w == VK_RETURN)))
+            show_tip(h, g_tr[cid - PREF_HELP], false);
+        if (tip_anchor == h && (m == WM_KILLFOCUS || m == WM_NCDESTROY ||
+            (m == WM_MOUSELEAVE && GetFocus() != h)))
+            hide_tip();
+        if (m == WM_GETDLGCODE && w == VK_ESCAPE && tip_anchor == h)
+            return DLGC_WANTMESSAGE;
+        if (m == WM_KEYDOWN && w == VK_ESCAPE && tip_anchor == h) {
+            hide_tip();
+            return 0;
+        }
+    }
     if (cid >= PREF_NAV && cid < PREF_NAV + PG_COUNT) {
         if (m == WM_GETDLGCODE && (w == VK_UP || w == VK_DOWN || w == VK_HOME || w == VK_END))
             return DLGC_WANTMESSAGE;
@@ -585,6 +636,32 @@ static void combo_face(HWND h, HDC dc)
         DrawFocusRect(dc, &r);
     }
 }
+/* The native combo draws its depressed face directly to a DC when its popup
+ * releases capture. A transparent-to-input child owns the displayed pixels,
+ * including during those synchronous draws. The combo still owns all input. */
+static LRESULT CALLBACK combo_cover_proc(HWND cover, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
+{
+    if (m == WM_NCHITTEST)
+        return HTTRANSPARENT;
+    if (m == WM_ERASEBKGND)
+        return 1;
+    if (m == WM_PAINT || m == WM_PRINTCLIENT || (m == WM_PRINT && (l & PRF_CLIENT))) {
+        PAINTSTRUCT ps;
+        HDC dc = m == WM_PAINT ? BeginPaint(cover, &ps) : (HDC)w;
+        paint_control(GetParent(cover), dc, combo_face);
+        if (m == WM_PAINT)
+            EndPaint(cover, &ps);
+        return 0;
+    }
+    return S.subclass_default(cover, m, w, l);
+}
+static void fit_combo_cover(HWND h, HWND cover)
+{
+    RECT r;
+    if (GetClientRect(h, &r))
+        SetWindowPos(cover, HWND_TOP, 0, 0, r.right, r.bottom, SWP_NOACTIVATE);
+}
+#define PREF_COMBO_COVER 1
 static LRESULT CALLBACK pref_combo_proc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
 {
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT || (msg == WM_PRINT && (l & PRF_CLIENT))) {
@@ -598,8 +675,16 @@ static LRESULT CALLBACK pref_combo_proc(HWND h, UINT msg, WPARAM w, LPARAM l, UI
     if (msg == WM_ERASEBKGND)
         return 1;
     LRESULT result = S.subclass_default(h, msg, w, l);
+    HWND cover = IsWindow(h) ? GetDlgItem(h, PREF_COMBO_COVER) : NULL;
+    if (msg == WM_SIZE && cover)
+        fit_combo_cover(h, cover);
     if (msg == CB_SETCURSEL || msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE ||
-        msg == CB_SHOWDROPDOWN || msg == WM_KEYUP || msg == WM_MOUSELEAVE)
-        InvalidateRect(h, NULL, FALSE);
+        msg == CB_SHOWDROPDOWN || msg == WM_KEYUP || msg == WM_MOUSELEAVE || msg == WM_CAPTURECHANGED ||
+        msg == WM_LBUTTONUP || msg == WM_UPDATEUISTATE || msg == WM_SETFONT) {
+        if (cover)
+            InvalidateRect(cover, NULL, FALSE);
+        else if (IsWindow(h))
+            InvalidateRect(h, NULL, FALSE);
+    }
     return result;
 }

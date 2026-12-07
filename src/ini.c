@@ -4,7 +4,7 @@
 enum { INI_MAX_BYTES = 1 << 20, LOCK_TIMEOUT_MS = 2500 };
 enum { UTF8, UTF8_BOM, UTF16_LE, UTF16_BE, ANSI };
 
-void ini_path(WCHAR *out, int cap)
+static void default_path(WCHAR *out, int cap)
 {
     DWORD n = GetModuleFileNameW(NULL, out, (DWORD)cap);
     WCHAR *slash = n && n < (DWORD)cap ? wcsrchr(out, L'\\') : NULL;
@@ -12,6 +12,62 @@ void ini_path(WCHAR *out, int cap)
         lstrcpyW(slash + 1, L"sniplite.ini");
     else
         out[0] = 0;
+}
+
+/* The EXE and CLI in the same folder share the opt-in location. Portable copies
+ * use their adjacent INI until the user explicitly selects another directory. */
+static bool absolute_dir(const WCHAR *p)
+{
+    return (p[0] && p[1] == L':' && p[2] == L'\\') || (p[0] == L'\\' && p[1] == L'\\');
+}
+
+static bool location_file(const WCHAR *base, WCHAR *out, bool create)
+{
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, MAX_PATH);
+    if (!n || n + COUNTOF(L"\\sniplite\\locations\\0000000000000000.path") > MAX_PATH)
+        return false;
+    const WCHAR *parts[] = {L"\\sniplite", L"\\locations"};
+    for (int i = 0; i < COUNTOF(parts); ++i) {
+        lstrcatW(out, parts[i]);
+        if (create && !CreateDirectoryW(out, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return false;
+    }
+    WCHAR key[MAX_PATH];
+    lstrcpyW(key, base);
+    CharUpperBuffW(key, lstrlenW(key));
+    uint64_t hash = 14695981039346656037ull;
+    for (const WCHAR *p = key; *p; ++p)
+        hash = (hash ^ *p) * 1099511628211ull;
+    wsprintfW(out + lstrlenW(out), L"\\%08X%08X.path", (DWORD)(hash >> 32), (DWORD)hash);
+    return true;
+}
+
+void ini_resolve(WCHAR *path, int cap)
+{
+    WCHAR file[MAX_PATH], dir[MAX_PATH];
+    if (!*path || !location_file(path, file, false))
+        return;
+    HANDLE f = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    DWORD bytes = 0;
+    bool ok = ReadFile(f, dir, sizeof dir, &bytes, NULL) && bytes >= 2 && bytes < sizeof dir && !(bytes & 1);
+    CloseHandle(f);
+    if (ok) dir[bytes / 2] = 0;
+    if (ok && absolute_dir(dir) && lstrlenW(dir) == (int)(bytes / 2)) {
+        int n = lstrlenW(dir);
+        bool slash = dir[n - 1] != L'\\';
+        if (n + (int)slash + COUNTOF(L"sniplite.ini") <= cap) {
+            lstrcpyW(path, dir);
+            lstrcpyW(path + n, slash ? L"\\sniplite.ini" : L"sniplite.ini");
+        }
+    }
+}
+
+void ini_path(WCHAR *out, int cap)
+{
+    default_path(out, cap);
+    ini_resolve(out, cap);
 }
 
 static bool valid_text(const WCHAR *text, int n)
@@ -437,12 +493,9 @@ static bool publish(const WCHAR *path, HANDLE *snapshot, const BYTE *bytes, DWOR
     return ok;
 }
 
-bool ini_update(const WCHAR *path, const WCHAR *header, const IniEdit *edits, int count, bool create_only)
+static bool update_locked(const WCHAR *path, const WCHAR *header, const IniEdit *edits, int count, bool create_only)
 {
     if (count < 1 || count > INI_MAX_EDITS || lstrlenW(path) >= MAX_PATH)
-        return false;
-    HANDLE lock = lock_file(path);
-    if (!lock)
         return false;
     HANDLE snapshot = INVALID_HANDLE_VALUE;
     Ini ini;
@@ -464,8 +517,113 @@ bool ini_update(const WCHAR *path, const WCHAR *header, const IniEdit *edits, in
     if (snapshot != INVALID_HANDLE_VALUE)
         CloseHandle(snapshot);
     ini_free(&ini);
-    ReleaseMutex(lock);
-    CloseHandle(lock);
+    return ok;
+}
+
+static void unlock(HANDLE h)
+{
+    if (h) {
+        ReleaseMutex(h);
+        CloseHandle(h);
+    }
+}
+
+bool ini_update(const WCHAR *path, const WCHAR *header, const IniEdit *edits, int count, bool create_only)
+{
+    HANDLE lock = lock_file(path);
+    bool ok = lock && update_locked(path, header, edits, count, create_only);
+    unlock(lock);
+    return ok;
+}
+
+/* Serialize choosing a location with resolving it for a write. Copies sharing
+ * a custom folder also take its existing INI lock before writing there. */
+bool ini_update_active(const WCHAR *header, const IniEdit *edits, int count, bool create_only)
+{
+    WCHAR base[MAX_PATH], target[MAX_PATH];
+    default_path(base, COUNTOF(base));
+    HANDLE lock = lock_file(base);
+    if (!lock)
+        return false;
+    lstrcpyW(target, base);
+    ini_resolve(target, COUNTOF(target));
+    bool ok = !lstrcmpiW(base, target) ? update_locked(base, header, edits, count, create_only)
+                                       : ini_update(target, header, edits, count, create_only);
+    unlock(lock);
+    return ok;
+}
+
+/* Publish a complete copy before switching the location. Never replace an
+ * existing destination. A pre-existing valid INI is a configuration to adopt. */
+static bool prepare_location(const WCHAR *source, const WCHAR *dest)
+{
+    Ini ini;
+    DWORD status = read_document(dest, &ini, NULL);
+    if (status == ERROR_SUCCESS) {
+        ini_free(&ini);
+        HANDLE f = CreateFileW(dest, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f == INVALID_HANDLE_VALUE)
+            return false;
+        CloseHandle(f);
+        return true;
+    }
+    if (status != ERROR_FILE_NOT_FOUND)
+        return false;
+    HANDLE snapshot = INVALID_HANDLE_VALUE, absent = INVALID_HANDLE_VALUE;
+    status = read_document(source, &ini, &snapshot);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        static const BYTE empty[] = "[sniplite]\r\n";
+        return publish(dest, &absent, empty, sizeof empty - 1);
+    }
+    if (status != ERROR_SUCCESS)
+        return false;
+    ini_free(&ini);
+    LARGE_INTEGER zero = {0}, size;
+    DWORD got;
+    BYTE *raw = GetFileSizeEx(snapshot, &size) && size.QuadPart <= INI_MAX_BYTES ? mem_alloc((size_t)size.QuadPart + 1) : NULL;
+    bool ok = raw && SetFilePointerEx(snapshot, zero, NULL, FILE_BEGIN) &&
+              ReadFile(snapshot, raw, size.LowPart, &got, NULL) && got == size.LowPart &&
+              publish(dest, &absent, raw, got);
+    mem_free(raw);
+    CloseHandle(snapshot);
+    return ok;
+}
+
+bool ini_use_dir(const WCHAR *dir)
+{
+    WCHAR base[MAX_PATH], current[MAX_PATH], dest[MAX_PATH];
+    int n = lstrlenW(dir);
+    if (!absolute_dir(dir) || n + COUNTOF(L"\\sniplite.ini") - (dir[n - 1] == L'\\') > COUNTOF(dest))
+        return false;
+    lstrcpyW(dest, dir);
+    lstrcatW(dest, dir[n - 1] == L'\\' ? L"sniplite.ini" : L"\\sniplite.ini");
+    default_path(base, COUNTOF(base));
+    HANDLE lock = lock_file(base);
+    if (!lock)
+        return false;
+    lstrcpyW(current, base);
+    ini_resolve(current, COUNTOF(current));
+    bool ok = !lstrcmpiW(current, dest);
+    if (!ok) {
+        HANDLE from = lock_file(current);
+        HANDLE to = from ? lock_file(dest) : NULL;
+        WCHAR file[MAX_PATH];
+        ok = to && prepare_location(current, dest) && location_file(base, file, true);
+        if (ok && !lstrcmpiW(base, dest)) {
+            ok = DeleteFileW(file) || GetLastError() == ERROR_FILE_NOT_FOUND;
+        } else if (ok) {
+            HANDLE old = CreateFileW(file, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                     NULL, OPEN_EXISTING, 0, NULL);
+            ok = (old != INVALID_HANDLE_VALUE || GetLastError() == ERROR_FILE_NOT_FOUND) &&
+                 publish(file, &old, (const BYTE *)dir, (DWORD)n * sizeof(WCHAR));
+            if (old != INVALID_HANDLE_VALUE)
+                CloseHandle(old);
+        }
+        unlock(to);
+        unlock(from);
+    }
+    unlock(lock);
     return ok;
 }
 #endif

@@ -1,10 +1,18 @@
-/* Settings (sniplite.ini next to the exe) and hotkey text <-> key codes. */
+/* Settings from the active sniplite.ini and hotkey text <-> key codes. */
 #pragma once
 #include "common.h"
 
 /* The two OCR shortcuts are registered only while the text recognition module is there. */
 enum { HK_CAPTURE = 1, HK_COPY, HK_QUICK, HK_PIN, HK_TOGGLE, HK_PICK, HK_RECORD, HK_OCR, HK_OCRCOPY, HK_WINDOW, HK_COUNT };
 enum { REC_FORMAT_MP4, REC_FORMAT_WMV, REC_FORMAT_COUNT };
+enum { REC_QUALITY_AUTO, REC_QUALITY_SMALL, REC_QUALITY_HIGH, REC_QUALITY_CUSTOM, REC_QUALITY_COUNT };
+enum { REC_MIN_KBPS = 500, REC_MAX_KBPS = 100000 };
+typedef struct {
+    int fps, quality, kbps;
+} RecOptions;
+extern const int rec_frame_rates[6];
+int rec_fps_index(int fps);
+bool rec_parse_kbps(const WCHAR *text, int *value);
 enum { THEME_AUTO, THEME_LIGHT, THEME_DARK }; /* the capture's bars: as Windows is set, or always one */
 /* the file names to choose from; at most so many characters of a program's name in front of one; room for the
  * longest, the program's name and its "_" included, with its 0 */
@@ -35,9 +43,11 @@ typedef struct {
     bool exit_ask;                    /* ask before leaving a capture */
     bool also_save;                   /* a capture that is copied or pinned goes into a file as well */
     bool picker_live;                 /* continuous sampling; off keeps the panel visible to remote viewers */
+    bool rec_border;                  /* outline the active recording area */
     bool color_hex;                    /* a picked color is copied as #RRGGBB (else R, G, B) */
     bool block_fullscreen;            /* no hotkeys while the window in front fills its screen */
     int rec_format;                   /* 0: MP4 (H.264), 1: WMV (WMV9) */
+    RecOptions recording;
     int theme;                        /* THEME_* */
     int detect;                       /* DETECT_* (ov_layout.inc) */
     int name;                         /* which of the NAME_COUNT file names (name_format) */

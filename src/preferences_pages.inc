@@ -6,7 +6,7 @@ enum {
     P_LABEL = 3800,
     P_GLOBAL_LABEL = 3900,
     P_SAVE_LABEL = 3930,
-    P_FORMAT_LABEL = 3940
+    P_FORMAT_LABEL = 3940, P_FPS_LABEL, P_QUALITY_LABEL
 };
 enum { ROW_TITLE, ROW_HEAD, ROW_TEXT, ROW_ACTION, ROW_CHECK, ROW_RADIO, ROW_EDIT, ROW_COMBO, ROW_KEY, ROW_PROGRESS };
 _Static_assert(P_GLOBAL_LABEL + HK_COUNT < P_SAVE_LABEL, "global shortcut label IDs");
@@ -48,7 +48,7 @@ static HWND widget(Flow *f, int id, int kind, const WCHAR *text, int x, int y, i
             break;
         case ROW_COMBO:
             cls = L"ComboBox";
-            flags |= WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL;
+            flags |= WS_TABSTOP | WS_CLIPCHILDREN | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL;
             break;
         case ROW_KEY:
             cls = L"sniplite.hotkey";
@@ -67,8 +67,17 @@ static HWND widget(Flow *f, int id, int kind, const WCHAR *text, int x, int y, i
                             S.inst, NULL);
         if (h && S.subclass) {
             S.subclass(h, scroll_control, 1, kind != ROW_COMBO && kind != ROW_PROGRESS);
-            if (kind == ROW_COMBO)
+            if (kind == ROW_COMBO) {
                 S.subclass(h, pref_combo_proc, 3, 0);
+                HWND cover = CreateWindowW(L"Static", NULL, WS_CHILD | WS_VISIBLE | WS_DISABLED,
+                                           0, 0, 0, 0, h, (HMENU)PREF_COMBO_COVER, S.inst, NULL);
+                if (cover) {
+                    if (S.subclass(cover, combo_cover_proc, 4, 0))
+                        fit_combo_cover(h, cover);
+                    else
+                        DestroyWindow(cover);
+                }
+            }
             if (kind == ROW_CHECK || kind == ROW_RADIO || kind == ROW_ACTION)
                 S.subclass(h, pref_button_proc, 2, 0);
         }
@@ -125,6 +134,36 @@ static void head(Flow *f, const WCHAR *text)
     f->y += dip(f->page, 12);
     full(f, 0, ROW_HEAD, text, 22);
 }
+static int text_width(Flow *f, const WCHAR *text, HFONT font)
+{
+    SIZE extent = {0};
+    HGDIOBJ old = SelectObject(f->measure_dc, font);
+    bool ok = GetTextExtentPoint32W(f->measure_dc, text, lstrlenW(text), &extent);
+    SelectObject(f->measure_dc, old);
+    return ok ? extent.cx : f->w;
+}
+
+/* Measure the same localized label and font we paint. Keep a separate hit
+ * target for the icon so requesting help cannot toggle the setting. */
+static void full_help(Flow *f, int id, int kind, const WCHAR *label, int height, int hint)
+{
+    HWND p = f->page;
+    HFONT font = kind == ROW_HEAD ? style.heading : style.body;
+    int side = dip(p, 24), inset = kind == ROW_CHECK ? button_text_inset(p, true) : 0;
+    int gap = kind == ROW_CHECK ? 0 : dip(p, 2);
+    int width = MAXI(1, MINI(text_width(f, label, font) + inset + 1, f->w - side - gap));
+    int lines = measured(f, label, MAXI(1, width - inset), font);
+    int row = MAXI(dip(p, height), lines + dip(p, 4));
+    int box = kind == ROW_CHECK ? row : lines + 1;
+    widget(f, id ? id : P_HEADING + f->serial++, kind, label, f->x, f->y + (row - box) / 2, width, box);
+    widget(f, PREF_HELP + hint, ROW_ACTION, g_tr[hint], f->x + width + gap, f->y + (row - side) / 2, side, side);
+    f->y += row + f->gap;
+}
+static void head_help(Flow *f, const WCHAR *label, int hint)
+{
+    f->y += dip(f->page, 12);
+    full_help(f, 0, ROW_HEAD, label, 26, hint);
+}
 /* Labels and controls use one grid. Long translations can wrap without
  * pushing a shortcut's value onto a different row. */
 static void pair_row(Flow *f, int label, int label_kind, const WCHAR *text, int id, int kind, const WCHAR *value)
@@ -144,11 +183,7 @@ static void pair(Flow *f, int label, const WCHAR *text, int id, int kind, const 
 }
 static int action_width(Flow *f, const WCHAR *label)
 {
-    SIZE v = {0};
-    HGDIOBJ old = SelectObject(f->measure_dc, style.body);
-    GetTextExtentPoint32W(f->measure_dc, label, lstrlenW(label), &v);
-    SelectObject(f->measure_dc, old);
-    return MAXI(dip(f->page, 64), v.cx + dip(f->page, 22));
+    return MAXI(dip(f->page, 64), text_width(f, label, style.body) + dip(f->page, 22));
 }
 static void path_row(Flow *f, int label, const WCHAR *caption, int field, int apply, int browse)
 {
@@ -225,11 +260,16 @@ static int compose_page(int which, int width, bool create)
         pair(f, IDC_LANG_LABEL, T(G_LANG), IDC_LANG, ROW_COMBO, NULL);
         pair(f, IDC_THEME_LABEL, T(G_THEME), IDC_THEME, ROW_COMBO, NULL);
         head(f, T(G_STARTUP_GROUP));
-        full(f, IDC_TRAY, ROW_CHECK, T(G_TRAY), 32);
+        full_help(f, IDC_TRAY, ROW_CHECK, T(G_TRAY), 32, S_G_TRAY_HIDDEN);
         full(f, IDC_AUTOSTART, ROW_CHECK, T(G_AUTOSTART), 32);
-        full(f, IDC_OPEN_CAPTURE, ROW_CHECK, T(G_OPEN_CAPTURE), 32);
-        head(f, T(G_INI_GROUP));
-        full(f, IDC_INI_PATH, ROW_TEXT, S.ini_path, 22);
+        full_help(f, IDC_OPEN_CAPTURE, ROW_CHECK, T(G_OPEN_CAPTURE), 32, S_G_OPEN_CAPTURE_NOTE);
+        head_help(f, T(G_INI_GROUP), S_P_CONFIG_LOCATION);
+        {
+            int button = action_width(f, T(C_CHANGE)), h = dip(p, 30);
+            widget(f, IDC_INI_PATH, ROW_TEXT, S.ini_path, f->x, f->y + dip(p, 5), f->w - button - f->gap, h);
+            widget(f, PREF_CONFIG_DIR, ROW_ACTION, T(C_CHANGE), f->x + f->w - button, f->y, button, h);
+            f->y += h + f->gap;
+        }
         action_pair(f, IDC_OPEN_DIR, T(G_OPEN_DIR), IDC_OPEN_INI, T(G_OPEN_INI));
         break;
     case PG_CAPTURE:
@@ -258,22 +298,31 @@ static int compose_page(int which, int width, bool create)
         if (!S.custom)
             f->y = before;
         pair(f, P_FORMAT_LABEL, T(P_RECORD_FORMAT), PREF_REC_FORMAT, ROW_COMBO, NULL);
+        pair(f, P_FPS_LABEL, T(P_FPS), PREF_FPS, ROW_COMBO, NULL);
+        pair(f, P_QUALITY_LABEL, T(P_QUALITY), PREF_QUALITY, ROW_COMBO, NULL);
+        {
+            int top = f->y, gap = dip(p, 7), button = action_width(f, T(P_APPLY));
+            int split = MINI(f->w * 46 / 100, dip(p, 230)), h = dip(p, 31);
+            widget(f, PREF_RATE_LABEL, ROW_TEXT, T(P_RATE), f->x, top + dip(p, 4), split - gap, h);
+            widget(f, PREF_RATE, ROW_EDIT, NULL, f->x + split, top + dip(p, 3), f->w - split - button - gap, h - dip(p, 5));
+            widget(f, PREF_RATE_APPLY, ROW_ACTION, T(P_APPLY), f->x + f->w - button, top, button, h);
+            if (S.cfg.recording.quality == REC_QUALITY_CUSTOM)
+                f->y += h + f->gap;
+        }
+        full(f, PREF_REC_BORDER, ROW_CHECK, T(P_REC_BORDER), 32);
         full(f, PREF_RECORD_KEYS, ROW_ACTION, T(P_RECORD_KEYS), 32);
         break;
     case PG_PICKER:
-        head(f, T(P_FORMAT));
+        head_help(f, T(P_FORMAT), S_P_PICK_HINT);
         choices(f, PREF_PICK_FMT, L"HEX   #3A4651", PREF_PICK_FMT + 60, L"RGB   58, 70, 81");
-        full(f, 0, ROW_TEXT, T(P_PICK_HINT), 28);
         full(f, PREF_LIVE, ROW_CHECK, T(P_PICK_LIVE), 32);
         full(f, PREF_PICK_KEYS, ROW_ACTION, T(P_PICK_KEYS), 32);
         break;
     case PG_HOTKEYS:
-        head(f, T(P_GLOBAL));
+        head_help(f, T(P_GLOBAL), S_H_HINT);
         for (int i = 1; i < HK_COUNT; i++)
             pair(f, P_GLOBAL_LABEL + i, g_tr[global_labels[i]], IDC_HK_FIELD1 + i - 1, ROW_KEY, NULL);
-        full(f, IDC_HINT, ROW_TEXT, T(H_HINT), 24);
-        head(f, T(P_BUILTIN));
-        full(f, 0, ROW_TEXT, T(P_BUILTIN_HINT), 24);
+        head_help(f, T(P_BUILTIN), S_P_BUILTIN_HINT);
         for (int i = 0; i < BK_COUNT; i++) {
             WCHAR label[128];
             lstrcpynW(label, g_tr[builtin_labels[i]], COUNTOF(label));
@@ -283,8 +332,7 @@ static int compose_page(int which, int width, bool create)
             pair(f, P_LABEL + i, label, PREF_BIND + i, ROW_KEY, NULL);
         }
         full(f, IDC_HK_FULLSCREEN, ROW_CHECK, T(H_FULLSCREEN), 32);
-        head(f, T(H_APPS));
-        full(f, 0, ROW_TEXT, T(P_APPS_HINT), 22);
+        head_help(f, T(H_APPS), S_P_APPS_HINT);
         full(f, PREF_APPS_EDIT, ROW_EDIT, NULL, 30);
         full(f, PREF_APPS_APPLY, ROW_ACTION, T(P_APPLY), 30);
         head(f, T(P_GESTURES));
@@ -295,27 +343,26 @@ static int compose_page(int which, int width, bool create)
         }
         break;
     case PG_OCR:
-        full(f, IDC_O_STATE, ROW_TEXT, NULL, 28);
+        full_help(f, IDC_O_STATE, ROW_TEXT, S.ocr_state, 28, S.portable ? S_P_OCR_PORTABLE : S_O_HINT);
         if (S.portable) {
-            full(f, IDC_HINT, ROW_TEXT, T(P_OCR_PORTABLE), 44);
             break;
         }
         action_pair(f, IDC_O_INSTALL, T(O_INSTALL_BTN), IDC_O_REMOVE, T(O_REMOVE_BTN));
         full(f, IDC_O_BAR, ROW_PROGRESS, NULL, 12);
         full(f, IDC_O_STATUS, ROW_TEXT, NULL, 30);
-        full(f, IDC_HINT, ROW_TEXT, T(O_HINT), 48);
         break;
-    case PG_UPDATE:
-        full(f, IDC_U_VERSION, ROW_TEXT, NULL, 26);
+    case PG_UPDATE: {
+        WCHAR version[128];
+        wsprintfW(version, T(U_VERSION), SNIPLITE_VERSION);
+        full_help(f, IDC_U_VERSION, ROW_TEXT, version, 28, S.portable ? S_P_UPDATE_PORTABLE : S_U_HINT);
         if (S.portable) {
-            full(f, IDC_HINT, ROW_TEXT, T(P_UPDATE_PORTABLE), 44);
             break;
         }
         action_pair(f, IDC_U_CHECK, T(U_CHECK_BTN), IDC_U_INSTALL, T(U_INSTALL_BTN));
         full(f, IDC_U_STATUS, ROW_TEXT, NULL, 44);
         full(f, IDC_U_AUTO, ROW_CHECK, T(U_AUTO), 32);
-        full(f, IDC_HINT, ROW_TEXT, T(U_HINT), 35);
         break;
+    }
     case PG_ABOUT:
         full(f, IDC_VERSION, ROW_TEXT, NULL, 30);
         full(f, IDC_TAGLINE, ROW_TEXT, T(TAGLINE), 25);

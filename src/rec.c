@@ -7,6 +7,7 @@
 #include "common.h"
 #include "draw.h"
 #include "rec.h"
+#include "config.h"
 #include "lang.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -17,7 +18,6 @@
 #include <mferror.h>
 #include <windowsx.h>
 
-#define REC_FPS 30
 #define REC_ENCODER_THREADS 4
 #define REC_MF_VERSION 0x00020070
 #define REC_ENC_NV12 0x3231564Eu /* 'NV12' */
@@ -438,6 +438,7 @@ static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, c
             r->src_y = selected.top - desc->DesktopCoordinates.top;
             r->out_w = (selected.right - selected.left) & ~1;
             r->out_h = (selected.bottom - selected.top) & ~1;
+            r->region = (RECT){selected.left, selected.top, selected.left + r->out_w, selected.top + r->out_h};
             r->rotation = desc->Rotation;
             r->crop = texture_crop(r, desc->DesktopCoordinates.right - desc->DesktopCoordinates.left,
                                    desc->DesktopCoordinates.bottom - desc->DesktopCoordinates.top);
@@ -568,8 +569,20 @@ static bool wmv_path(const WCHAR *path)
     return n >= 4 && !lstrcmpiW(path + n - 4, L".wmv");
 }
 
-static HRESULT rec_open_writer(Rec *r, const WCHAR *path, int fps)
+static UINT32 rec_bitrate(const Rec *r, RecOptions options)
 {
+    if (options.quality == REC_QUALITY_CUSTOM)
+        return (UINT32)options.kbps * 1000;
+    int64_t rate = (int64_t)r->out_w * r->out_h * options.fps / 10;
+    UINT32 standard = (UINT32)CLAMPI(rate, 1000000, 40000000);
+    if (options.quality == REC_QUALITY_SMALL)
+        return standard / 2;
+    return options.quality == REC_QUALITY_HIGH ? standard * 2 : standard;
+}
+
+static HRESULT rec_open_writer(Rec *r, const WCHAR *path, RecOptions options)
+{
+    int fps = options.fps;
     IMFMediaType *out = NULL, *in = NULL;
     HRESULT hr = r->create_writer(path, NULL, NULL, &r->writer);
     if (FAILED(hr))
@@ -579,8 +592,9 @@ static HRESULT rec_open_writer(Rec *r, const WCHAR *path, int fps)
         goto done;
     IMFMediaType_SetGUID(out, &k_mt_major, &k_mt_video);
     IMFMediaType_SetGUID(out, &k_mt_subtype, wmv_path(path) ? &k_fmt_wmv3 : &k_fmt_h264);
-    IMFMediaType_SetUINT32(out, &k_mt_bitrate, (UINT32)CLAMPI((int)((int64_t)r->out_w * r->out_h * fps / 10),
-                                                              1000000, 40000000));
+    hr = IMFMediaType_SetUINT32(out, &k_mt_bitrate, rec_bitrate(r, options));
+    if (FAILED(hr))
+        goto done;
     IMFMediaType_SetUINT32(out, &k_mt_interlace, 2);
     IMFMediaType_SetUINT64(out, &k_mt_frame_size, ((UINT64)r->out_w << 32) | (UINT32)r->out_h);
     IMFMediaType_SetUINT64(out, &k_mt_frame_rate, ((UINT64)fps << 32) | 1);
@@ -697,7 +711,7 @@ static HRESULT rec_close(Rec *r)
     return result;
 }
 
-static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
+static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, RecOptions options)
 {
     memset(r, 0, sizeof *r);
     r->ole32 = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -738,7 +752,6 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
     r->mf_started = true;
 
     HMONITOR mon = MonitorFromRect(&region, MONITOR_DEFAULTTONEAREST);
-    r->region = region;
     hr = rec_open_output(r, mon, region);
     if (FAILED(hr))
         return hr;
@@ -749,7 +762,7 @@ static HRESULT rec_open(Rec *r, RECT region, const WCHAR *path, int fps)
     r->nv12 = mem_alloc((size_t)r->out_w * (size_t)r->out_h * 3 / 2);
     if (!r->nv12)
         return E_OUTOFMEMORY;
-    hr = rec_open_writer(r, path, fps);
+    hr = rec_open_writer(r, path, options);
     return hr;
 }
 
@@ -918,13 +931,13 @@ static HRESULT rec_run_stop(Rec *r, int fps, HANDLE stop, HANDLE pause, HANDLE c
 
 /* ---- the recorder window --------------------------------------------------------- */
 
-#define REC_CLASS L"sniplite.recorder"
 #define REC_WM_STARTED (WM_APP + 20)
 #define REC_WM_FAILED (WM_APP + 21)
 #define REC_WM_DONE (WM_APP + 22)
+#define REC_WM_FINISHING (WM_APP + 23)
 #define REC_WM_PAUSE (WM_APP + 30)
 
-static HWND g_rec_wnd;
+static HWND g_rec_wnd, g_rec_owner;
 static HANDLE g_rec_stop;
 static HANDLE g_rec_pause;
 static HANDLE g_rec_changed;
@@ -937,6 +950,80 @@ static bool g_rec_started_set, g_rec_stopping, g_rec_hover, g_rec_pause_hover, g
 static int g_rec_pressed; /* 1 stop, 2 pause */
 static bool g_rec_paused;
 static double g_rec_paused_at, g_rec_paused_total;
+
+/* Four thin surfaces keep memory proportional to the perimeter. Their inner
+ * edges coincide with the encoder crop, including its even-pixel alignment. */
+static HWND g_rec_edges[4];
+static bool g_rec_border = true;
+static RECT g_rec_bounds; /* immutable while the recording is running */
+#define REC_EDGE_CLASS L"sniplite.recording.edge"
+
+static LRESULT CALLBACK rec_edge_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCHITTEST)
+        return HTTRANSPARENT;
+    if (msg == WM_MOUSEACTIVATE)
+        return MA_NOACTIVATE;
+    if (msg == WM_ERASEBKGND)
+        return 1;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        HBRUSH brush = GetStockObject(DC_BRUSH);
+        SetDCBrushColor(dc, RGB(64, 42, 38));
+        FillRect(dc, &r, brush);
+        /* A dark outer pixel keeps the boundary visible on similar colors. */
+        switch (GetWindowLongPtrW(h, GWLP_USERDATA)) {
+        case 0: r.top++; r.left++; r.right--; break;
+        case 1: r.bottom--; r.left++; r.right--; break;
+        case 2: r.left++; break;
+        case 3: r.right--; break;
+        }
+        SetDCBrushColor(dc, g_rec_paused ? RGB(255, 188, 46) : RGB(246, 73, 62));
+        FillRect(dc, &r, brush);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void rec_hide_edges(void)
+{
+    for (int i = 0; i < COUNTOF(g_rec_edges); i++) {
+        if (g_rec_edges[i])
+            DestroyWindow(g_rec_edges[i]);
+        g_rec_edges[i] = NULL;
+    }
+}
+
+static void rec_show_edges(void)
+{
+    WNDCLASSW wc = {.lpfnWndProc = rec_edge_proc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = REC_EDGE_CLASS};
+    if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return;
+    int t = MAXI(3, (int)(4 * g_rec_scale + 0.5f));
+    RECT r = g_rec_bounds;
+    RECT sides[] = {{r.left - t, r.top - t, r.right + t, r.top},
+                    {r.left - t, r.bottom, r.right + t, r.bottom + t},
+                    {r.left - t, r.top, r.left, r.bottom}, {r.right, r.top, r.right + t, r.bottom}};
+    for (int i = 0; i < COUNTOF(sides); i++) {
+        RECT s = sides[i];
+        if (!MonitorFromRect(&s, MONITOR_DEFAULTTONULL))
+            continue;
+        DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        HWND h = CreateWindowExW(ex, REC_EDGE_CLASS, NULL, WS_POPUP, s.left, s.top, s.right - s.left, s.bottom - s.top,
+                                 NULL, NULL, wc.hInstance, NULL);
+        g_rec_edges[i] = h;
+        if (!h || !SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA)) {
+            rec_hide_edges();
+            return;
+        }
+        SetWindowLongPtrW(h, GWLP_USERDATA, i);
+        SetWindowPos(h, g_rec_wnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
 
 static RECT rec_button_rect(void)
 {
@@ -960,11 +1047,25 @@ static RECT rec_pause_rect(void)
     return p;
 }
 
+/* Readable by the daemon even while this window is handling input. */
+static void rec_publish_state(int state)
+{
+    if (!g_rec_owner)
+        return;
+    if (state == REC_IDLE)
+        RemovePropW(g_rec_wnd, REC_STATE_PROP);
+    else
+        SetPropW(g_rec_wnd, REC_STATE_PROP, (HANDLE)(INT_PTR)state);
+    PostMessageW(g_rec_owner, WM_APP_REC_CHANGED, 0, 0);
+}
+
 static void rec_stop_click(void)
 {
     if (g_rec_stopping)
         return;
     g_rec_stopping = true;
+    rec_hide_edges();
+    rec_publish_state(REC_IDLE);
     if (g_rec_stop)
         SetEvent(g_rec_stop);
     if (g_rec_wnd) {
@@ -991,6 +1092,10 @@ static void rec_pause_toggle(void)
     }
     if (g_rec_changed)
         SetEvent(g_rec_changed);
+    rec_publish_state(g_rec_paused ? REC_ON_PAUSE : REC_RUNNING);
+    for (int i = 0; i < COUNTOF(g_rec_edges); i++)
+        if (g_rec_edges[i])
+            InvalidateRect(g_rec_edges[i], NULL, FALSE);
     if (g_rec_wnd) {
         if (g_rec_paused)
             KillTimer(g_rec_wnd, 1);
@@ -1202,11 +1307,20 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         rec_stop_click();
         return 0;
     case REC_WM_STARTED:
+        if (g_rec_started_set)
+            return 0;
         g_rec_started = now_ms();
         g_rec_started_set = true;
-        if (!g_rec_stopping)
+        if (!g_rec_stopping) {
+            if (g_rec_border)
+                rec_show_edges();
             SetTimer(h, 1, 200, NULL);
+            rec_publish_state(REC_RUNNING);
+        }
         InvalidateRect(h, NULL, FALSE);
+        return 0;
+    case REC_WM_FINISHING:
+        rec_stop_click();
         return 0;
     case REC_WM_FAILED:
         g_rec_ok = false;
@@ -1219,7 +1333,28 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case REC_WM_PAUSE:
         rec_pause_toggle();
         return 0;
+    case REC_WM_BORDER:
+        if (g_rec_border != (wp != 0)) {
+            g_rec_border = wp != 0;
+            if (g_rec_started_set && !g_rec_stopping) {
+                if (g_rec_border)
+                    rec_show_edges();
+                else
+                    rec_hide_edges();
+            }
+        }
+        return 0;
+    case REC_WM_CONTROL:
+        if (g_rec_started_set && !g_rec_stopping) {
+            if (wp == REC_CTL_END)
+                rec_stop_click();
+            else if ((wp == REC_CTL_PAUSE && !g_rec_paused) || (wp == REC_CTL_RESUME && g_rec_paused))
+                rec_pause_toggle();
+        }
+        return 0;
     case WM_DESTROY:
+        rec_hide_edges();
+        rec_publish_state(REC_IDLE);
         KillTimer(h, 1);
         if (g_rec_font) {
             DeleteObject(g_rec_font);
@@ -1233,6 +1368,7 @@ static LRESULT CALLBACK rec_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 typedef struct {
     RECT rc;
+    RecOptions options;
     WCHAR path[2 * MAX_PATH];
     HANDLE stop;
     HANDLE pause;
@@ -1315,7 +1451,10 @@ static DWORD WINAPI rec_worker(void *arg)
         return 0;
     }
     Rec r;
-    HRESULT hr = rec_open(&r, j->rc, temporary, REC_FPS);
+    HRESULT hr = rec_open(&r, j->rc, temporary, j->options);
+    /* A display change during startup must not silently move the selection. */
+    if (SUCCEEDED(hr) && !EqualRect(&r.region, &j->rc))
+        hr = E_ABORT;
     if (FAILED(hr)) {
         rec_log(L"open", hr);
         (void)rec_close(&r);
@@ -1325,7 +1464,8 @@ static DWORD WINAPI rec_worker(void *arg)
     }
     PostMessageW(j->wnd, REC_WM_STARTED, 0, 0);
     unsigned written;
-    hr = rec_run_stop(&r, REC_FPS, j->stop, j->pause, j->changed, &written);
+    hr = rec_run_stop(&r, j->options.fps, j->stop, j->pause, j->changed, &written);
+    PostMessageW(j->wnd, REC_WM_FINISHING, 0, 0);
     HRESULT close_hr = rec_close(&r);
     if (FAILED(hr))
         rec_log(L"run", hr);
@@ -1347,13 +1487,33 @@ static DWORD WINAPI rec_worker(void *arg)
 int rec_main(int argc, WCHAR **argv)
 {
     RECT rc;
-    if ((argc != 7 && argc != 9) || !rec_region(argv + 2, &rc) || !argv[6][0] ||
+    if ((argc != 7 && argc != 9 && argc != 10 && argc != 13 && argc != 14) || !rec_region(argv + 2, &rc) || !argv[6][0] ||
         lstrlenW(argv[6]) >= COUNTOF(g_rec_path))
         return EXIT_USAGE;
+    RecOptions options;
+    if (argc >= 13) {
+        if (!rec_int(argv[10], &options.fps) || rec_fps_index(options.fps) < 0 ||
+            !rec_int(argv[11], &options.quality) || options.quality < 0 || options.quality >= REC_QUALITY_COUNT ||
+            !rec_parse_kbps(argv[12], &options.kbps))
+            return EXIT_USAGE;
+        if (argc == 14) {
+            if (!arg_eq(argv[13], L"0") && !arg_eq(argv[13], L"1"))
+                return EXIT_USAGE;
+            g_rec_border = argv[13][0] == L'1';
+        }
+    } else {
+        Config cfg;
+        config_load(&cfg);
+        options = cfg.recording;
+        g_rec_border = cfg.rec_border;
+    }
     MONITORINFO mi = {sizeof mi};
     if (!GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONULL), &mi) ||
         !IntersectRect(&rc, &rc, &mi.rcMonitor) || rc.right - rc.left < 2 || rc.bottom - rc.top < 2)
         return 1;
+    rc.right -= (rc.right - rc.left) & 1;
+    rc.bottom -= (rc.bottom - rc.top) & 1;
+    g_rec_bounds = rc;
     int x = rc.left, y = rc.top, w = rc.right - rc.left, h = rc.bottom - rc.top;
     lstrcpynW(g_rec_path, argv[6], COUNTOF(g_rec_path));
 
@@ -1386,10 +1546,16 @@ int rec_main(int argc, WCHAR **argv)
     RegisterClassW(&wc);
 
     RecOutput *output = NULL;
-    if (argc == 9) {
+    if (argc >= 9) {
         int stop, result;
         if (!rec_int(argv[7], &stop) || !rec_int(argv[8], &result) || stop <= 0 || result <= 0)
             return EXIT_USAGE;
+        if (argc >= 10) {
+            int owner;
+            if (!rec_int(argv[9], &owner))
+                return EXIT_USAGE;
+            g_rec_owner = (HWND)(INT_PTR)owner;
+        }
         HANDLE mapping = (HANDLE)(INT_PTR)result;
         output = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof *output);
         CloseHandle(mapping);
@@ -1419,6 +1585,7 @@ int rec_main(int argc, WCHAR **argv)
     HANDLE th = NULL;
     if (j) {
         j->rc = rc;
+        j->options = options;
         lstrcpynW(j->path, g_rec_path, COUNTOF(j->path));
         j->stop = g_rec_stop;
         j->pause = g_rec_pause;
@@ -1467,13 +1634,15 @@ int rec_test_main(int argc, WCHAR **argv)
     if (argc < 8 || !rec_region(argv + 2, &rc) || !rec_int(argv[6], &sec) || sec <= 0 || sec > INT32_MAX / 1000)
         return 2;
     Rec r;
-    HRESULT hr = rec_open(&r, rc, argv[7], REC_FPS);
+    Config cfg;
+    config_load(&cfg);
+    HRESULT hr = rec_open(&r, rc, argv[7], cfg.recording);
     if (FAILED(hr)) {
         rec_log(L"open", hr);
         (void)rec_close(&r);
         return 1;
     }
-    hr = rec_run(&r, REC_FPS, sec * 1000);
+    hr = rec_run(&r, cfg.recording.fps, sec * 1000);
     HRESULT close_hr = rec_close(&r);
     if (SUCCEEDED(hr))
         hr = close_hr;

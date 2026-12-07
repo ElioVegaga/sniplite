@@ -1,6 +1,7 @@
 #include <math.h>
 #include "settings.h"
 #include "config.h"
+#include "ini.h"
 #include "draw.h"
 #include "image.h"
 #include "resource.h"
@@ -45,12 +46,11 @@ static struct {
     HINSTANCE inst;
     Config cfg, saved;
     HWND dlg, tabs, viewport, page[PG_COUNT];
-    HWND nav[PG_COUNT], notice, scroll_bar;
+    HWND nav[PG_COUNT], scroll_bar;
     WCHAR ini_path[MAX_PATH], shared_path[MAX_PATH];
     bool custom, confirm_update, reload_pending;
     int last_width;
     int page_width[PG_COUNT], page_height[PG_COUNT];
-    DWORD notice_page;
     SIZE natural_window, page_size;
     UINT natural_dpi;
     int scroll[2], wheel[2]; /* SB_HORZ, SB_VERT */
@@ -64,21 +64,18 @@ static struct {
     bool installing; /* the installer is swapping files: keep the window open */
     WCHAR tag[32];   /* newer release found by the check */
     WCHAR setup[MAX_PATH];
+    WCHAR ocr_state[160];
     bool ocr_busy;   /* the text recognition module is being downloaded */
     bool ocr_auto;   /* opened to download it: begin at once */
     bool portable;   /* the program by itself, not installed */
     volatile LONG ocr_cancel;
 } S;
+static HWND pref_tip, tip_anchor;
+static void show_tip(HWND anchor, const WCHAR *msg, bool timed);
+static void hide_tip(void);
 #include "preferences_style.inc"
 static void layout_pages(void);
 static void select_page(int i);
-static void notice(const WCHAR *msg)
-{
-    SetWindowTextW(S.notice, msg);
-    ShowWindow(S.notice, *msg ? SW_SHOW : SW_HIDE);
-    S.notice_page = S.active_page;
-    layout_pages();
-}
 
 /* ---- talking to the background process ------------------------------------ */
 
@@ -356,7 +353,7 @@ static LRESULT CALLBACK hk_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             return 0;
         }
         if (GetDlgCtrlID(h) >= PREF_BIND && GetDlgCtrlID(h) < PREF_BIND + BK_COUNT && !binding_allowed(mods, vk)) {
-            notice(T(P_INVALID_KEY));
+            show_tip(h, T(P_INVALID_KEY), true);
             return 0;
         }
         WCHAR name[40];
@@ -418,6 +415,32 @@ static void show_save_dir(void)
     SetDlgItemTextW(S.page[PG_CAPTURE], IDC_SAVE_DIR, S.shared_path);
     SetDlgItemTextW(S.page[PG_RECORD], IDC_SAVE_LABEL, S.shared_path);
 }
+static void layout_record_page(HWND p)
+{
+    if (IsWindowVisible(p)) {
+        S.page_width[PG_RECORD] = 0;
+        layout_pages();
+        RedrawWindow(p, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+}
+
+static void show_record_bitrate(HWND p)
+{
+    SetDlgItemInt(p, PREF_RATE, S.cfg.recording.kbps, FALSE);
+    int ids[] = {PREF_RATE_LABEL, PREF_RATE, PREF_RATE_APPLY};
+    for (int i = 0; i < COUNTOF(ids); i++)
+        ShowWindow(GetDlgItem(p, ids[i]), S.cfg.recording.quality == REC_QUALITY_CUSTOM ? SW_SHOWNA : SW_HIDE);
+    layout_record_page(p);
+}
+
+static void show_record_options(HWND p)
+{
+    CheckDlgButton(p, PREF_REC_BORDER, S.cfg.rec_border ? BST_CHECKED : BST_UNCHECKED);
+    SendDlgItemMessageW(p, PREF_FPS, CB_SETCURSEL, rec_fps_index(S.cfg.recording.fps), 0);
+    SendDlgItemMessageW(p, PREF_QUALITY, CB_SETCURSEL, S.cfg.recording.quality, 0);
+    show_record_bitrate(p);
+}
+
 static void show_rec_dir(void)
 {
     HWND p = S.page[PG_RECORD];
@@ -429,11 +452,7 @@ static void show_rec_dir(void)
     int ids[] = {IDC_REC_DIR, PREF_REC_APPLY, IDC_REC_PICK};
     for (int i = 0; i < COUNTOF(ids); i++)
         ShowWindow(GetDlgItem(p, ids[i]), S.custom ? SW_SHOW : SW_HIDE);
-    if (IsWindowVisible(p)) {
-        S.page_width[PG_RECORD] = 0;
-        layout_pages();
-        RedrawWindow(p, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-    }
+    layout_record_page(p);
 }
 /* the file names to choose from, each shown as the name it gives right now (without a program's name in front: the
  * longest would not fit the list) */
@@ -526,8 +545,20 @@ static void upd_status(const WCHAR *t)
     SetDlgItemTextW(S.page[PG_UPDATE], IDC_U_STATUS, t);
 }
 
+/* Changing the profile or language rebuilds the pages that workers report to. */
+static void sync_profile_controls(void)
+{
+    HWND page = S.page[PG_GENERAL];
+    if (page) {
+        BOOL ready = !S.busy && !S.ocr_busy;
+        EnableWindow(GetDlgItem(page, IDC_LANG), ready);
+        EnableWindow(GetDlgItem(page, PREF_CONFIG_DIR), ready);
+    }
+}
+
 static void upd_buttons(bool check, bool install)
 {
+    sync_profile_controls();
     HWND u = S.page[PG_UPDATE], f = GetFocus();
     if ((!check && f == GetDlgItem(u, IDC_U_CHECK)) || (!install && f == GetDlgItem(u, IDC_U_INSTALL)))
         SendMessageW(S.dlg, WM_NEXTDLGCTL, (WPARAM)GetDlgItem(u, IDC_U_AUTO), TRUE); /* keep Esc/Tab working */
@@ -543,6 +574,7 @@ static bool upd_run(LPTHREAD_START_ROUTINE fn)
         return false;
     CloseHandle(t);
     S.busy = true;
+    sync_profile_controls();
     return true;
 }
 
@@ -645,12 +677,11 @@ static void upd_install(void)
     if (daemon_pins() > 0 && !S.confirm_update) {
         S.confirm_update = true;
         SetDlgItemTextW(S.page[PG_UPDATE], IDC_U_INSTALL, T(OK_BTN));
-        notice(T(U_CONFIRM));
+        upd_status(T(U_CONFIRM));
         return;
     }
     S.confirm_update = false;
     SetDlgItemTextW(S.page[PG_UPDATE], IDC_U_INSTALL, T(U_INSTALL_BTN));
-    notice(L"");
     upd_buttons(false, false);
     upd_status(T(U_DOWNLOADING));
     if (!upd_run(fetch_thread)) {
@@ -705,6 +736,7 @@ static void upd_done(DWORD code)
 
 static void ocr_show(void)
 {
+    sync_profile_controls();
     HWND o = S.page[PG_OCR], f = GetFocus();
     bool packed = !ocr_installed() && ocr_packed(); /* in the program itself, unpacked when first used */
     bool there = ocr_installed() || packed;
@@ -713,7 +745,13 @@ static void ocr_show(void)
         wsprintfW(t, T(O_STATE_OK), ocr_size_mb());
     else
         lstrcpynW(t, T(O_STATE_NONE), COUNTOF(t));
-    SetDlgItemTextW(o, IDC_O_STATE, t);
+    if (lstrcmpW(S.ocr_state, t)) {
+        lstrcpynW(S.ocr_state, t, COUNTOF(S.ocr_state));
+        SetDlgItemTextW(o, IDC_O_STATE, t);
+        S.page_width[PG_OCR] = 0;
+        if (S.active_page == PG_OCR)
+            layout_pages();
+    }
     SetDlgItemTextW(o, IDC_O_INSTALL, S.ocr_busy ? T(O_CANCEL_BTN) : T(O_INSTALL_BTN));
     bool install = !S.portable && (S.ocr_busy ? !S.ocr_cancel : !there), remove = !S.portable && !S.ocr_busy && there && !packed;
     if (f && ((!install && f == GetDlgItem(o, IDC_O_INSTALL)) || (!remove && f == GetDlgItem(o, IDC_O_REMOVE))))
@@ -779,11 +817,9 @@ static bool ensure_ini(WCHAR *path)
 }
 
 /* Translate the existing window and recreate its language-specific child controls. */
-static void set_language(int lang)
+static void rebuild_general(void)
 {
-    if (!apply_language(lang))
-        return;
-    lang_choose(lang);
+    hide_tip();
     /* Switch strings and fonts in the existing window. Cached pages will be rebuilt
      * in the new language as they are visited, with the current config intact. */
     SetFocus(S.nav[PG_GENERAL]);
@@ -796,10 +832,17 @@ static void set_language(int lang)
         SetWindowTextW(S.nav[i], g_tr[kTabLabels[i]]);
     }
     pref_fonts(S.dlg);
-    SendMessageW(S.notice, WM_SETFONT, (WPARAM)style.body, FALSE);
     SetWindowTextW(S.dlg, T(SETTINGS_TITLE));
     select_page(PG_GENERAL);
     SetFocus(GetDlgItem(S.page[PG_GENERAL], IDC_LANG));
+}
+
+static void set_language(int lang)
+{
+    if (apply_language(lang)) {
+        lang_choose(lang);
+        rebuild_general();
+    }
 }
 
 static bool valid_dir(const WCHAR *path)
@@ -845,12 +888,24 @@ static void page_command(HWND page, int id, int code, HWND ctl)
                   : id == IDC_NAME        ? &S.cfg.name
                   : id == IDC_APP_TITLE   ? &S.cfg.app_title
                   : id == PREF_REC_FORMAT ? &S.cfg.rec_format
+                  : id == PREF_QUALITY    ? &S.cfg.recording.quality
+                  : id == PREF_FPS        ? &S.cfg.recording.fps
                                           : NULL;
     if (choice) { /* a list of a setting's values, in their order */
         int i = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
-        if (code == CBN_SELCHANGE && i >= 0) {
-            *choice = i;
+        bool record = id == PREF_FPS || id == PREF_QUALITY || id == PREF_REC_FORMAT;
+        bool changed = code == CBN_SELCHANGE && (!record || !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0));
+        if ((changed || (record && code == CBN_SELENDOK)) && i >= 0) {
+            if (id == PREF_FPS && i >= COUNTOF(rec_frame_rates))
+                return;
+            int next = id == PREF_FPS ? rec_frame_rates[i] : i;
+            if (*choice == next)
+                return;
+            bool was_custom = S.cfg.recording.quality == REC_QUALITY_CUSTOM;
+            *choice = next;
             apply();
+            if (id == PREF_QUALITY && was_custom != (S.cfg.recording.quality == REC_QUALITY_CUSTOM))
+                show_record_bitrate(page);
             if (id == IDC_THEME) {
                 pref_palette();
                 RedrawWindow(S.dlg, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
@@ -879,7 +934,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             UINT mod = local ? S.cfg.builtin[i].mod : S.cfg.mod[i], vk = local ? S.cfg.builtin[i].vk : S.cfg.vk[i];
             if (mod != f->mod || vk != f->vk) {
                 if ((local && !binding_allowed(f->mod, f->vk)) || key_conflict(i, local, f->mod, f->vk)) {
-                    notice(local && !binding_allowed(f->mod, f->vk) ? T(P_INVALID_KEY) : T(P_CONFLICT));
+                    show_tip(ctl, local && !binding_allowed(f->mod, f->vk) ? T(P_INVALID_KEY) : T(P_CONFLICT), true);
                     SendMessageW(ctl, HKM_SETKEY, mod, vk);
                 } else {
                     if (local)
@@ -899,6 +954,17 @@ static void page_command(HWND page, int id, int code, HWND ctl)
     if (code != BN_CLICKED)
         return;
     switch (id) {
+    case PREF_REC_BORDER:
+        S.cfg.rec_border = IsDlgButtonChecked(page, id) == BST_CHECKED;
+        apply();
+        break;
+    case PREF_RATE_APPLY:
+        GetDlgItemTextW(page, PREF_RATE, path, COUNTOF(path));
+        if (!rec_parse_kbps(path, &S.cfg.recording.kbps))
+            show_tip(GetDlgItem(page, PREF_RATE), T(P_RATE_RANGE), true);
+        else if (apply())
+            show_tip(ctl, T(P_SAVED), true);
+        break;
     case PREF_RECORD_KEYS:
     case PREF_PICK_KEYS: {
         select_page(PG_HOTKEYS);
@@ -938,7 +1004,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
     case PREF_REC_APPLY:
         GetDlgItemTextW(page, id == PREF_REC_APPLY ? IDC_REC_DIR : IDC_SAVE_DIR, path, MAX_PATH);
         if (!valid_dir(path) && !(id == PREF_SCREEN_APPLY && !*path)) {
-            notice(T(P_PATH_INVALID));
+            show_tip(ctl, T(P_PATH_INVALID), true);
             break;
         }
         if (id == PREF_REC_APPLY) {
@@ -947,19 +1013,19 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         } else
             lstrcpyW(S.cfg.save_dir, path);
         if (apply())
-            notice(T(P_SAVED));
+            show_tip(ctl, T(P_SAVED), true);
         show_save_dir();
         show_rec_dir();
         break;
     case PREF_APPS_APPLY:
         GetDlgItemTextW(page, PREF_APPS_EDIT, S.cfg.block_apps, COUNTOF(S.cfg.block_apps));
         if (apply())
-            notice(T(P_SAVED));
+            show_tip(ctl, T(P_SAVED), true);
         break;
     case IDC_AUTOSTART: {
         bool on = IsDlgButtonChecked(page, IDC_AUTOSTART) == BST_CHECKED;
         if (!autostart_set(on)) {
-            notice(on ? T(AUTOSTART_ADD_FAILED) : T(AUTOSTART_DEL_FAILED));
+            show_tip(ctl, on ? T(AUTOSTART_ADD_FAILED) : T(AUTOSTART_DEL_FAILED), true);
             CheckDlgButton(page, IDC_AUTOSTART, autostart_on() ? BST_CHECKED : BST_UNCHECKED);
         }
         break;
@@ -974,13 +1040,11 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         break;
     case IDC_OPEN_CAPTURE:
         S.cfg.open_capture = IsDlgButtonChecked(page, IDC_OPEN_CAPTURE) == BST_CHECKED;
-        if (apply() && S.cfg.open_capture) /* the ways to the tray and to this window that are left */
-            notice(T(G_OPEN_CAPTURE_NOTE));
+        apply();
         break;
     case IDC_TRAY:
         S.cfg.tray = IsDlgButtonChecked(page, IDC_TRAY) == BST_CHECKED;
-        if (apply() && !S.cfg.tray) /* the icon was the way to this window: say which ways are left */
-            notice(T(G_TRAY_HIDDEN));
+        apply();
         break;
     case IDC_DXGI:
     case IDC_GDI:
@@ -991,6 +1055,23 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         shell_services();
         if (S.shell_exec && ensure_ini(path))
             S.shell_exec(S.dlg, L"open", path, NULL, NULL, SW_SHOWNORMAL);
+        break;
+    case PREF_CONFIG_DIR:
+        if (pick_path(S.dlg, path, COUNTOF(path), false) && !S.busy && !S.ocr_busy) {
+            if (!ini_use_dir(path)) {
+                show_tip(ctl, T(SETTINGS_SAVE_FAILED), true);
+                break;
+            }
+            config_path(S.ini_path, COUNTOF(S.ini_path));
+            config_load(&S.cfg);
+            S.saved = S.cfg;
+            S.custom = *S.cfg.rec_dir != 0;
+            lang_init(NULL);
+            pref_palette();
+            rebuild_general();
+            SetFocus(GetDlgItem(S.page[PG_GENERAL], PREF_CONFIG_DIR));
+            daemon_cmd(L"_reload", NULL);
+        }
         break;
     case IDC_OPEN_DIR: { /* Explorer by its full path: by name alone the current folder, the program's, comes first */
         shell_services();
@@ -1095,6 +1176,9 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             CheckDlgButton(page, IDC_ALSO_SAVE, d.also_save ? BST_CHECKED : BST_UNCHECKED);
         } else if (page == S.page[PG_RECORD]) {
             S.cfg.rec_format = d.rec_format;
+            S.cfg.recording = d.recording;
+            S.cfg.rec_border = d.rec_border;
+            show_record_options(page);
             SendDlgItemMessageW(page, PREF_REC_FORMAT, CB_SETCURSEL, d.rec_format, 0);
             S.cfg.rec_dir[0] = 0;
             S.custom = false;
@@ -1151,7 +1235,10 @@ static INT_PTR CALLBACK page_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             return TRUE;
         }
         if (item->CtlType == ODT_COMBOBOX) {
-            combo_row(item->hwndItem, item->hDC, item->rcItem, (int)item->itemID, item->itemState);
+            if ((item->itemState & ODS_COMBOBOXEDIT) && GetDlgItem(item->hwndItem, PREF_COMBO_COVER))
+                InvalidateRect(GetDlgItem(item->hwndItem, PREF_COMBO_COVER), NULL, FALSE);
+            else
+                combo_row(item->hwndItem, item->hDC, item->rcItem, (int)item->itemID, item->itemState);
             return TRUE;
         }
         break;
@@ -1176,19 +1263,64 @@ static INT_PTR CALLBACK page_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 /* A single native tooltip serves all pages. Creating a top-level tooltip for
  * each tab synchronously stalls the UI thread during the first click. */
-static HWND pref_tip;
-static void add_pref_tip(HWND page, int field, WCHAR *text)
+static bool ensure_tip(void)
 {
-    HWND control = GetDlgItem(page, field);
-    if (!control)
-        return;
     if (!pref_tip) {
         pref_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                    CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, S.dlg, NULL, S.inst, NULL);
-        if (!pref_tip)
-            return;
-        SendMessageW(pref_tip, TTM_SETMAXTIPWIDTH, 0, dip(S.dlg, 480));
+        if (pref_tip) {
+            TTTOOLINFOW tool = {sizeof tool, TTF_TRACK, S.dlg, 1};
+            tool.lpszText = L"";
+            SendMessageW(pref_tip, TTM_ADDTOOLW, 0, (LPARAM)&tool);
+            SendMessageW(pref_tip, TTM_SETMAXTIPWIDTH, 0, dip(S.dlg, 360));
+        }
     }
+    return pref_tip != NULL;
+}
+#define PREF_TIP_TIMER 8573
+static void hide_tip(void)
+{
+    if (!tip_anchor)
+        return;
+    TTTOOLINFOW tool = {sizeof tool, TTF_TRACK, S.dlg, 1};
+    SendMessageW(pref_tip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&tool);
+    KillTimer(S.dlg, PREF_TIP_TIMER);
+    tip_anchor = NULL;
+}
+static void show_tip(HWND anchor, const WCHAR *msg, bool timed)
+{
+    RECT r;
+    if (!anchor || !IsWindowVisible(anchor) || !GetWindowRect(anchor, &r) || !ensure_tip())
+        return;
+    hide_tip();
+    TTTOOLINFOW tool = {sizeof tool, TTF_TRACK, S.dlg, 1};
+    tool.lpszText = (WCHAR *)msg;
+    SendMessageW(pref_tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&tool);
+    int x = r.left;
+    RECT window, text = {0, 0, dip(anchor, 360), 0};
+    HDC dc = GetDC(pref_tip);
+    if (dc) {
+        HFONT font = (HFONT)SendMessageW(pref_tip, WM_GETFONT, 0, 0);
+        HGDIOBJ old = SelectObject(dc, font ? (HGDIOBJ)font : GetStockObject(DEFAULT_GUI_FONT));
+        DrawTextW(dc, msg, -1, &text, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+        ReleaseDC(pref_tip, dc);
+    }
+    if (GetWindowRect(S.dlg, &window)) {
+        int gap = dip(anchor, 12);
+        x = MAXI(window.left + gap, MINI(x, window.right - text.right - 2 * gap));
+    }
+    SendMessageW(pref_tip, TTM_TRACKPOSITION, 0, MAKELPARAM(x, r.bottom + dip(anchor, 3)));
+    SendMessageW(pref_tip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&tool);
+    tip_anchor = anchor;
+    if (timed)
+        SetTimer(S.dlg, PREF_TIP_TIMER, 6000, NULL);
+}
+static void add_pref_tip(HWND page, int field, WCHAR *text)
+{
+    HWND control = GetDlgItem(page, field);
+    if (!control || !ensure_tip())
+        return;
     TTTOOLINFOW tool = {sizeof tool, TTF_IDISHWND | TTF_SUBCLASS, page, (UINT_PTR)control};
     tool.lpszText = text;
     SendMessageW(pref_tip, TTM_ADDTOOLW, 0, (LPARAM)&tool);
@@ -1217,6 +1349,7 @@ static void scroll_to(int axis, const SCROLLINFO *info, int position)
 {
     int at = CLAMPI(position, 0, info->nMax + 1 - (int)info->nPage);
     if (at != S.scroll[axis]) {
+        hide_tip();
         S.scroll[axis] = at;
         SetScrollPos(S.scroll_bar, SB_CTL, at, FALSE);
         InvalidateRect(S.scroll_bar, NULL, FALSE);
@@ -1343,13 +1476,16 @@ static LRESULT CALLBACK scroll_control(HWND h, UINT m, WPARAM wp, LPARAM lp, UIN
      * an empty non-client area on every shortcut row stalls the next frame. */
     if (m == WM_NCPAINT && data)
         return 0;
-    if (m == WM_KEYDOWN && wp == VK_RETURN) {
+    if ((m == WM_KEYDOWN || m == WM_GETDLGCODE) && wp == VK_RETURN) {
         int cid = GetDlgCtrlID(h);
         int submit = cid == IDC_REC_DIR      ? PREF_REC_APPLY
                      : cid == IDC_SAVE_DIR   ? PREF_SCREEN_APPLY
                      : cid == PREF_APPS_EDIT ? PREF_APPS_APPLY
+                     : cid == PREF_RATE      ? PREF_RATE_APPLY
                                              : 0;
         if (submit) {
+            if (m == WM_GETDLGCODE)
+                return S.subclass_default(h, m, wp, lp) | DLGC_WANTMESSAGE;
             SendDlgItemMessageW(GetParent(h), submit, BM_CLICK, 0, 0);
             return 0;
         }
@@ -1385,19 +1521,9 @@ static void layout_pages(void)
         SetWindowPos(S.nav[i], NULL, dip(S.dlg, 6), dip(S.dlg, 6) + i * row, nav - dip(S.dlg, 12), row,
                      SWP_NOZORDER | SWP_NOACTIVATE);
     int body = MAXI(1, w - nav);
-    bool status = GetWindowTextLengthW(S.notice) > 0;
-    int note = 0;
-    if (status) {
-        WCHAR msg[1024];
-        GetWindowTextW(S.notice, msg, COUNTOF(msg));
-        Flow f = {.page = S.dlg};
-        note = MINI(ht / 3, measured(&f, msg, MAXI(1, body - dip(S.dlg, 40)), style.body) + dip(S.dlg, 16));
-    }
-    SetWindowPos(S.notice, NULL, nav + dip(S.dlg, 16), ht - note, MAXI(1, body - dip(S.dlg, 32)), note,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
     int gutter = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(S.dlg));
-    SetWindowPos(S.viewport, NULL, nav, 0, MAXI(1, body - gutter), MAXI(1, ht - note), SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(S.scroll_bar, NULL, w - gutter, 0, gutter, MAXI(1, ht - note), SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(S.viewport, NULL, nav, 0, MAXI(1, body - gutter), ht, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(S.scroll_bar, NULL, w - gutter, 0, gutter, ht, SWP_NOZORDER | SWP_NOACTIVATE);
     int i = S.active_page;
     /* Always reserve the scrollbar gutter. Switching pages leaves the columns in place. */
     if (S.last_width != w) {
@@ -1410,12 +1536,12 @@ static void layout_pages(void)
         S.page_height[i] = compose_page(i, cols, false);
     }
     SCROLLINFO info = {sizeof info, SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL, 0,
-                       MAXI(0, S.page_height[i] - 1), (UINT)MAXI(1, ht - note)};
-    S.scroll[SB_VERT] = CLAMPI(S.scroll[SB_VERT], 0, MAXI(0, S.page_height[i] - ht + note));
+                       MAXI(0, S.page_height[i] - 1), (UINT)MAXI(1, ht)};
+    S.scroll[SB_VERT] = CLAMPI(S.scroll[SB_VERT], 0, MAXI(0, S.page_height[i] - ht));
     info.nPos = S.scroll[SB_VERT];
     SetScrollInfo(S.scroll_bar, SB_CTL, &info, FALSE);
     InvalidateRect(S.scroll_bar, NULL, FALSE);
-    S.page_size = (SIZE){cols, MAXI(ht - note, S.page_height[i])};
+    S.page_size = (SIZE){cols, MAXI(ht, S.page_height[i])};
     move_page();
 }
 static bool ensure_page(int i)
@@ -1440,20 +1566,17 @@ static void select_page(int i)
     if (S.active_page == i && S.page[i])
         return;
     int old = S.active_page;
-    bool had_notice = GetWindowTextLengthW(S.notice) != 0;
+    hide_tip();
     if (pref_tip)
         SendMessageW(pref_tip, TTM_ACTIVATE, FALSE, 0);
     if (old >= 0)
         InvalidateRect(S.nav[old], NULL, FALSE);
-    if (had_notice) {
-        SetWindowTextW(S.notice, L"");
-        ShowWindow(S.notice, SW_HIDE);
-    }
     S.active_page = i;
     S.scroll[SB_VERT] = 0;
     S.wheel[SB_VERT] = 0;
     if (S.confirm_update) {
         S.confirm_update = false;
+        upd_status(L"");
         SetDlgItemTextW(S.page[PG_UPDATE], IDC_U_INSTALL, T(U_INSTALL_BTN));
     }
     if (!ensure_page(i)) {
@@ -1464,7 +1587,7 @@ static void select_page(int i)
     }
     if (i == PG_HOTKEYS)
         PostMessageW(S.dlg, WM_APP + 30, 0, 0);
-    if (old >= 0 && S.page_width[i] && !had_notice) {
+    if (old >= 0 && S.page_width[i]) {
         RECT view;
         GetClientRect(S.viewport, &view);
         SCROLLINFO info = {sizeof info,
@@ -1479,6 +1602,8 @@ static void select_page(int i)
         move_page();
     } else
         layout_pages();
+    if (i == PG_GENERAL)
+        sync_profile_controls();
     /* Keep inactive pages allocated but hidden: they cannot paint, take focus,
      * or receive accessibility hit tests while another page is in front. */
     if (old >= 0) {
@@ -1573,6 +1698,15 @@ static void populate_page(int i)
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"MP4 (H.264)");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"WMV (WMV9)");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, S.cfg.rec_format, 0);
+        for (int i = 0; i < COUNTOF(rec_frame_rates); i++) {
+            WCHAR rate[16];
+            wsprintfW(rate, L"%d FPS", rec_frame_rates[i]);
+            SendDlgItemMessageW(p, PREF_FPS, CB_ADDSTRING, 0, (LPARAM)rate);
+        }
+        const int quality[REC_QUALITY_COUNT] = {S_P_QUALITY_AUTO, S_P_QUALITY_SMALL, S_P_QUALITY_HIGH, S_P_QUALITY_CUSTOM};
+        for (int i = 0; i < COUNTOF(quality); i++)
+            SendDlgItemMessageW(p, PREF_QUALITY, CB_ADDSTRING, 0, (LPARAM)g_tr[quality[i]]);
+        show_record_options(p);
         show_save_dir();
         show_rec_dir();
         break;
@@ -1589,8 +1723,6 @@ static void populate_page(int i)
         SetDlgItemTextW(p, PREF_APPS_EDIT, S.cfg.block_apps);
         break;
     case PG_UPDATE:
-        wsprintfW(t, T(U_VERSION), SNIPLITE_VERSION);
-        SetDlgItemTextW(p, IDC_U_VERSION, t);
         CheckDlgButton(p, IDC_U_AUTO, S.cfg.auto_update && !S.portable);
         EnableWindow(GetDlgItem(p, IDC_U_AUTO), !S.portable);
         EnableWindow(GetDlgItem(p, IDC_U_CHECK), !S.portable);
@@ -1626,9 +1758,6 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             CreateWindowW(L"ScrollBar", NULL, WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 0, 0, h, NULL, S.inst, NULL);
         if (S.subclass)
             S.subclass(S.scroll_bar, scrollbar_style, 2, 0);
-        S.notice =
-            CreateWindowW(L"Static", L"", WS_CHILD | SS_NOPREFIX, 0, 0, 0, 0, h, (HMENU)PREF_STATUS, S.inst, NULL);
-        SendMessageW(S.notice, WM_SETFONT, (WPARAM)style.body, FALSE);
         SetPropW(h, SETTINGS_MARK, (HANDLE)1);
         SetWindowTextW(h, T(SETTINGS_TITLE));
         SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)LoadIconW(S.inst, MAKEINTRESOURCEW(IDI_APP)));
@@ -1661,6 +1790,10 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         break;
     }
     case WM_TIMER:
+        if (wp == PREF_TIP_TIMER) {
+            hide_tip();
+            return TRUE;
+        }
         if (wp == PREF_PREPARE_TIMER) {
             /* These two pages create the most native controls. Prepare one per
              * idle interval after the dialog opens, outside pointer feedback. */
@@ -1698,7 +1831,7 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         RemovePropW(h, SETTINGS_MARK);
         S.viewport = NULL;
-        S.notice = NULL;
+        tip_anchor = NULL;
         memset(S.page, 0, sizeof S.page);
         memset(S.page_width, 0, sizeof S.page_width);
         if (style.body)
@@ -1746,8 +1879,11 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         PostMessageW(h, WM_APP_LAYOUT_PAGES, 0, 0);
         return FALSE;
     case WM_APP_LAYOUT_PAGES:
+        hide_tip();
+        fit_settings(h);
         pref_fonts(h);
-        SendMessageW(S.notice, WM_SETFONT, (WPARAM)style.body, FALSE);
+        if (pref_tip)
+            SendMessageW(pref_tip, TTM_SETMAXTIPWIDTH, 0, dip(h, 360));
         memset(S.page_width, 0, sizeof S.page_width);
         layout_pages();
         reveal_control(GetFocus());
@@ -1780,6 +1916,8 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         upd_done((DWORD)wp);
         return TRUE;
     case WM_ACTIVATE: /* back in front: a pin's menu and the exit question each change a switch of their own */
+        if (LOWORD(wp) == WA_INACTIVE)
+            hide_tip();
         if (LOWORD(wp) != WA_INACTIVE && (S.page[PG_PIN] || S.page[PG_CAPTURE] || S.page[PG_PICKER])) {
             Config f;
             if (config_load(&f)) {
@@ -1825,7 +1963,8 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             S.custom = *S.cfg.rec_dir != 0;
             select_page(current);
         }
-        notice(T(SETTINGS_SAVE_FAILED));
+        if (S.active_page >= 0)
+            show_tip(S.nav[S.active_page], T(SETTINGS_SAVE_FAILED), true);
         return TRUE;
     case WM_COMMAND:
         if (LOWORD(wp) >= PREF_NAV && LOWORD(wp) < PREF_NAV + PG_COUNT && HIWORD(wp) == BN_CLICKED) {
