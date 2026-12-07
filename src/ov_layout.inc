@@ -76,8 +76,11 @@
 #define B_FINE                       58
 #define B_RANDOM_MOSAIC              59
 #define SLIDER_UNITS                 3
-#define BAR_ITEM_CAP                 (TB_ITEMS + 14)
+#define BAR_ITEM_CAP                 (TB_ITEMS + 18)
 #define B_COLOR                      50
+#define B_CUSTOM                     60 /* custom color swatch and color dialog */
+#define B_SAMPLE                     61 /* pick an annotation color from the screenshot */
+#define B_FILL                       62 /* outline, solid fill */
 #define ACT_COPY                     0
 #define ACT_SAVE                     1
 #define ACT_PIN                      2
@@ -129,6 +132,7 @@
 #define AN_NTEXT                     40
 #define AN_NUM                       44
 #define AN_MOSAIC_SEED               AN_NUM /* mosaic only: zero for ordinary pixelation */
+#define AN_FILL                      AN_NUM /* rectangle/ellipse only; shares the number tool's field */
 #define AN_BYTES                     48
 
 /* Op */
@@ -146,6 +150,7 @@
 #define VIS_MAG                      120
 #define VIS_MAG_PT                   136
 #define VIS_MAG_HEX                  144
+#define VIS_STYLE                    146   /* word: style and custom color changes */
 #define VIS_TB                       148
 #define VIS_PB                       164
 #define VIS_TIP                      180
@@ -271,7 +276,10 @@
 #define OV_PRESENT_LOST              2771 /* byte: a GDI recovery has been queued */
 #define OV_SESSION                   2772 /* dword: changes when a new overlay becomes active */
 #define OV_KEY_FOCUS                 2776 /* toolbar item id or zero */
-#define OV_BYTES                     2784
+#define OV_STYLE_PICK                2780 /* byte: waiting for a drawing color */
+#define OV_STYLE_SKIP                2781 /* byte: consume the sampler double-click */
+#define OV_FILL                      2784 /* default shape fill */
+#define OV_BYTES                     2792
 
 /* element sizes */
 #define OV_FONTS_BYTES               16

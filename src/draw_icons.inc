@@ -294,3 +294,15 @@
         .byte 1, 2, 1, 0
         .float 10, 9.85, 10, 10.15
         .byte 0, 0, 0, 0
+/* Pipette pointing down-left. An open glass tube meets the collar and rubber bulb. */
+.Lic_sampler:
+        .byte 1, 7, 0, 0
+        .float 9.7, 6.6, 4.6, 11.7, 4.35, 13.0, 4.8, 14.2
+        .float 5.8, 15.2, 7.2, 15.05, 13.35, 8.9
+        .byte 1, 2, 0, 0
+        .float 5.2, 14.8, 2.7, 17.3
+        .byte 1, 2, 3, 0
+        .float 12.65, 7.35, 15.6, 4.4
+        .byte 1, 2, 1, 0
+        .float 8.8, 5.4, 14.6, 11.2
+        .byte 0, 0, 0, 0

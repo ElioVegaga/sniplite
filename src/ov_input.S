@@ -237,6 +237,8 @@ HFUNC on_mouse_move, 32
         jmp .Lmm_refresh
 
 .Lmm_edit:
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        jne .Lmm_refresh
         mov eax, dword ptr [rip + O + OV_DRAG]
         cmp eax, DR_BAR
         je .Lmm_bar
@@ -466,6 +468,9 @@ FUNC on_lbutton_down
         mov dword ptr [rip + O + OV_KEY_FOCUS], 0
         mov rcx, qword ptr [rip + O + OV_HWND]
         API SetCapture
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        jne .Lld_refresh
+        mov byte ptr [rip + O + OV_STYLE_SKIP], 0
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
         jne .Lld_edit
         cmp byte ptr [rip + O + OV_PICKER], 0
@@ -661,6 +666,12 @@ FUNC on_lbutton_up
         ENDPROLOG
         mov rbx, rcx
         call release_capture
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        je .Llu_not_sample
+        mov rcx, rbx
+        call ov_style_sample
+        jmp .Llu_refresh
+.Llu_not_sample:
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Llu_pick
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
@@ -797,6 +808,13 @@ FUNC on_dblclick
         ALLOC 32
         ENDPROLOG
         mov rbx, rcx
+        cmp byte ptr [rip + O + OV_STYLE_SKIP], 0
+        je .Ldc_not_sample
+        mov byte ptr [rip + O + OV_STYLE_SKIP], 0
+        jmp .Ldc_ret
+.Ldc_not_sample:
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        jne .Ldc_down
         cmp byte ptr [rip + O + OV_PICKER], 0  /* the first click copied: the second copies nothing */
         jne .Ldc_pick
         cmp dword ptr [rip + O + OV_PHASE], PH_EDIT
@@ -866,6 +884,11 @@ ENDF
 FUNC on_rbutton_up
         ALLOC 40
         ENDPROLOG
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        je .Lru_not_sample
+        mov byte ptr [rip + O + OV_STYLE_PICK], 0
+        jmp .Lru_refresh
+.Lru_not_sample:
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Lru_cancel
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
@@ -924,6 +947,8 @@ FUNC on_wheel
         PUSHREG rdi
         ALLOC 32
         ENDPROLOG
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        jne .Lwh_ret
         cmp byte ptr [rip + image_editing], 0
         je .Lwh_capture
         cmp dword ptr [rip + O + OV_HOVER], B_FINE
@@ -1231,6 +1256,13 @@ FUNC on_key
         xor r12d, r12d
         test ax, ax
         sets r12b
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        je .Lky_not_sample
+        cmp ebx, W_VK_ESCAPE
+        jne .Lky_ret
+        mov byte ptr [rip + O + OV_STYLE_PICK], 0
+        jmp .Lky_refresh
+.Lky_not_sample:
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Lky_picker
         cmp ebx, W_VK_APPS
@@ -1563,6 +1595,8 @@ ENDF
 FUNC on_char
         ALLOC 40                        /* WCHAR at 32 */
         ENDPROLOG
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        jne .Lch_ret
         cmp byte ptr [rip + O + OV_TE_ON], 0
         je .Lch_ret
         movzx ecx, cx
@@ -1743,6 +1777,8 @@ HFUNC ov_proc, 16
         call on_rbutton_up
         jmp .Lp_zero
 .Lp_mup:                                /* the middle button pins, like Ctrl+T: no reach for the keyboard */
+        cmp byte ptr [rip + O + OV_STYLE_PICK], 0
+        jne .Lp_zero
         call ov_pin_hotkey
         jmp .Lp_zero
 .Lp_wheel:
