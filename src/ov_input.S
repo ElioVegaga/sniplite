@@ -1713,6 +1713,7 @@ ENDF
 #define C_CAPTURE 13
 #define C_CANCEL 14
 #define C_MUP 15
+#define C_FOCUS 16
 #define MSG_LIMIT 0x0216                /* the map's size: up to WM_CAPTURECHANGED; WM_DPICHANGED is above */
         .if MSG_LIMIT != W_WM_CAPTURECHANGED + 1
         .error "message map size"
@@ -1720,6 +1721,8 @@ ENDF
 
         .section .rdata$ov_proc,"dr"
 .Lp_map:
+        .org .Lp_map + 0x0007           /* WM_SETFOCUS, WM_KILLFOCUS */
+        .byte C_FOCUS, C_FOCUS
         .org .Lp_map + W_WM_PAINT
         .byte C_PAINT
         .org .Lp_map + W_WM_CLOSE
@@ -1806,6 +1809,9 @@ HFUNC ov_proc, 16
         call snap_update
         call refresh
         jmp .Lp_zero
+.Lp_focus:
+        add rsp, 56
+        jmp editor_hotkey_focus
 .Lp_paint:
         call on_paint
         jmp .Lp_zero
@@ -1935,6 +1941,7 @@ ENDF
         .long .Lp_capture - .Lp_jt
         .long .Lp_cancel - .Lp_jt
         .long .Lp_mup - .Lp_jt
+        .long .Lp_focus - .Lp_jt
 
 /* ---- start-up ---------------------------------------------------------------------------- */
 

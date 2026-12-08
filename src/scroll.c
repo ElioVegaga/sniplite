@@ -901,6 +901,7 @@ static HWND make(DWORD ex, int x, int y, int w, int h)
 static void hotkeys(bool on)
 {
     if (on) {
+        scroll_save_reserve(L.save);
         if (!L.esc_key)
             L.esc_key = RegisterHotKey(L.bar, HK_CANCEL, 0, VK_ESCAPE);
         if (!L.enter_key)
@@ -912,6 +913,7 @@ static void hotkeys(bool on)
         if (L.enter_key) UnregisterHotKey(L.bar, HK_DONE);
         if (L.save_key) UnregisterHotKey(L.bar, HK_SAVE);
         L.esc_key = L.enter_key = L.save_key = false;
+        scroll_save_reserve((Binding){0});
     }
 }
 

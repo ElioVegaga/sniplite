@@ -386,6 +386,9 @@ static LRESULT CALLBACK pin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (!p)
         return DefWindowProcW(h, m, wp, lp);
     switch (m) {
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        return editor_hotkey_focus(h, m, wp, lp);
     case WM_NCCALCSIZE:
         if (wp)
             return 0; /* no non-client area: the image is the whole window */
@@ -544,6 +547,7 @@ static LRESULT CALLBACK pin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_NCDESTROY: {
+        editor_hotkey_blur(h);
         RemovePropW(h, L"NonRudeHWND");
         if (image_edit_pin() == h)
             image_edit_pin_destroyed(h);

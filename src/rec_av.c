@@ -315,7 +315,7 @@ static inline void store_bytes(uint8_t *dst, __m128i pixels)
     memcpy(dst, &packed, sizeof packed);
 }
 
-static void bgra_to_nv12(Rec *r, RecPixels pixels)
+static void bgra_to_nv12(Rec *r, RecPixels pixels, int top, int bottom)
 {
     const int w = r->out_w, h = r->out_h;
     const __m128i zero = _mm_setzero_si128(), y_bias = _mm_set1_epi32(128 + 16 * 256);
@@ -323,7 +323,7 @@ static void bgra_to_nv12(Rec *r, RecPixels pixels)
     const __m128i u_weight = _mm_setr_epi16(112, -87, -26, 0, 112, -87, -26, 0);
     const __m128i v_weight = _mm_setr_epi16(-10, -102, 112, 0, -10, -102, 112, 0);
     const __m128i chroma_bias = _mm_set1_epi32(128 + 128 * 256);
-    for (int j = 0; j < h; j += 2) {
+    for (int j = top; j < bottom; j += 2) {
         const uint32_t *p0 = pixels.base + j * pixels.dy, *p1 = p0 + pixels.dy;
         uint8_t *y0 = r->nv12 + (size_t)j * w, *y1 = y0 + w;
         uint8_t *uv = r->nv12 + ((size_t)w * h + (size_t)(j / 2) * w);
@@ -731,6 +731,31 @@ static bool rec_same_rgb(const uint32_t *a, const uint32_t *b, size_t count)
     while (count--)
         if ((*a++ ^ *b++) & 0x00ffffffu)
             return false;
+    return true;
+}
+
+/* The previous GDI frame already has matching NV12 in r->nv12. Skip unchanged
+ * rows in even-sized groups so each 2x2 chroma sample is converted as a unit. */
+static bool rec_changed_rows(const uint32_t *current, const uint32_t *previous, int w, int *top, int *bottom)
+{
+    enum { ROWS = 16 };
+    while (*top < *bottom) {
+        int rows = MINI(ROWS, *bottom - *top);
+        size_t offset = (size_t)*top * w;
+        if (!rec_same_rgb(current + offset, previous + offset, (size_t)rows * w))
+            break;
+        *top += rows;
+    }
+    if (*top == *bottom)
+        return false;
+    /* The first differing group must be kept, even when it is shorter than ROWS. */
+    while (*bottom - *top > ROWS) {
+        int rows = MINI(ROWS, *bottom - *top - ROWS);
+        size_t offset = (size_t)(*bottom - rows) * w;
+        if (!rec_same_rgb(current + offset, previous + offset, (size_t)rows * w))
+            break;
+        *bottom -= rows;
+    }
     return true;
 }
 
@@ -1593,6 +1618,7 @@ static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks,
 {
     bool gif = r->format == REC_FORMAT_GIF;
     bool mapped = !r->gdi_mode;
+    int top = 0, bottom = r->out_h;
     D3D11_MAPPED_SUBRESOURCE map;
     RecPixels pixels = {r->gdi.px, 1, r->out_w};
     uint32_t *draw = r->gdi.px;
@@ -1631,16 +1657,17 @@ static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks,
     if (!mapped) {
         /* GDI refreshed its DIB this tick. Compare after pointer composition so
          * a still cursor does not create a false change. GIF already caches BGRA. */
-        const uint32_t *previous = gif ? (r->gif_have_pending ? r->gif_pending : NULL)
-                                       : (r->gdi_previous_valid ? r->gdi_previous.px : NULL);
-        if (previous && rec_same_rgb(pixels.base, previous, (size_t)r->out_w * r->out_h))
-            return gif ? rec_gif_hold(r, elapsed) : S_OK;
+        if (gif && r->gif_have_pending && rec_same_rgb(pixels.base, r->gif_pending, (size_t)r->out_w * r->out_h))
+            return rec_gif_hold(r, elapsed);
+        if (!gif && r->gdi_previous_valid &&
+            !rec_changed_rows(pixels.base, r->gdi_previous.px, r->out_w, &top, &bottom))
+            return S_OK;
         r->gdi_previous_valid = r->gdi_previous.px != NULL;
     }
     if (gif)
         hr = rec_gif_step(r, pixels.base, elapsed);
     else
-        bgra_to_nv12(r, pixels);
+        bgra_to_nv12(r, pixels, top, bottom);
     if (mapped)
         ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)r->staging, 0);
     return hr;

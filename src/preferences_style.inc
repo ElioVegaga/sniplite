@@ -13,8 +13,7 @@ enum {
     PREF_LIVE,
     PREF_RECORD_KEYS,
     PREF_PICK_KEYS,
-    PREF_TO_BUILTIN,
-    PREF_REC_FORMAT,
+    PREF_REC_FORMAT = 3133,
     PREF_CONFIG_DIR,
     PREF_FPS,
     PREF_QUALITY_LABEL,
@@ -63,6 +62,8 @@ static void pref_palette(void)
     HIGHCONTRASTW hc = {sizeof hc};
     SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0);
     style.high = (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+    if (S.scroll_face)
+        ShowWindow(S.scroll_face, style.high ? SW_HIDE : SW_SHOWNA);
     style.motion = ripple_motion();
     bool dark = S.cfg.theme == THEME_DARK;
     if (S.cfg.theme == THEME_AUTO) {

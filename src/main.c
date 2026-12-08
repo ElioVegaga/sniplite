@@ -38,7 +38,8 @@
 
 typedef struct {
     UINT mod, vk;
-    bool ok, registered;
+    unsigned editor_action; /* matching built-in command, or zero */
+    bool ok, registered, local;
     WCHAR text[40];
 } Hotkey;
 
@@ -66,6 +67,8 @@ static struct {
     int aside;           /* the hotkeys are released for it: 1 its program is listed, 2 it fills its screen */
     bool hk_disabled;    /* user paused all global hotkeys from the tray menu */
     bool hk_recording;   /* Settings needs the keys while recording a shortcut */
+    HWND key_focus;      /* capture editor or pin that owns the keyboard */
+    Binding scroll_key;  /* the scrolling capture owns Save even when the target page has focus */
     bool once;           /* opened for one capture: no hotkeys, no tray icon, and it quits when all is done (once_check) */
     volatile LONG helpers; /* files of also_save whose helper process is not started yet */
 } D;
@@ -76,6 +79,30 @@ extern const uint32_t kPalLight[], kPalDark[]; /* the colors of the capture's ba
 extern const uint32_t *ui_pal;
 
 /* ---- hotkeys --------------------------------------------------------------------- */
+
+static unsigned find_binding(const Config *c, UINT key, UINT mods)
+{
+    if (!key)
+        return 0;
+    for (int i = 0; i < BK_COUNT; i++)
+        if (c->builtin[i].vk == key && c->builtin[i].mod == mods)
+            return i + 1;
+    if (key == 'Z' && mods == (MOD_CONTROL | MOD_SHIFT) && c->builtin[BK_REDO].vk == 'Y' &&
+        c->builtin[BK_REDO].mod == MOD_CONTROL)
+        return BK_REDO + 1;
+    return 0;
+}
+
+static bool hotkey_is_local(const Hotkey *k)
+{
+    if (k->vk && k->vk == D.scroll_key.vk && k->mod == D.scroll_key.mod)
+        return true;
+    if (!D.key_focus || !k->editor_action)
+        return false;
+    if (D.key_focus == *(HWND *)(O + OV_HWND))
+        return !O[OV_PICKER] || k->editor_action == BK_COLOR + 1;
+    return k->editor_action == BK_COPY + 1 || k->editor_action == BK_SAVE + 1;
+}
 
 static void hotkey_release(int id)
 {
@@ -97,8 +124,9 @@ static void hotkey_apply(int id, UINT mod, UINT vk)
     }
     /* the two for text only while there is a module to read it: without one they would take keys for nothing.
      * None while they step aside for the program in front: its own keys reach it. */
+    k->local = hotkey_is_local(k);
     bool active = vk && ((id != HK_OCR && id != HK_OCRCOPY) || ocr_there) &&
-                  !D.aside && !D.hk_disabled && !D.hk_recording;
+                  !D.aside && !D.hk_disabled && !D.hk_recording && !k->local;
     if (!active)
         hotkey_release(id);
     else if (!k->registered)
@@ -567,6 +595,50 @@ static void hotkeys_retry(void)
     }
 }
 
+/* Registered shortcuts intercept input before the focused control sees WM_KEYDOWN.
+ * Only yield combinations used by the local editor. Other globals keep working. */
+static void refresh_editor_hotkeys(void)
+{
+    bool changed = false;
+    for (int id = 1; id < HK_COUNT; id++) {
+        Hotkey *k = &D.hk[id];
+        if (k->local == hotkey_is_local(k))
+            continue;
+        bool ok = k->ok;
+        hotkey_apply(id, k->mod, k->vk);
+        changed |= ok != k->ok;
+    }
+    if (changed) {
+        tray_refresh_tip();
+        watch_apply();
+    }
+}
+
+void editor_hotkey_blur(HWND window)
+{
+    if (window && window == D.key_focus) {
+        D.key_focus = NULL;
+        refresh_editor_hotkeys();
+    }
+}
+
+LRESULT CALLBACK editor_hotkey_focus(HWND window, UINT message, WPARAM wp, LPARAM lp)
+{
+    if (message == WM_SETFOCUS) {
+        D.key_focus = window;
+        refresh_editor_hotkeys();
+    } else {
+        editor_hotkey_blur(window);
+    }
+    return DefWindowProcW(window, message, wp, lp);
+}
+
+void scroll_save_reserve(Binding key)
+{
+    D.scroll_key = key;
+    refresh_editor_hotkeys();
+}
+
 /* The capture's bars, light or dark: as the settings say, or as Windows is set for apps
  * (where it keeps that; no other way is documented). Looked up when it can have changed,
  * never on the way to a capture. A capture that is open keeps its look to its end. */
@@ -645,8 +717,10 @@ static void hotkeys_configure(const Config *config)
     for (int id = 1; id < HK_COUNT; ++id)
         if (config->mod[id] != D.hk[id].mod || config->vk[id] != D.hk[id].vk)
             hotkey_release(id);
-    for (int id = 1; id < HK_COUNT; ++id)
+    for (int id = 1; id < HK_COUNT; ++id) {
+        D.hk[id].editor_action = find_binding(config, config->vk[id], config->mod[id]);
         hotkey_apply(id, config->mod[id], config->vk[id]);
+    }
 }
 
 static void update_toolbar_labels(const Config *cfg);
@@ -1830,6 +1904,7 @@ static RECT capture_selection(void)
 /* ov_cancel, while the selection is still there. A long screenshot tells its own end. */
 void capture_closing(void)
 {
+    editor_hotkey_blur(*(HWND *)(O + OV_HWND));
     if (K.phase == CAP_LONG && !image_editing) {
         K.r = capture_selection();
         return;
@@ -2653,15 +2728,7 @@ unsigned editor_binding(UINT key, UINT mods)
         mods |= MOD_ALT;
     if (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0)
         return 0;
-    for (int i = 0; i < BK_COUNT; i++) {
-        Binding b = D.cfg.builtin[i];
-        if (b.vk == key && b.mod == mods)
-            return i + 1;
-    }
-    if (key == 'Z' && mods == (MOD_CONTROL | MOD_SHIFT) && D.cfg.builtin[BK_REDO].vk == 'Y' &&
-        D.cfg.builtin[BK_REDO].mod == MOD_CONTROL)
-        return BK_REDO + 1;
-    return 0;
+    return find_binding(&D.cfg, key, mods);
 }
 
 int overlay_more(void)

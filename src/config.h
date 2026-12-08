@@ -32,6 +32,9 @@ typedef struct {
 } Binding;
 extern const Binding builtin_defaults[BK_COUNT];
 Binding scroll_save_binding(void);
+void scroll_save_reserve(Binding key);
+LRESULT CALLBACK editor_hotkey_focus(HWND window, UINT message, WPARAM wp, LPARAM lp);
+void editor_hotkey_blur(HWND window);
 bool binding_allowed(UINT mod, UINT vk);
 unsigned editor_binding(UINT vk, UINT mods);
 typedef struct {

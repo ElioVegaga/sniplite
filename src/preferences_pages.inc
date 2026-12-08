@@ -241,19 +241,7 @@ static int compose_page(int which, int width, bool create)
     int pad = dip(p, width < dip(p, 370) ? 14 : 26);
     Flow flow = {p, pad, dip(p, 18), MAXI(1, MINI(width - 2 * pad, dip(p, 810))), dip(p, 5), 0, create, GetDC(p)},
          *f = &flow;
-    int body = f->w;
-    int jump_width = which == PG_HOTKEYS && body >= dip(p, 330) ? MINI(dip(p, 150), body / 2) : 0;
-    if (jump_width)
-        f->w -= jump_width + f->gap;
     full(f, PREF_TITLE, ROW_TITLE, g_tr[kTabLabels[which]], 36);
-    f->w = body;
-    if (which == PG_HOTKEYS) {
-        if (jump_width)
-            widget(f, PREF_TO_BUILTIN, ROW_ACTION, T(P_BUILTIN), f->x + body - jump_width, dip(p, 19), jump_width,
-                   dip(p, 30));
-        else
-            full(f, PREF_TO_BUILTIN, ROW_ACTION, T(P_BUILTIN), 30);
-    }
     switch (which) {
     case PG_GENERAL:
         head(f, T(P_INTERFACE));

@@ -46,7 +46,7 @@ static struct {
     HINSTANCE inst;
     Config cfg, saved;
     HWND dlg, tabs, viewport, page[PG_COUNT];
-    HWND nav[PG_COUNT], scroll_bar;
+    HWND nav[PG_COUNT], scroll_bar, scroll_face;
     WCHAR ini_path[MAX_PATH], shared_path[MAX_PATH];
     bool custom, confirm_update, reload_pending;
     int last_width;
@@ -880,17 +880,13 @@ static bool key_conflict(int own, bool local, UINT mod, UINT vk)
 {
     if (!vk)
         return false;
-    for (int i = 1; i < HK_COUNT; i++)
-        if ((local || i != own) && S.cfg.mod[i] == mod && S.cfg.vk[i] == vk)
+    for (int i = local ? 0 : 1; i < (local ? BK_COUNT : HK_COUNT); i++) {
+        Binding other = local ? S.cfg.builtin[i] : (Binding){S.cfg.mod[i], S.cfg.vk[i]};
+        if (i != own && other.mod == mod && other.vk == vk)
             return true;
-    for (int i = 0; i < BK_COUNT; i++)
-        if ((!local || i != own) && S.cfg.builtin[i].mod == mod && S.cfg.builtin[i].vk == vk)
-            return true;
+    }
     return false;
 }
-
-static bool scroll_info(int axis, SCROLLINFO *info);
-static void scroll_to(int axis, const SCROLLINFO *info, int position);
 
 enum { CONFIRM_ALWAYS, CONFIRM_ESC, CONFIRM_RIGHT, CONFIRM_OFF };
 
@@ -955,17 +951,6 @@ static void page_command(HWND page, int id, int code, HWND ctl)
                 RedrawWindow(S.dlg, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
             }
         }
-        return;
-    }
-    if (id == PREF_TO_BUILTIN && code == BN_CLICKED) {
-        HWND first = GetDlgItem(page, PREF_BIND);
-        SetFocus(first);
-        RECT r;
-        GetWindowRect(first, &r);
-        MapWindowPoints(NULL, page, (POINT *)&r, 2);
-        SCROLLINFO info;
-        if (scroll_info(SB_VERT, &info))
-            scroll_to(SB_VERT, &info, r.top - dip(page, 90));
         return;
     }
     bool local = id >= PREF_BIND && id < PREF_BIND + BK_COUNT;
@@ -1382,6 +1367,13 @@ static bool scroll_info(int axis, SCROLLINFO *info)
            info->nPage > 0 && info->nMax + 1 > (int)info->nPage;
 }
 
+static void redraw_scrollbar(void)
+{
+    HWND h = S.scroll_face && !style.high ? S.scroll_face : S.scroll_bar;
+    if (h)
+        InvalidateRect(h, NULL, FALSE);
+}
+
 static void scroll_to(int axis, const SCROLLINFO *info, int position)
 {
     int at = CLAMPI(position, 0, info->nMax + 1 - (int)info->nPage);
@@ -1389,7 +1381,7 @@ static void scroll_to(int axis, const SCROLLINFO *info, int position)
         hide_tip();
         S.scroll[axis] = at;
         SetScrollPos(S.scroll_bar, SB_CTL, at, FALSE);
-        InvalidateRect(S.scroll_bar, NULL, FALSE);
+        redraw_scrollbar();
         move_page();
     }
 }
@@ -1476,9 +1468,15 @@ static LRESULT CALLBACK viewport_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
-static LRESULT CALLBACK scrollbar_style(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
+/* The standard scrollbar draws directly to its DC inside its modal mouse loop.
+ * Keep native input and accessibility, and clip that DC behind this visible face. */
+static LRESULT CALLBACK scrollbar_face(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
 {
-    if (!style.high && (m == WM_PAINT || m == WM_PRINTCLIENT || (m == WM_PRINT && (l & PRF_CLIENT)))) {
+    if (m == WM_NCHITTEST)
+        return HTTRANSPARENT;
+    if (m == WM_ERASEBKGND)
+        return TRUE;
+    if (m == WM_PAINT || m == WM_PRINTCLIENT || (m == WM_PRINT && (l & PRF_CLIENT))) {
         PAINTSTRUCT ps;
         HDC dc = m == WM_PAINT ? BeginPaint(h, &ps) : (HDC)w;
         RECT r;
@@ -1487,15 +1485,15 @@ static LRESULT CALLBACK scrollbar_style(HWND h, UINT m, WPARAM w, LPARAM l, UINT
         SCROLLINFO info;
         SCROLLBARINFO thumb = {sizeof thumb};
         if (scroll_info(SB_VERT, &info)) {
-            /* Let the control refresh its native thumb and accessibility bounds without
-             * drawing its themed face onto our surface. */
+            /* Native geometry is refreshed on paint. The bar is covered, so
+             * ask it to update the same bounds used for mouse hit testing. */
             int saved = SaveDC(dc);
             if (saved) {
                 IntersectClipRect(dc, 0, 0, 0, 0);
-                S.subclass_default(h, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+                SendMessageW(S.scroll_bar, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
                 RestoreDC(dc, saved);
             }
-            if (GetScrollBarInfo(h, OBJID_CLIENT, &thumb) && thumb.xyThumbBottom > thumb.xyThumbTop) {
+            if (GetScrollBarInfo(S.scroll_bar, OBJID_CLIENT, &thumb) && thumb.xyThumbBottom > thumb.xyThumbTop) {
                 int width = MAXI(2, dip(h, 3));
                 RECT track = {(r.right - width) / 2, thumb.xyThumbTop, (r.right + width) / 2, thumb.xyThumbBottom};
                 shape(dc, track, width, tone(style.paper, style.ink, 90));
@@ -1505,11 +1503,7 @@ static LRESULT CALLBACK scrollbar_style(HWND h, UINT m, WPARAM w, LPARAM l, UINT
             EndPaint(h, &ps);
         return 0;
     }
-    LRESULT result = S.subclass_default(h, m, w, l);
-    /* The native tracking loop paints directly before returning from a press. */
-    if (!style.high && m == WM_LBUTTONDOWN)
-        InvalidateRect(h, NULL, FALSE);
-    return result;
+    return S.subclass_default(h, m, w, l);
 }
 static LRESULT CALLBACK scroll_control(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
 {
@@ -1574,6 +1568,8 @@ static void layout_pages(void)
     int gutter = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(S.dlg));
     SetWindowPos(S.viewport, NULL, nav, 0, MAXI(1, body - gutter), ht, SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(S.scroll_bar, NULL, w - gutter, 0, gutter, ht, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (S.scroll_face)
+        SetWindowPos(S.scroll_face, HWND_TOP, w - gutter, 0, gutter, ht, SWP_NOACTIVATE);
     int i = S.active_page;
     /* Always reserve the scrollbar gutter. Switching pages leaves the columns in place. */
     if (S.last_width != w) {
@@ -1590,7 +1586,7 @@ static void layout_pages(void)
     S.scroll[SB_VERT] = CLAMPI(S.scroll[SB_VERT], 0, MAXI(0, S.page_height[i] - ht));
     info.nPos = S.scroll[SB_VERT];
     SetScrollInfo(S.scroll_bar, SB_CTL, &info, FALSE);
-    InvalidateRect(S.scroll_bar, NULL, FALSE);
+    redraw_scrollbar();
     S.page_size = (SIZE){cols, MAXI(ht, S.page_height[i])};
     move_page();
 }
@@ -1647,7 +1643,7 @@ static void select_page(int i)
                            (UINT)view.bottom,
                            0};
         SetScrollInfo(S.scroll_bar, SB_CTL, &info, FALSE);
-        InvalidateRect(S.scroll_bar, NULL, FALSE);
+        redraw_scrollbar();
         S.page_size = (SIZE){S.page_width[i], MAXI(view.bottom, S.page_height[i])};
         move_page();
     } else
@@ -1802,10 +1798,15 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         fit_settings(h);
         S.viewport = CreateWindowExW(WS_EX_CONTROLPARENT, kViewport, NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0,
                                      0, 0, 0, h, NULL, S.inst, NULL);
-        S.scroll_bar =
-            CreateWindowW(L"ScrollBar", NULL, WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 0, 0, h, NULL, S.inst, NULL);
-        if (S.subclass)
-            S.subclass(S.scroll_bar, scrollbar_style, 2, 0);
+        S.scroll_bar = CreateWindowW(L"ScrollBar", NULL, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SBS_VERT,
+                                     0, 0, 0, 0, h, NULL, S.inst, NULL);
+        if (S.scroll_bar && S.subclass) {
+            HWND face = CreateWindowW(L"Static", NULL, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 0, 0, h, NULL, S.inst, NULL);
+            if (face && S.subclass(face, scrollbar_face, 2, 0)) {
+                S.scroll_face = face;
+                ShowWindow(face, style.high ? SW_HIDE : SW_SHOWNA);
+            }
+        }
         SetPropW(h, SETTINGS_MARK, (HANDLE)1);
         SetWindowTextW(h, T(SETTINGS_TITLE));
         SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)LoadIconW(S.inst, MAKEINTRESOURCEW(IDI_APP)));
@@ -1878,6 +1879,7 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         RemovePropW(h, SETTINGS_MARK);
         S.viewport = NULL;
+        S.scroll_face = NULL;
         tip_anchor = NULL;
         memset(S.page, 0, sizeof S.page);
         memset(S.page_width, 0, sizeof S.page_width);
