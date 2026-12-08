@@ -164,6 +164,11 @@ HFUNC on_mouse_move, 32
         ALLOC 40
         ENDPROLOG
         mov dword ptr [rsp + 32], edx
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lmm_clamp
+        mov rax, rcx
+        jmp .Lmm_cur
+.Lmm_clamp:
         mov edx, dword ptr [rip + O + OV_SHOT + SHOT_VW]
         dec edx
         CLAMP0 eax, ecx, edx, r8d       /* O.cur = p kept in the client area */
@@ -173,6 +178,7 @@ HFUNC on_mouse_move, 32
         CLAMP0 r9d, ecx, edx, r8d
         shl r9, 32
         or rax, r9
+.Lmm_cur:
         mov qword ptr [rip + O + OV_CUR], rax
         mov rbx, rax
         cmp dword ptr [rip + O + OV_PHASE], PH_SELECT
@@ -331,6 +337,11 @@ HFUNC on_mouse_move, 32
         jmp .Lmm_refresh
 
 .Lmm_move:                              /* the selection follows, kept on screen */
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lmm_move_sel
+        call image_edit_drag_move
+        jmp .Lmm_refresh
+.Lmm_move_sel:
         mov r8d, dword ptr [rip + O + OV_SEL0 + RC_R]
         sub r8d, dword ptr [rip + O + OV_SEL0 + RC_L]   /* w */
         mov r9d, dword ptr [rip + O + OV_SEL0 + RC_B]
@@ -618,7 +629,15 @@ FUNC on_lbutton_down
         jmp .Lld_refresh
 .Lld_move:
         cmp byte ptr [rip + image_editing], 0
-        jne .Lld_refresh
+        je .Lld_move_sel
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lld_refresh
+        SEL_HAS_RBX .Lld_refresh
+        mov dword ptr [rip + O + OV_DRAG], DR_MOVE
+        mov rcx, rbx
+        call image_edit_drag_begin
+        jmp .Lld_refresh
+.Lld_move_sel:
         SEL_HAS_RBX .Lld_refresh
         mov dword ptr [rip + O + OV_DRAG], DR_MOVE
 .Lld_drag0:
@@ -729,7 +748,14 @@ FUNC on_lbutton_up
 91:
         cmp eax, DR_BUTTON
         je .Llu_button
-        test eax, eax
+        cmp eax, DR_MOVE
+        jne 92f
+        cmp byte ptr [rip + image_edit_live], 0
+        je 92f
+        call image_edit_drag_move        /* the last client point may repeat after moving the window */
+        mov dword ptr [rip + O + OV_DRAG], DR_NONE
+        jmp .Llu_refresh
+92:     test eax, eax
         jz .Llu_refresh
         mov rcx, rbx
         call finish_mouse_position
@@ -928,6 +954,11 @@ FUNC on_rbutton_up
         call ov_style_edit_swatch
         jmp .Lru_refresh
 .Lru_selection:
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lru_sel_restore
+        call image_edit_drag_cancel
+        jmp .Lru_release
+.Lru_sel_restore:
         movups xmm0, xmmword ptr [rip + O + OV_SEL0]
         movups xmmword ptr [rip + O + OV_SEL], xmm0
         call sel_changed
@@ -960,6 +991,7 @@ FUNC on_wheel
         je .Lwh_capture
         test edx, W_MK_CONTROL
         jnz .Lwh_capture                /* Ctrl+wheel uses the usual annotation size control. */
+        mov ebx, ecx
         xor eax, eax
         test ecx, ecx
         jz .Lwh_ret
@@ -967,7 +999,10 @@ FUNC on_wheel
         lea ecx, [rax + rax - 1]
         and edx, W_MK_SHIFT
         call image_edit_pan
-        jmp .Lwh_ret
+        test al, al
+        jnz .Lwh_ret
+        mov ecx, ebx
+        jmp .Lwh_capture
 .Lwh_capture:
         cmp byte ptr [rip + O + OV_PICKER], 0  /* no window chain to step through */
         jne .Lwh_ret
@@ -1538,6 +1573,8 @@ FUNC on_key
         call redo
         jmp .Lky_refresh
 .Lky_size:                              /* Ctrl+R: the selection's position and size typed in */
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lky_ret
         cmp dword ptr [rip + O + OV_DRAG], DR_NONE
         jne .Lky_ret
         cmp byte ptr [rip + O + OV_LDOWN], 0
@@ -1549,6 +1586,8 @@ FUNC on_key
         pop rbx
         jmp size_dialog
 .Lky_all:                               /* Ctrl+A: the monitor under the cursor */
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lky_ret
         cmp dword ptr [rip + O + OV_DRAG], DR_NONE
         jne .Lky_ret
         lea rcx, [rsp + KY_R]
@@ -1723,6 +1762,9 @@ HFUNC ov_proc, 16
         LPARAM_POINT
         mov edx, 1
         call on_mouse_move
+        cmp byte ptr [rip + image_edit_live], 0
+        je .Lp_zero
+        call image_edit_track_leave
 .Lp_zero:
         xor eax, eax
         add rsp, 56
@@ -1740,12 +1782,17 @@ HFUNC ov_proc, 16
 .Lp_high:
         cmp edx, W_WM_DPICHANGED        /* we draw in physical pixels; never let the system resize us */
         je .Lp_zero
+        cmp edx, 0x02A3                 /* WM_MOUSELEAVE */
+        je .Lp_mouseleave
         cmp edx, WM_APP_SNAP_READY
         je .Lp_snap
 .Lp_def:
         add rsp, 56
 .Lp_inactive:
         jmp qword ptr [rip + __imp_DefWindowProcW]
+.Lp_mouseleave:
+        call image_edit_on_leave
+        jmp .Lp_zero
 .Lp_snap:                               /* snap.c's thread found elements: the chain again */
         cmp byte ptr [rip + O + OV_DETECT], DETECT_ELEMENTS
         jne .Lp_zero
