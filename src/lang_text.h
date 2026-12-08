@@ -645,6 +645,14 @@ X(C_EXIT_ASK,
   "退出截图时确认", "結束截圖時確認", "Confirm when leaving capture", "キャプチャ終了時に確認する", "캡처를 종료할 때 확인",
   "Confirmer en quittant la capture", "Aufnahme nur nach Bestätigung verlassen",
   "Confirmar al salir de la captura")
+X(C_EXIT_ASK_RIGHT,
+  "右键退出截图时确认", "按右鍵結束截圖時確認", "Confirm exit with a right click", "右クリックで終了するときに確認する",
+  "마우스 오른쪽 버튼으로 종료할 때 확인", "Confirmer la sortie par clic droit", "Beenden per Rechtsklick bestätigen",
+  "Confirmar al salir con el botón derecho")
+X(C_ASK_ALWAYS, "始终确认", "一律確認", "Always confirm", "常に確認", "항상 확인", "Toujours confirmer", "Immer bestätigen", "Confirmar siempre")
+X(C_ASK_ESC, "仅 Esc 确认", "僅 Esc 確認", "Esc only", "Esc のみ", "Esc만", "Échap uniquement", "Nur Esc", "Solo Esc")
+X(C_ASK_RIGHT, "仅右键确认", "僅右鍵確認", "Right click only", "右クリックのみ", "오른쪽 클릭만", "Clic droit uniquement", "Nur Rechtsklick", "Solo clic derecho")
+X(C_ASK_OFF, "关闭", "關閉", "Off", "オフ", "끔", "Désactivé", "Aus", "Desactivado")
 X(C_SAVE_DIR,
   "默认保存位置", "預設儲存位置", "Default save location", "既定の保存先", "기본 저장 위치",
   "Dossier d'enregistrement par défaut", "Standardspeicherort", "Carpeta de guardado predeterminada")
@@ -674,8 +682,8 @@ X(C_ALSO_SAVE,
 X(LEAVE_ASK,
   "确认退出本次截屏？", "確定要結束這次截圖嗎？", "Leave this capture?", "このキャプチャを終了しますか？", "이 캡처를 종료할까요?",
   "Quitter cette capture ?", "Diese Aufnahme verlassen?", "¿Salir de esta captura?")
-X(LEAVE_KEEP, "退出截图时确认", "結束截圖時確認", "Ask when leaving", "終了時に確認する", "종료할 때 확인", "Demander en quittant",
-  "Beim Verlassen fragen", "Preguntar al salir")
+X(LEAVE_KEEP, "下次按 Esc 退出时确认", "下次按 Esc 結束時確認", "Confirm next time I exit with Esc", "次回 Esc で終了するときに確認する",
+  "다음에 Esc로 종료할 때 확인", "Confirmer la prochaine fois avec Échap", "Beim nächsten Beenden mit Esc nachfragen", "Confirmar la próxima vez que salga con Esc")
 X(LEAVE_YES, "退出", "結束", "Leave", "終了", "종료", "Quitter", "Verlassen", "Salir")
 X(LEAVE_STAY, "继续截图", "繼續截圖", "Keep capturing", "撮影を続ける", "캡처 계속", "Continuer la capture",
   "Aufnahme fortsetzen", "Seguir capturando")
@@ -1065,6 +1073,17 @@ X(REC_AUD_OFF, "无声", "無聲", "Off", "無音", "끔", "Muet", "Aus", "Sin a
 X(REC_AUD_SYS, "系统音", "系統音", "System", "システム", "시스템", "Système", "System", "Sistema")
 X(REC_AUD_MIC, "麦克风", "麥克風", "Mic", "マイク", "마이크", "Micro", "Mikro", "Micro")
 X(REC_AUD_BOTH, "全部", "全部", "Both", "両方", "모두", "Les deux", "Beide", "Ambos")
+X(REC_AUD_MISSING, "无法采集：%s　实际录音：%s", "無法擷取：%s　實際錄音：%s",
+  "Unavailable: %s   Recording audio: %s", "取得不可：%s　録音：%s", "사용 불가: %s   녹음: %s",
+  "Indisponible : %s   Audio enregistré : %s", "Nicht verfügbar: %s   Audioaufnahme: %s",
+  "No disponible: %s   Audio grabado: %s")
+X(REC_AUD_LOST, "音源中断：%s　当前录音：%s", "音源中斷：%s　目前錄音：%s", "Audio lost: %s   Now recording: %s",
+  "音声が中断：%s　現在の録音：%s", "음원 중단: %s   현재 녹음: %s", "Audio interrompu : %s   Audio restant : %s",
+  "Audio unterbrochen: %s   Verbleibend: %s", "Audio interrumpido: %s   Audio restante: %s")
+X(REC_AUD_PARTIAL, "%s（部分录音：%s）", "%s（部分錄音：%s）", "%s (partial audio: %s)", "%s（音声の一部のみ：%s）",
+  "%s (일부만 녹음: %s)", "%s (audio partiel : %s)", "%s (Teilaufnahme: %s)", "%s (audio parcial: %s)")
+X(REC_AUD_RESULT, "%s（音轨：%s）", "%s（音軌：%s）", "%s (audio: %s)", "%s（音声：%s）",
+  "%s (오디오: %s)", "%s (audio : %s)", "%s (Audio: %s)", "%s (audio: %s)")
 X(REC_MUTE, "静音", "靜音", "Mute", "ミュート", "음소거", "Couper le son", "Stummschalten", "Silenciar")
 X(REC_UNMUTE, "取消静音", "取消靜音", "Unmute", "ミュート解除", "음소거 해제", "Réactiver le son",
   "Ton einschalten", "Activar audio")
@@ -1248,6 +1267,6 @@ X(K_SPACE, "空格", "空白鍵", "Space", "Space", "Space", "Espace", "Leertast
 X(K_ENTER_SPACE, "Enter 或空格", "Enter 或空白鍵", "Enter or Space", "Enter または Space", "Enter 또는 Space",
   "Entrée ou Espace", "Eingabe oder Leertaste", "Intro o Espacio")
 
-#endif
-
 #include "pref_text.inc"
+
+#endif

@@ -1,12 +1,9 @@
-/* The texts in every language, and the choice between them (lang.h).
- *
- * lang_text.h is included once per language, each time keeping one column. Chinese is
- * a table of strings, usable as it is. Every other language is one block, text after
- * text in the order of the numbers, each ending in 0: UTF-16 where the characters
- * need it, UTF-8 where that is half the size. A block becomes a table like the
- * Chinese one the first time its language is used, and stays. */
+/* Chinese texts are ready at entry. Other languages are decompressed once
+ * when first selected; old tables remain valid for windows still using them. */
 #include "lang.h"
 #include "ini.h"
+#include <compressapi.h>
+#include "lang_packed.h"
 
 #define X(name, zh, tw, en, ja, ko, fr, de, es) L##zh,
 static const WCHAR *const kChinese[S_COUNT] = {
@@ -14,64 +11,47 @@ static const WCHAR *const kChinese[S_COUNT] = {
 };
 #undef X
 
-/* a block in UTF-16 (W) or UTF-8 (A) */
-#define W(text) L##text L"\0"
-#define A(text) text "\0"
-
-#define X(name, zh, tw, en, ja, ko, fr, de, es) W(tw)
-static const WCHAR kTw[] =
-#include "lang_text.h"
-    ;
-#undef X
-#define X(name, zh, tw, en, ja, ko, fr, de, es) A(en)
-static const char kEn[] =
-#include "lang_text.h"
-    ;
-#undef X
-#define X(name, zh, tw, en, ja, ko, fr, de, es) W(ja)
-static const WCHAR kJa[] =
-#include "lang_text.h"
-    ;
-#undef X
-#define X(name, zh, tw, en, ja, ko, fr, de, es) W(ko)
-static const WCHAR kKo[] =
-#include "lang_text.h"
-    ;
-#undef X
-#define X(name, zh, tw, en, ja, ko, fr, de, es) A(fr)
-static const char kFr[] =
-#include "lang_text.h"
-    ;
-#undef X
-#define X(name, zh, tw, en, ja, ko, fr, de, es) A(de)
-static const char kDe[] =
-#include "lang_text.h"
-    ;
-#undef X
-#define X(name, zh, tw, en, ja, ko, fr, de, es) A(es)
-static const char kEs[] =
-#include "lang_text.h"
-    ;
-#undef X
-
 static const struct {
     const WCHAR *code, *name;
-    const void *block; /* NULL: Chinese */
-    int bytes;
-    bool utf8;
+    const BYTE *block;
+    size_t size, bytes;
 } kLang[LG_COUNT] = {
-    {L"zh-CN", L"简体中文", NULL, 0, false},
-    {L"zh-TW", L"繁體中文", kTw, sizeof kTw, false},
-    {L"en", L"English", kEn, sizeof kEn, true},
-    {L"ja", L"日本語", kJa, sizeof kJa, false},
-    {L"ko", L"한국어", kKo, sizeof kKo, false},
-    {L"fr", L"Français", kFr, sizeof kFr, true},
-    {L"de", L"Deutsch", kDe, sizeof kDe, true},
-    {L"es", L"Español", kEs, sizeof kEs, true},
+    {L"zh-CN", L"简体中文", NULL, 0, 0},
+#define PACKED(code, name, id) {L##code, L##name, k##id, sizeof k##id, k##id##Bytes}
+    PACKED("zh-TW", "繁體中文", Tw),
+    PACKED("en", "English", En),
+    PACKED("ja", "日本語", Ja),
+    PACKED("ko", "한국어", Ko),
+    PACKED("fr", "Français", Fr),
+    PACKED("de", "Deutsch", De),
+    PACKED("es", "Español", Es),
+#undef PACKED
 };
 
 const WCHAR *const *g_tr = kChinese;
 static int g_choice = LG_AUTO;
+
+/* Cabinet is needed only while expanding a language. Use the system copy;
+ * neither the Chinese startup path nor a cached language change loads it. */
+static bool unpack_language(int lang, WCHAR *text)
+{
+    HMODULE dll = LoadLibraryExW(L"cabinet.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll)
+        return false;
+    __typeof__(&CreateDecompressor) create = (void *)GetProcAddress(dll, "CreateDecompressor");
+    __typeof__(&Decompress) unpack = (void *)GetProcAddress(dll, "Decompress");
+    __typeof__(&CloseDecompressor) close = (void *)GetProcAddress(dll, "CloseDecompressor");
+    DECOMPRESSOR_HANDLE decoder;
+    bool ok = false;
+    if (create && unpack && close && create(COMPRESS_ALGORITHM_MSZIP, NULL, &decoder)) {
+        size_t used;
+        ok = unpack(decoder, (void *)kLang[lang].block, kLang[lang].size, text, kLang[lang].bytes, &used)
+             && used == kLang[lang].bytes;
+        close(decoder);
+    }
+    FreeLibrary(dll);
+    return ok;
+}
 
 /* The table of a language. Made once and kept: a window may still hold a text of
  * the language that was in use before. */
@@ -81,16 +61,14 @@ static const WCHAR *const *table(int lang)
     if (!kLang[lang].block)
         return kChinese;
     if (!made[lang]) {
-        int bytes = kLang[lang].bytes;
-        bool utf8 = kLang[lang].utf8;
-        /* the table, then (UTF-8) room for the texts: never more characters than bytes */
-        const WCHAR **t = mem_alloc(S_COUNT * sizeof *t + (utf8 ? (size_t)bytes * sizeof(WCHAR) : 0));
+        size_t bytes = kLang[lang].bytes;
+        const WCHAR **t = mem_alloc(S_COUNT * sizeof *t + bytes);
         if (!t)
             return kChinese;
-        const WCHAR *w = kLang[lang].block;
-        if (utf8) {
-            MultiByteToWideChar(CP_UTF8, 0, kLang[lang].block, bytes, (WCHAR *)(t + S_COUNT), bytes);
-            w = (const WCHAR *)(t + S_COUNT);
+        WCHAR *w = (WCHAR *)(t + S_COUNT);
+        if (!unpack_language(lang, w)) {
+            mem_free(t);
+            return kChinese;
         }
         for (int s = 0; s < S_COUNT; s++, w += lstrlenW(w) + 1)
             t[s] = w;

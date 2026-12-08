@@ -89,6 +89,33 @@ FunctionEnd
     ${EndIf}
 !macroend
 
+; The OCR helper can still be releasing its image just after the tray process
+; has quit. Allow a short grace period for normal exit before removing any files.
+; A persistent lock leaves the whole installation registered and retryable.
+Function un.RemoveMainImage
+    StrCpy $2 100
+retry:
+    IfFileExists "$INSTDIR\sniplite.exe" 0 done
+    System::Call 'kernel32::DeleteFileW(w "$INSTDIR\sniplite.exe") i.r0 ?e'
+    Pop $1
+    StrCmp $0 0 0 done
+    StrCmp $1 2 done
+    StrCmp $1 3 done
+    StrCmp $1 5 busy
+    StrCmp $1 32 busy
+    StrCmp $1 33 busy failed
+busy:
+    IntOp $2 $2 - 1
+    IntCmp $2 0 failed
+    Sleep 100
+    Goto retry
+failed:
+    SetErrors
+    Return
+done:
+    ClearErrors
+FunctionEnd
+
 Function un.RemoveOldImages
     ; The native preflight handles these when the main program is present.
     ; Recover the same exact backup names when the user has removed it.
@@ -148,10 +175,10 @@ prepared:
     StrCmp $1 0 ocr_locked
     StrCmp $1 128 ocr_locked failed
 ocr_locked:
-    !insertmacro CheckRemovable "$INSTDIR\sniplite.exe"
     !insertmacro CheckRemovable "$INSTDIR\sniplite.com"
     !insertmacro CheckRemovable "$INSTDIR\sniplite-uninstall.exe"
-    !insertmacro RemoveOwned "$INSTDIR\sniplite.exe"
+    Call un.RemoveMainImage
+    IfErrors failed
     !insertmacro RemoveOwned "$INSTDIR\sniplite.com"
     ; A replaced directory junction is not a product-owned OCR/menu tree.
     System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\ocr") i.r0'

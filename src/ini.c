@@ -356,15 +356,14 @@ static bool merge(const Ini *ini, const WCHAR *header, const IniEdit *edits, int
                        : *first_eol == L'\r'                                                        ? L"\r"
                                                                                                     : L"\n";
     const WCHAR *keep = text;
-    uint64_t written = 0;
+    bool written[INI_MAX_EDITS] = {false};
     IniCursor cursor = ini_section(ini);
     IniEntry entry;
     while (ini_next(&cursor, &entry)) {
         for (int i = 0; i < count; i++) {
-            uint64_t bit = UINT64_C(1) << i;
-            if ((written & bit) || !ini_key_is(&entry, edits[i].key))
+            if (written[i] || !ini_key_is(&entry, edits[i].key))
                 continue;
-            written |= bit;
+            written[i] = true;
             int n = lstrlenW(edits[i].value);
             if (n != entry.value_length || memcmp(edits[i].value, entry.value, (size_t)n * sizeof(WCHAR))) {
                 if (!append(out, keep, (int)(entry.raw - keep)) || !add_value(out, edits[i].value, &entry))
@@ -386,7 +385,7 @@ static bool merge(const Ini *ini, const WCHAR *header, const IniEdit *edits, int
         need_eol = false;
     }
     for (int i = 0; i < count; i++) {
-        if (written & (UINT64_C(1) << i))
+        if (written[i])
             continue;
         if ((need_eol && !add(out, eol)) || !add(out, edits[i].key) || !add(out, L"=") ||
             !add_value(out, edits[i].value, NULL) || !add(out, eol))

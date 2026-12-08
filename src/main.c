@@ -60,7 +60,7 @@ static struct {
     HANDLE settings;     /* the preferences helper process while it is open */
     bool update_timer;   /* the daily update check is scheduled */
     WCHAR update_tag[32]; /* newer release already announced in a balloon */
-    bool asking;         /* the question before a capture is left is on the screen */
+    int asking; /* zero, a LEAVE_* source, or a different modal dialog */
     HWINEVENTHOOK watch[2]; /* the window in front changed (watch_apply) */
     HWND front;          /* that window, as last seen */
     int aside;           /* the hotkeys are released for it: 1 its program is listed, 2 it fills its screen */
@@ -911,12 +911,19 @@ static int capture_now(RECT sr, WCHAR *path, bool folder, bool clip, bool pin, b
     int w = r.right - r.left, h = r.bottom - r.top;
     double grab = sh.grab_ms;
     Img im;
-    if (!img_create(&im, w, h)) {
-        shot_free(&sh);
-        str_add(out, T(NO_MEMORY));
-        return EXIT_FAIL;
+    Tile *tile = &sh.tile[0];
+    if (sh.ntile == 1 && tile->gdi.px && EqualRect(&cr, &tile->rc)) {
+        /* GDI and converted HDR tiles already own the complete requested DIB. */
+        im = tile->gdi;
+        tile->gdi = (Img){0};
+    } else {
+        if (!img_create(&im, w, h)) {
+            shot_free(&sh);
+            str_add(out, T(NO_MEMORY));
+            return EXIT_FAIL;
+        }
+        shot_copy(&sh, cr, im.px, w);
     }
-    shot_copy(&sh, cr, im.px, w);
     shot_free(&sh);
     bool saved = false, copied = false, pinned = false;
     if (path) { /* a folder: name the file for the middle of what was taken */
@@ -1967,9 +1974,7 @@ typedef struct {
     HANDLE stop;
     WCHAR name[NAME_CAP];
     WCHAR dir[MAX_PATH];
-    int format;
-    RecOptions options;
-    bool border;
+    bool gif;
 } RecStart;
 
 /* What that thread tells the window thread when the helper has ended. */
@@ -1986,7 +1991,7 @@ static const WCHAR *rec_ext(int format)
 
 /* The file's path: as the settings say, on the desktop when they say nothing; a second
  * recording with the same name gets a number when the helper publishes it. */
-static bool rec_path(const RecStart *rs, WCHAR *path, int cap)
+static bool rec_path(const RecStart *rs, int format, WCHAR *path, int cap)
 {
     WCHAR dir[MAX_PATH * 2];
     if (rs->dir[0])
@@ -1999,7 +2004,7 @@ static bool rec_path(const RecStart *rs, WCHAR *path, int cap)
     bool slash = n && path_slash(dir[n - 1]);
     if (n + name + (slash ? 9 : 10) >= cap)
         return false;
-    wsprintfW(path, L"%s%s%s%s", dir, slash ? L"" : L"\\", rs->name, rec_ext(rs->format));
+    wsprintfW(path, L"%s%s%s%s", dir, slash ? L"" : L"\\", rs->name, rec_ext(format));
     return true;
 }
 
@@ -2011,14 +2016,18 @@ static DWORD WINAPI rec_start_thread(void *arg)
     RecStart *rs = arg;
     WCHAR exe[MAX_PATH], path[2 * MAX_PATH] = L"", cmd[1024];
     DWORD n = GetModuleFileNameW(NULL, exe, COUNTOF(exe));
-    bool ok = n && n < COUNTOF(exe) && rec_path(rs, path, COUNTOF(path));
+    /* The last recorder may have saved options before its recording was discarded. */
+    Config cfg;
+    config_load(&cfg);
+    int format = rs->gif ? REC_FORMAT_GIF : cfg.rec_format;
+    bool ok = n && n < COUNTOF(exe) && rec_path(rs, format, path, COUNTOF(path));
     if (ok) {
         SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
         HANDLE result = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(RecOutput), NULL);
         const RecOutput *out = result ? MapViewOfFile(result, FILE_MAP_READ, 0, 0, sizeof *out) : NULL;
         wsprintfW(cmd, L"\"%s\" --record %d %d %d %d \"%s\" %d %d %d %d %d %d %d", exe, rs->x, rs->y, rs->w, rs->h, path,
                   (int)(INT_PTR)rs->stop, (int)(INT_PTR)result, (int)(INT_PTR)D.hwnd,
-                  rs->options.fps, rs->options.quality, rs->options.kbps, rs->border);
+                  cfg.recording.fps, cfg.recording.quality, cfg.recording.kbps, cfg.rec_border);
         STARTUPINFOW si = {sizeof si};
         PROCESS_INFORMATION pi;
         si.dwFlags = STARTF_FORCEOFFFEEDBACK;
@@ -2055,7 +2064,7 @@ static DWORD WINAPI rec_start_thread(void *arg)
 }
 
 /* Called by the capture overlay (ov_show.S) with the selection in screen coordinates. */
-static bool record_start(int x, int y, int w, int h, int format)
+static bool record_start(int x, int y, int w, int h, bool gif)
 {
     POINT at = {x + w / 2, y + h / 2};
     if (w < 2 || h < 2)
@@ -2076,9 +2085,7 @@ static bool record_start(int x, int y, int w, int h, int format)
     rs->x = x, rs->y = y, rs->w = w, rs->h = h;
     rs->at = at;
     rs->stop = stop;
-    rs->format = format;
-    rs->options = D.cfg.recording;
-    rs->border = D.cfg.rec_border;
+    rs->gif = gif;
     file_name(rs->name, at);
     lstrcpynW(rs->dir, D.cfg.rec_dir[0] ? D.cfg.rec_dir : D.cfg.save_dir, COUNTOF(rs->dir));
     HANDLE th = CreateThread(NULL, 0, rec_start_thread, rs, 0, NULL);
@@ -2094,9 +2101,9 @@ static bool record_start(int x, int y, int w, int h, int format)
     return false;
 }
 
-bool record_begin(int x, int y, int w, int h) { return record_start(x, y, w, h, D.cfg.rec_format); }
+bool record_begin(int x, int y, int w, int h) { return record_start(x, y, w, h, false); }
 
-bool record_begin_gif(int x, int y, int w, int h) { return record_start(x, y, w, h, REC_FORMAT_GIF); }
+bool record_begin_gif(int x, int y, int w, int h) { return record_start(x, y, w, h, true); }
 
 /* ---- leaving a capture ---------------------------------------------------------------------- */
 
@@ -2106,7 +2113,10 @@ static INT_PTR CALLBACK leave_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case WM_INITDIALOG:
         SetDlgItemTextW(h, IDC_L_TEXT, image_editing ? T(LEAVE_EDIT_ASK) : T(LEAVE_ASK));
-        SetDlgItemTextW(h, IDC_L_ASK, T(LEAVE_KEEP));
+        if (D.asking == LEAVE_CLOSE)
+            ShowWindow(GetDlgItem(h, IDC_L_ASK), SW_HIDE);
+        else
+            SetDlgItemTextW(h, IDC_L_ASK, D.asking == LEAVE_RIGHT ? T(C_EXIT_ASK_RIGHT) : T(LEAVE_KEEP));
         SetDlgItemTextW(h, IDOK, T(LEAVE_YES));
         SetDlgItemTextW(h, IDCANCEL, image_editing ? T(LEAVE_EDIT_STAY) : T(LEAVE_STAY));
         CheckDlgButton(h, IDC_L_ASK, BST_CHECKED);
@@ -2115,12 +2125,18 @@ static INT_PTR CALLBACK leave_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_COMMAND:
         if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
             bool keep_asking = IsDlgButtonChecked(h, IDC_L_ASK) == BST_CHECKED;
-            if (!keep_asking && config_set_exit_ask(false))
-                D.cfg.exit_ask = false;
-            else if (!keep_asking) {
-                RECT box;
-                if (GetWindowRect(h, &box))
-                    notice_corner(T(SETTINGS_SAVE_FAILED), L"", (POINT){box.left, box.top}, 3000);
+            if (!keep_asking && D.asking != LEAVE_CLOSE) {
+                bool right = D.asking == LEAVE_RIGHT;
+                if (config_disable_exit_ask(right)) {
+                    if (right)
+                        D.cfg.exit_ask_right = false;
+                    else
+                        D.cfg.exit_ask = false;
+                } else {
+                    RECT box;
+                    if (GetWindowRect(h, &box))
+                        notice_corner(T(SETTINGS_SAVE_FAILED), L"", (POINT){box.left, box.top}, 3000);
+                }
             }
             EndDialog(h, LOWORD(wp));
             return TRUE;
@@ -2131,24 +2147,26 @@ static INT_PTR CALLBACK leave_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 
 /* May the capture be left? The question has a box that switches it off. */
-bool leave_ok(HWND owner)
+bool leave_ok(HWND owner, int source)
 {
-    if (!D.cfg.exit_ask)
-        return true;
     if (D.asking)
         return false; /* it is being asked: that answer decides */
-    D.asking = true;
+    bool ask = source == LEAVE_ESC ? D.cfg.exit_ask : source == LEAVE_RIGHT ? D.cfg.exit_ask_right
+                                                                           : D.cfg.exit_ask && D.cfg.exit_ask_right;
+    if (!ask)
+        return true;
+    D.asking = source;
     bool go = lang_dialog_box(D.inst, IDD_LEAVE, owner, leave_proc) == IDOK;
-    D.asking = false;
+    D.asking = 0;
     return go;
 }
 
 /* The user leaves the capture: Esc, right click or the close button. */
-void ov_leave(void)
+void ov_leave(int source)
 {
     DWORD session = *(DWORD *)(O + OV_SESSION);
     if (!O[OV_PICKER]) {
-        if (!leave_ok(*(HWND *)(O + OV_HWND))) {
+        if (!leave_ok(*(HWND *)(O + OV_HWND), source)) {
             ov_recover_gdi(session);
             return;
         }
@@ -2270,9 +2288,9 @@ bool size_ask(RECT *r)
     }
     g_size[0] = sh->vx + r->left, g_size[1] = sh->vy + r->top;
     g_size[2] = r->right - r->left, g_size[3] = r->bottom - r->top;
-    D.asking = true; /* the hotkeys wait for it, as for the question before leaving */
+    D.asking = -1; /* the hotkeys wait for it, as for the question before leaving */
     bool ok = lang_dialog_box(D.inst, IDD_SIZE, *(HWND *)(O + OV_HWND), size_proc) == IDOK;
-    D.asking = false;
+    D.asking = 0;
     if (!ok || !ov_active())
         return false;
     *r = size_clamp(g_size, sh->vx, sh->vy, sh->vw, sh->vh);
@@ -2840,20 +2858,19 @@ static __attribute__((noinline)) void rec_message(WPARAM failed, LPARAM lp)
     } else if (d) {
         if (d->output.path[0]) {
             bool complete = d->code == EXIT_OK;
-            notice_corner(complete ? T(REC_SAVED) : T(REC_INTERRUPTED), d->output.path, d->at,
-                          complete ? 3000 : 4500);
+            const WCHAR *title = complete ? T(REC_SAVED) : T(REC_INTERRUPTED);
+            WCHAR summary[96];
+            bool missing = d->output.requested_audio != d->output.active_audio;
+            if (missing) {
+                if (d->output.lost_audio)
+                    wsprintfW(summary, T(REC_AUD_PARTIAL), title, rec_audio_label(d->output.lost_audio));
+                else
+                    wsprintfW(summary, T(REC_AUD_RESULT), title, rec_audio_label(d->output.active_audio));
+                title = summary;
+            }
+            notice_corner(title, d->output.path, d->at, missing ? 6500 : complete ? 3000 : 4500);
         } else if (d->code != EXIT_CANCELLED) {
             notice_corner(T(REC_FAILED), L"", d->at, 4000);
-        }
-        if (d->code == EXIT_OK) {
-            Config fresh;
-            config_load(&fresh);
-            D.cfg.rec_format = fresh.rec_format;
-            D.cfg.recording.fps = fresh.recording.fps;
-            D.cfg.rec_countdown = fresh.rec_countdown;
-            D.cfg.rec_cursor = fresh.rec_cursor;
-            D.cfg.rec_click_fx = fresh.rec_click_fx;
-            D.cfg.rec_audio = fresh.rec_audio;
         }
         mem_free(d);
     }

@@ -10,10 +10,14 @@ where gcc >nul 2>nul || (echo gcc not found: put MinGW-w64 ^(e.g. w64devkit^) on
 if not exist build\portable mkdir build\portable || exit /b 1
 
 rem src\start.S is the entry point (start); every program links only what it uses.
-set CF=-Isrc -Ires -std=c11 -Os -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers ^
+set CF=-Isrc -Ires -Ibuild -std=c11 -Os -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers ^
  -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -fno-math-errno -ffunction-sections -fno-data-sections -fno-ident
 set LDFLAGS=-nostdlib -nostartfiles -e start -s -Wl,--gc-sections -Wl,--nxcompat -Wl,--dynamicbase ^
  -Wl,--high-entropy-va
+
+rem Generate the optional language tables from the same editable text rows as the program.
+gcc -Isrc -std=c11 -Os -Wall -Wextra -D_WIN32_WINNT=0x0A00 src\tools\pack_languages.c -lcabinet -o build\pack-lang.exe || exit /b 1
+build\pack-lang.exe > build\lang_packed.h || exit /b 1
 
 windres --input-format=rc -O coff -I res res\sniplite.rc build\sniplite.res || exit /b 1
 windres --input-format=rc -O coff -I res -DSNIPLITE_CLI res\sniplite.rc build\cli.res || exit /b 1
@@ -21,7 +25,7 @@ windres --input-format=rc -O coff -I res -DSNIPLITE_CLI res\sniplite.rc build\cl
 set APP_SRC=src\start.S src\main.c src\cli.c src\process.c src\ov_base.S src\ov_edit.S ^
  src\ov_paint.S src\ov_show.S src\ov_input.S src\present.S src\shot.S src\draw.S src\pin.c src\image.S src\image_file.c ^
  src\config.c src\ini.c src\settings.c src\ripple.c src\util.c src\ipc.c src\lang.c src\crt.c ^
- src\ocr.c src\ocr_ui.c src\ocr_table.c src\ocr_get.c src\scroll.c src\snap.c src\rec.c src\rec_av.c src\hdr.c src\image_edit.c src\ov_style.c
+ src\ocr.c src\ocr_ui.c src\ocr_table.c src\ocr_get.c src\scroll.c src\snap.c src\rec.c src\rec_av.c src\hdr.c src\wgc.c src\image_edit.c src\ov_style.c
 set APP_LIBS=%LDFLAGS% -lkernel32 -luser32 -lgdi32 -ldwmapi -limm32 -lshell32 -luuid -lgcc
 gcc %CF% -Wl,--subsystem,windows -o build\sniplite.exe %APP_SRC% src\update.c src\uninstall.c build\sniplite.res %APP_LIBS% -lwinhttp -ladvapi32 || exit /b 1
 gcc %CF% -DSNIPLITE_PORTABLE=1 -Wl,--subsystem,windows -o build\portable\sniplite.exe %APP_SRC% build\sniplite.res %APP_LIBS% || exit /b 1

@@ -31,10 +31,11 @@
 #include "ocr.h"
 #include "overlay.h"
 #include "pin.h"
-#include "shot.h"
+#include "hdr.h"
 #include "ov_layout.inc"
 #include <dwmapi.h>
 #include <math.h>
+#include <stddef.h>
 
 #define LONG_CLASS L"sniplite.long"
 #define STRIPS 8
@@ -276,12 +277,7 @@ static bool grow_rows(int count, bool above)
 
 static bool grab(void)
 {
-    HDC scr = GetDC(NULL);
-    if (!scr)
-        return false;
-    bool ok = BitBlt(L.shot.dc, 0, 0, L.w, L.h, scr, L.rc.left, L.rc.top, SRCCOPY | CAPTUREBLT);
-    ReleaseDC(NULL, scr);
-    return ok;
+    return shot_grab_live(&L.shot, L.rc.left, L.rc.top, SRCCOPY | CAPTUREBLT);
 }
 
 /* ---- the windows ---- */
@@ -634,7 +630,7 @@ static bool stitch_start(int w, int h)
 }
 
 static void long_end(bool opening_editor);
-static void long_done(int button);
+static void long_done(int button, int source);
 static void hotkeys(bool on);
 
 /* the text panel is gone: the keys and the scrolling are the long screenshot's again */
@@ -850,11 +846,11 @@ static LRESULT CALLBACK long_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_HOTKEY:
         if (wp == HK_DONE && L.enter_key && lp == MAKELPARAM(0, VK_RETURN))
-            long_done(BT_OK);
+            long_done(BT_OK, LEAVE_CLOSE);
         else if (wp == HK_SAVE && L.save_key && lp == MAKELPARAM(L.save.mod, L.save.vk))
-            long_done(BT_SAVE);
+            long_done(BT_SAVE, LEAVE_CLOSE);
         else if (wp == HK_CANCEL && L.esc_key && lp == MAKELPARAM(0, VK_ESCAPE))
-            long_done(BT_CLOSE);
+            long_done(BT_CLOSE, LEAVE_ESC);
         return 0;
     case WM_MOUSEMOVE: {
         int at = bar_hit(lp);
@@ -882,7 +878,7 @@ static LRESULT CALLBACK long_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         L.down = -1;
         InvalidateRect(h, NULL, FALSE);
         if (at >= 0 && at == was)
-            long_done(at);
+            long_done(at, LEAVE_CLOSE);
         return 0;
     }
     }
@@ -989,7 +985,7 @@ static void long_text(bool panel)
 void long_cancel(void) { long_end(false); }
 
 /* a button of the bar, Enter (like its check mark) or Esc (like its cross) */
-static void long_done(int button)
+static void long_done(int button, int source)
 {
     if (!L.on || L.saving)
         return;
@@ -1003,7 +999,7 @@ static void long_done(int button)
         if (keys)
             hotkeys(false); /* Esc and Enter are the question's while it shows */
         L.saving = true;    /* suspend stitching and other toolbar commands while the bar holds the question */
-        bool go = leave_ok(L.bar);
+        bool go = leave_ok(L.bar, source);
         if (!L.on || mine != begun)
             return; /* ended meanwhile: a capture began */
         L.saving = false;

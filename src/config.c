@@ -125,6 +125,18 @@ bool binding_allowed(UINT mod, UINT vk)
 
 const int rec_frame_rates[] = {10, 15, 24, 25, 30, 50, 60};
 
+int rec_fps_count(int format)
+{
+    /* GIF delays are whole centiseconds and the writer uses at least two per frame. */
+    return COUNTOF(rec_frame_rates) - (format == REC_FORMAT_GIF);
+}
+
+int rec_fps_for_format(int format, int fps)
+{
+    int maximum = rec_frame_rates[rec_fps_count(format) - 1];
+    return CLAMPI(fps, 5, maximum);
+}
+
 int rec_fps_index(int fps)
 {
     for (int i = 0; i < COUNTOF(rec_frame_rates); i++)
@@ -283,6 +295,7 @@ static const ConfigKey kSettings[] = {
     FLAG(pin_top),
     FLAG(pin_text),
     FLAG(exit_ask),
+    FLAG(exit_ask_right),
     CHOICE(rec_format, "rec_format", kRecordingFormats),
     FLAG(rec_border),
     FLAG(rec_cursor),
@@ -574,7 +587,10 @@ static bool save_one(const WCHAR *key, const WCHAR *value)
 }
 
 bool config_set_pin_top(bool on) { return save_one(L"pin_top", on ? L"1" : L"0"); }
-bool config_set_exit_ask(bool on) { return save_one(L"exit_ask", on ? L"1" : L"0"); }
+bool config_disable_exit_ask(bool right_click)
+{
+    return save_one(right_click ? L"exit_ask_right" : L"exit_ask", L"0");
+}
 bool config_set_swatch(int slot, uint32_t rgb)
 {
     if ((unsigned)slot >= COUNTOF(swatch_keys) || rgb > 0xffffff)

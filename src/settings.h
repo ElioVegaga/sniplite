@@ -4,6 +4,7 @@
 #include "common.h"
 
 /* Window properties that mark the two dialogs for ipc_find_dialog. */
+#define SETTINGS_WM_REC_PREFS (WM_APP + 31) /* the recording bar saved its defaults */
 #define SETTINGS_MARK L"sniplite.settings"
 #define SHORTCUTS_MARK L"sniplite.shortcuts"
 

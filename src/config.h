@@ -5,7 +5,7 @@
 /* The two OCR shortcuts are registered only while the text recognition module is there. */
 enum { HK_CAPTURE = 1, HK_COPY, HK_QUICK, HK_PIN, HK_TOGGLE, HK_PICK, HK_RECORD, HK_OCR, HK_OCRCOPY, HK_WINDOW, HK_LONG, HK_COUNT };
 enum { REC_FORMAT_MP4, REC_FORMAT_WMV, REC_FORMAT_GIF, REC_FORMAT_COUNT };
-enum { REC_AUD_OFF, REC_AUD_SYS, REC_AUD_MIC, REC_AUD_BOTH, REC_AUD_COUNT };
+enum { REC_AUD_OFF = 0, REC_AUD_SYS = 1, REC_AUD_MIC = 2, REC_AUD_BOTH = REC_AUD_SYS | REC_AUD_MIC, REC_AUD_COUNT };
 enum { REC_QUALITY_AUTO, REC_QUALITY_SMALL, REC_QUALITY_HIGH, REC_QUALITY_CUSTOM, REC_QUALITY_COUNT };
 enum { REC_MIN_KBPS = 500, REC_MAX_KBPS = 100000 };
 typedef struct {
@@ -13,6 +13,8 @@ typedef struct {
 } RecOptions;
 extern const int rec_frame_rates[7];
 int rec_fps_index(int fps);
+int rec_fps_count(int format);
+int rec_fps_for_format(int format, int fps);
 bool rec_parse_kbps(const WCHAR *text, int *value);
 enum { THEME_AUTO, THEME_LIGHT, THEME_DARK }; /* the capture's bars: as Windows is set, or always one */
 /* the file names to choose from; at most so many characters of a program's name in front of one; room for the
@@ -41,7 +43,8 @@ typedef struct {
     bool pin_top;                     /* every pin stays above other windows */
     bool pin_text;                    /* a clipboard that holds text and no picture can be pinned too */
     bool auto_update;                 /* look for a newer release after start-up, then daily */
-    bool exit_ask;                    /* ask before leaving a capture */
+    bool exit_ask;                    /* Esc exits */
+    bool exit_ask_right;              /* right-click exits */
     bool also_save;                   /* a capture that is copied or pinned goes into a file as well */
     bool picker_live;                 /* continuous sampling; off keeps the panel visible to remote viewers */
     bool rec_border;                  /* outline the active recording area */
@@ -73,7 +76,7 @@ enum { CONFIG_KEEP_LANGUAGE = -2 };
 bool config_save_changes(const Config *before, const Config *after, int language);
 bool config_create(const Config *defaults);  /* write an editable template if there is no file */
 bool config_set_pin_top(bool on);            /* from a pin's menu */
-bool config_set_exit_ask(bool on);           /* from the confirmation itself */
+bool config_disable_exit_ask(bool right_click);           /* from the confirmation itself */
 bool config_set_last_dir(const WCHAR *dir);  /* after the save dialog closes */
 bool config_set_color_hex(bool on);          /* from the color picker */
 bool config_set_swatch(int slot, uint32_t rgb);

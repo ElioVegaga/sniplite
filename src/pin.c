@@ -1,6 +1,7 @@
-/* Pin windows: drag to move, wheel to zoom, Ctrl+wheel for opacity,
+/* Pin windows: drag to move, drag a corner or turn the wheel to zoom, Ctrl+wheel for opacity,
  * double-click or Esc to close, right-click for a menu. */
 #include "pin.h"
+#include "ov_layout.inc"
 #include "image.h"
 #include "image_edit.h"
 #include "lang.h"
@@ -28,7 +29,9 @@ typedef struct Pin {
     int alpha; /* percent, 10..100 */
     bool top;  /* initialized from the global setting, then adjustable per pin */
     bool drag;
-    POINT drag_pt, win_pt;
+    int corner; /* EDGE_* pair while resizing, zero while moving */
+    float drag_zoom;
+    POINT drag_pt, win_pt; /* original window position or fixed opposite corner */
     bool rough;    /* shrunk while the wheel turns: stretched the fast way until it rests */
     bool saving;   /* the save dialog is using this pin's image */
     int wheel[2];  /* unused high-resolution zoom and opacity deltas */
@@ -82,6 +85,15 @@ void pin_top_all(bool on)
 static Pin *pin_of(HWND h) { return (Pin *)GetWindowLongPtrW(h, GWLP_USERDATA); }
 
 static float pin_scale(Pin *p) { return (float)GetDpiForWindow(p->hwnd) / 96.f; }
+
+static int pin_corner(Pin *p, POINT at, RECT r)
+{
+    int grip = (int)lroundf(8.f * pin_scale(p));
+    int gx = MINI(grip, (r.right - r.left) / 3), gy = MINI(grip, (r.bottom - r.top) / 3);
+    int x = at.x < r.left + gx ? EDGE_L : at.x >= r.right - gx ? EDGE_R : 0;
+    int y = at.y < r.top + gy ? EDGE_T : at.y >= r.bottom - gy ? EDGE_B : 0;
+    return x && y ? x | y : 0;
+}
 
 static HFONT label_font(float s)
 {
@@ -380,6 +392,20 @@ static LRESULT CALLBACK pin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         break;
     case WM_NCHITTEST:
         return HTCLIENT;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) {
+            POINT at;
+            RECT r;
+            GetCursorPos(&at);
+            GetWindowRect(h, &r);
+            int corner = p->drag ? p->corner : pin_corner(p, at, r);
+            if (corner) {
+                bool diagonal = corner == (EDGE_L | EDGE_T) || corner == (EDGE_R | EDGE_B);
+                SetCursor(LoadCursorW(NULL, diagonal ? IDC_SIZENWSE : IDC_SIZENESW));
+                return TRUE;
+            }
+        }
+        break;
     case WM_NCACTIVATE:
         return DefWindowProcW(h, m, wp, -1); /* do not repaint a frame we do not have */
     case WM_GETMINMAXINFO: {
@@ -416,26 +442,38 @@ static LRESULT CALLBACK pin_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_LBUTTONDOWN:
         SetCapture(h);
         p->drag = true;
-        GetCursorPos(&p->drag_pt);
+        p->drag_pt = (POINT){GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ClientToScreen(h, &p->drag_pt);
         {
             RECT wr;
             GetWindowRect(h, &wr);
-            p->win_pt.x = wr.left;
-            p->win_pt.y = wr.top;
+            p->corner = pin_corner(p, p->drag_pt, wr);
+            p->drag_zoom = p->zoom;
+            p->win_pt.x = (p->corner & EDGE_L) ? wr.right : wr.left;
+            p->win_pt.y = (p->corner & EDGE_T) ? wr.bottom : wr.top;
         }
         return 0;
     case WM_MOUSEMOVE:
-        if (p->drag) {
-            POINT c;
-            GetCursorPos(&c);
-            SetWindowPos(h, NULL, p->win_pt.x + c.x - p->drag_pt.x, p->win_pt.y + c.y - p->drag_pt.y, 0, 0,
-                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        return 0;
     case WM_LBUTTONUP:
         if (p->drag) {
-            p->drag = false;
-            ReleaseCapture();
+            DWORD pos = GetMessagePos();
+            POINT c = {GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
+            int dx = c.x - p->drag_pt.x, dy = c.y - p->drag_pt.y;
+            if (p->corner) {
+                float w = (float)p->img.w, height = (float)p->img.h;
+                /* Project the drag onto the original image diagonal to keep its aspect ratio. */
+                if (p->corner & EDGE_L) dx = -dx;
+                if (p->corner & EDGE_T) dy = -dy;
+                float z = p->drag_zoom + (dx * w + dy * height) / (w * w + height * height);
+                if (z != p->zoom)
+                    set_zoom(p, z, p->win_pt);
+            } else
+                SetWindowPos(h, NULL, p->win_pt.x + dx, p->win_pt.y + dy, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            if (m == WM_LBUTTONUP) {
+                p->drag = false;
+                ReleaseCapture();
+            }
         }
         return 0;
     case WM_CAPTURECHANGED:
@@ -618,7 +656,7 @@ void pin_toggle_all(void)
 {
     if (pin_any_visible()) {
         if (image_edit_pin()) {
-            ov_leave();
+            ov_leave(LEAVE_CLOSE);
             if (image_edit_pin())
                 return;
         }

@@ -21,7 +21,7 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define SNIPLITE_VERSION L"1.7.2"
+#define SNIPLITE_VERSION L"1.7.3"
 
 #ifndef SNIPLITE_PORTABLE
 #define SNIPLITE_PORTABLE 0

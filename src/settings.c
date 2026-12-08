@@ -35,6 +35,7 @@ typedef LRESULT(WINAPI *PFN_DefSubclassProc)(HWND, UINT, WPARAM, LPARAM);
 #define WM_APP_OCR_DONE (WM_APP + 26)     /* wParam = OCR_GET_... */
 #define WM_APP_SAVE_FAILED (WM_APP + 27)  /* sniplite.ini could not be written */
 #define WM_APP_LAYOUT_PAGES (WM_APP + 28) /* after Windows has scaled the dialog and its controls */
+#define WM_APP_LANGUAGE (WM_APP + 32)     /* apply a selection after the native combo returns */
 
 enum { PG_GENERAL, PG_CAPTURE, PG_PIN, PG_RECORD, PG_PICKER, PG_OCR, PG_HOTKEYS, PG_UPDATE, PG_ABOUT, PG_COUNT };
 static const int kTabLabels[PG_COUNT] = {S_TAB_GENERAL, S_TAB_CAPTURE, S_G_PINS_GROUP, S_P_RECORD, S_P_PICKER,
@@ -417,7 +418,6 @@ static void show_record_quality(HWND p)
     int qids[] = {PREF_QUALITY_LABEL, PREF_QUALITY};
     for (int i = 0; i < COUNTOF(qids); i++)
         ShowWindow(GetDlgItem(p, qids[i]), video ? SW_SHOWNA : SW_HIDE);
-    SetDlgItemInt(p, PREF_RATE, S.cfg.recording.kbps, FALSE);
     int ids[] = {PREF_RATE_LABEL, PREF_RATE, PREF_RATE_APPLY};
     for (int i = 0; i < COUNTOF(ids); i++)
         ShowWindow(GetDlgItem(p, ids[i]),
@@ -425,12 +425,41 @@ static void show_record_quality(HWND p)
     layout_record_page(p);
 }
 
+static void show_record_fps(HWND p)
+{
+    SendDlgItemMessageW(p, PREF_FPS, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < rec_fps_count(S.cfg.rec_format); i++) {
+        WCHAR rate[16];
+        wsprintfW(rate, L"%d FPS", rec_frame_rates[i]);
+        SendDlgItemMessageW(p, PREF_FPS, CB_ADDSTRING, 0, (LPARAM)rate);
+    }
+    int fps = rec_fps_for_format(S.cfg.rec_format, S.cfg.recording.fps);
+    SendDlgItemMessageW(p, PREF_FPS, CB_SETCURSEL, rec_fps_index(fps), 0);
+}
+
 static void show_record_options(HWND p)
 {
     CheckDlgButton(p, PREF_REC_BORDER, S.cfg.rec_border ? BST_CHECKED : BST_UNCHECKED);
-    SendDlgItemMessageW(p, PREF_FPS, CB_SETCURSEL, rec_fps_index(S.cfg.recording.fps), 0);
+    SetDlgItemInt(p, PREF_RATE, S.cfg.recording.kbps, FALSE);
+    show_record_fps(p);
     SendDlgItemMessageW(p, PREF_QUALITY, CB_SETCURSEL, S.cfg.recording.quality, 0);
     show_record_quality(p);
+}
+
+static void sync_record_preferences(const Config *fresh)
+{
+    bool format_changed = fresh->rec_format != S.cfg.rec_format;
+    if (!format_changed && fresh->recording.fps == S.cfg.recording.fps)
+        return;
+    S.saved.rec_format = S.cfg.rec_format = fresh->rec_format;
+    S.saved.recording.fps = S.cfg.recording.fps = fresh->recording.fps;
+    HWND p = S.page[PG_RECORD];
+    if (p) {
+        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, fresh->rec_format, 0);
+        show_record_fps(p);
+        if (format_changed)
+            show_record_quality(p);
+    }
 }
 
 static void show_rec_dir(void)
@@ -863,33 +892,50 @@ static bool key_conflict(int own, bool local, UINT mod, UINT vk)
 static bool scroll_info(int axis, SCROLLINFO *info);
 static void scroll_to(int axis, const SCROLLINFO *info, int position);
 
+enum { CONFIRM_ALWAYS, CONFIRM_ESC, CONFIRM_RIGHT, CONFIRM_OFF };
+
+static void show_exit_mode(HWND page, const Config *cfg)
+{
+    int mode = cfg->exit_ask ? (cfg->exit_ask_right ? CONFIRM_ALWAYS : CONFIRM_ESC)
+                             : (cfg->exit_ask_right ? CONFIRM_RIGHT : CONFIRM_OFF);
+    SendDlgItemMessageW(page, IDC_EXIT_ASK, CB_SETCURSEL, mode, 0);
+}
+
 static void page_command(HWND page, int id, int code, HWND ctl)
 {
     WCHAR path[MAX_PATH], arg[MAX_PATH + 16];
     if (id == IDC_LANG) {
-        int lang = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0) - 1; /* the first entry is LG_AUTO */
-        if (code != CBN_SELCHANGE || lang == lang_choice())
-            return;
-        if (S.busy || S.ocr_busy) /* a worker thread is about to report to this window */
+        if (code == CBN_SELENDCANCEL)
             SendMessageW(ctl, CB_SETCURSEL, (WPARAM)(lang_choice() + 1), 0);
-        else
-            set_language(lang);
+        else if (code == CBN_SELENDOK || (code == CBN_SELCHANGE && !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0)))
+            PostMessageW(S.dlg, WM_APP_LANGUAGE, 0, (LPARAM)ctl);
         return;
     }
-    int *choice = id == IDC_THEME         ? &S.cfg.theme
-                  : id == IDC_DETECT      ? &S.cfg.detect
-                  : id == IDC_NAME        ? &S.cfg.name
-                  : id == IDC_APP_TITLE   ? &S.cfg.app_title
-                  : id == PREF_REC_FORMAT ? &S.cfg.rec_format
-                  : id == PREF_QUALITY    ? &S.cfg.recording.quality
-                  : id == PREF_FPS        ? &S.cfg.recording.fps
-                                          : NULL;
+    if (id == IDC_EXIT_ASK) {
+        if (code == CBN_SELCHANGE) {
+            int mode = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
+            if (mode >= CONFIRM_ALWAYS && mode <= CONFIRM_OFF) {
+                S.cfg.exit_ask = mode == CONFIRM_ALWAYS || mode == CONFIRM_ESC;
+                S.cfg.exit_ask_right = mode == CONFIRM_ALWAYS || mode == CONFIRM_RIGHT;
+                apply();
+            }
+        }
+        return;
+    }
+    int *choice = id == IDC_THEME            ? &S.cfg.theme
+                  : id == IDC_DETECT         ? &S.cfg.detect
+                  : id == IDC_NAME           ? &S.cfg.name
+                  : id == IDC_APP_TITLE      ? &S.cfg.app_title
+                  : id == PREF_REC_FORMAT    ? &S.cfg.rec_format
+                  : id == PREF_QUALITY       ? &S.cfg.recording.quality
+                  : id == PREF_FPS           ? &S.cfg.recording.fps
+                                             : NULL;
     if (choice) { /* a list of a setting's values, in their order */
         int i = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
         bool record = id == PREF_FPS || id == PREF_QUALITY || id == PREF_REC_FORMAT;
         bool changed = code == CBN_SELCHANGE && (!record || !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0));
         if ((changed || (record && code == CBN_SELENDOK)) && i >= 0) {
-            if (id == PREF_FPS && i >= COUNTOF(rec_frame_rates))
+            if (id == PREF_FPS && i >= rec_fps_count(S.cfg.rec_format))
                 return;
             int next = id == PREF_FPS ? rec_frame_rates[i] : i;
             if (*choice == next)
@@ -897,9 +943,12 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             bool was_custom = S.cfg.recording.quality == REC_QUALITY_CUSTOM;
             bool was_gif = S.cfg.rec_format == REC_FORMAT_GIF;
             *choice = next;
+            if (id == PREF_REC_FORMAT)
+                S.cfg.recording.fps = rec_fps_for_format(next, S.cfg.recording.fps);
             apply();
-            if ((id == PREF_QUALITY && was_custom != (S.cfg.recording.quality == REC_QUALITY_CUSTOM)) ||
-                (id == PREF_REC_FORMAT && was_gif != (S.cfg.rec_format == REC_FORMAT_GIF)))
+            if (id == PREF_REC_FORMAT && was_gif != (S.cfg.rec_format == REC_FORMAT_GIF))
+                show_record_options(page);
+            else if (id == PREF_QUALITY && was_custom != (S.cfg.recording.quality == REC_QUALITY_CUSTOM))
                 show_record_quality(page);
             if (id == IDC_THEME) {
                 pref_palette();
@@ -1098,10 +1147,6 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         S.cfg.auto_update = IsDlgButtonChecked(page, IDC_U_AUTO) == BST_CHECKED;
         apply();
         break;
-    case IDC_EXIT_ASK:
-        S.cfg.exit_ask = IsDlgButtonChecked(page, IDC_EXIT_ASK) == BST_CHECKED;
-        apply();
-        break;
     case IDC_HK_FULLSCREEN:
         S.cfg.block_fullscreen = IsDlgButtonChecked(page, IDC_HK_FULLSCREEN) == BST_CHECKED;
         apply();
@@ -1151,8 +1196,9 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             CheckRadioButton(page, IDC_DXGI, IDC_GDI, d.gdi ? IDC_GDI : IDC_DXGI);
             S.cfg.detect = d.detect;
             SendDlgItemMessageW(page, IDC_DETECT, CB_SETCURSEL, (WPARAM)d.detect, 0);
+            S.cfg.exit_ask_right = d.exit_ask_right;
             S.cfg.exit_ask = d.exit_ask;
-            CheckDlgButton(page, IDC_EXIT_ASK, d.exit_ask ? BST_CHECKED : BST_UNCHECKED);
+            show_exit_mode(page, &d);
             S.cfg.save_dir[0] = 0;
             show_save_dir();
 
@@ -1440,17 +1486,30 @@ static LRESULT CALLBACK scrollbar_style(HWND h, UINT m, WPARAM w, LPARAM l, UINT
         FillRect(dc, &r, style.paper_brush);
         SCROLLINFO info;
         SCROLLBARINFO thumb = {sizeof thumb};
-        if (scroll_info(SB_VERT, &info) && GetScrollBarInfo(h, OBJID_CLIENT, &thumb) &&
-            thumb.xyThumbBottom > thumb.xyThumbTop) {
-            int width = MAXI(2, dip(h, 3));
-            RECT track = {(r.right - width) / 2, thumb.xyThumbTop, (r.right + width) / 2, thumb.xyThumbBottom};
-            shape(dc, track, width, tone(style.paper, style.ink, 90));
+        if (scroll_info(SB_VERT, &info)) {
+            /* Let the control refresh its native thumb and accessibility bounds without
+             * drawing its themed face onto our surface. */
+            int saved = SaveDC(dc);
+            if (saved) {
+                IntersectClipRect(dc, 0, 0, 0, 0);
+                S.subclass_default(h, WM_PRINTCLIENT, (WPARAM)dc, PRF_CLIENT);
+                RestoreDC(dc, saved);
+            }
+            if (GetScrollBarInfo(h, OBJID_CLIENT, &thumb) && thumb.xyThumbBottom > thumb.xyThumbTop) {
+                int width = MAXI(2, dip(h, 3));
+                RECT track = {(r.right - width) / 2, thumb.xyThumbTop, (r.right + width) / 2, thumb.xyThumbBottom};
+                shape(dc, track, width, tone(style.paper, style.ink, 90));
+            }
         }
         if (m == WM_PAINT)
             EndPaint(h, &ps);
         return 0;
     }
-    return S.subclass_default(h, m, w, l);
+    LRESULT result = S.subclass_default(h, m, w, l);
+    /* The native tracking loop paints directly before returning from a press. */
+    if (!style.high && m == WM_LBUTTONDOWN)
+        InvalidateRect(h, NULL, FALSE);
+    return result;
 }
 static LRESULT CALLBACK scroll_control(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data)
 {
@@ -1672,7 +1731,9 @@ static void populate_page(int i)
         EnableWindow(GetDlgItem(p, IDC_APP_TITLE), S.cfg.app_name);
         CheckDlgButton(p, IDC_APP_NAME, S.cfg.app_name);
         CheckDlgButton(p, IDC_ALSO_SAVE, S.cfg.also_save);
-        CheckDlgButton(p, IDC_EXIT_ASK, S.cfg.exit_ask);
+        for (int k = CONFIRM_ALWAYS; k <= CONFIRM_OFF; k++)
+            SendDlgItemMessageW(p, IDC_EXIT_ASK, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_ASK_ALWAYS + k]);
+        show_exit_mode(p, &S.cfg);
         CheckRadioButton(p, IDC_DXGI, IDC_GDI, S.cfg.gdi ? IDC_GDI : IDC_DXGI);
         show_names();
         SendDlgItemMessageW(p, IDC_NAME, CB_SETCURSEL, S.cfg.name, 0);
@@ -1690,11 +1751,6 @@ static void populate_page(int i)
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"WMV (WMV9)");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"GIF");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, S.cfg.rec_format, 0);
-        for (int i = 0; i < COUNTOF(rec_frame_rates); i++) {
-            WCHAR rate[16];
-            wsprintfW(rate, L"%d FPS", rec_frame_rates[i]);
-            SendDlgItemMessageW(p, PREF_FPS, CB_ADDSTRING, 0, (LPARAM)rate);
-        }
         const int quality[REC_QUALITY_COUNT] = {S_P_QUALITY_AUTO, S_P_QUALITY_SMALL, S_P_QUALITY_HIGH, S_P_QUALITY_CUSTOM};
         for (int i = 0; i < COUNTOF(quality); i++)
             SendDlgItemMessageW(p, PREF_QUALITY, CB_ADDSTRING, 0, (LPARAM)g_tr[quality[i]]);
@@ -1906,19 +1962,27 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_APP_UPD_DONE:
         upd_done((DWORD)wp);
         return TRUE;
-    case WM_ACTIVATE: /* back in front: a pin's menu and the exit question each change a switch of their own */
+    case SETTINGS_WM_REC_PREFS: {
+        Config fresh;
+        if (config_load(&fresh))
+            sync_record_preferences(&fresh);
+        return TRUE;
+    }
+    case WM_ACTIVATE: /* Reconcile changes made while another window had focus. */
         if (LOWORD(wp) == WA_INACTIVE)
             hide_tip();
-        if (LOWORD(wp) != WA_INACTIVE && (S.page[PG_PIN] || S.page[PG_CAPTURE] || S.page[PG_PICKER])) {
+        if (LOWORD(wp) != WA_INACTIVE) {
             Config f;
             if (config_load(&f)) {
+                sync_record_preferences(&f);
                 S.saved.pin_top = S.cfg.pin_top = f.pin_top;
                 S.saved.exit_ask = S.cfg.exit_ask = f.exit_ask;
+                S.saved.exit_ask_right = S.cfg.exit_ask_right = f.exit_ask_right;
                 S.saved.color_hex = S.cfg.color_hex = f.color_hex;
                 CheckDlgButton(S.page[PG_PICKER], PREF_PICK_FMT, f.color_hex);
                 CheckDlgButton(S.page[PG_PICKER], PREF_PICK_FMT + 60, !f.color_hex);
                 CheckDlgButton(S.page[PG_PIN], IDC_PIN_TOP, f.pin_top ? BST_CHECKED : BST_UNCHECKED);
-                CheckDlgButton(S.page[PG_CAPTURE], IDC_EXIT_ASK, f.exit_ask ? BST_CHECKED : BST_UNCHECKED);
+                show_exit_mode(S.page[PG_CAPTURE], &f);
             }
         }
         break;
@@ -1944,6 +2008,19 @@ static INT_PTR CALLBACK main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_APP_OCR_DONE:
         ocr_done((int)wp);
         return TRUE;
+    case WM_APP_LANGUAGE: {
+        HWND combo = GetDlgItem(S.page[PG_GENERAL], IDC_LANG);
+        if (!combo || combo != (HWND)lp || SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0))
+            return TRUE;
+        int selected = (int)SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if (selected >= 0 && selected <= LG_COUNT && selected - 1 != lang_choice()) {
+            if (S.busy || S.ocr_busy)
+                SendMessageW(combo, CB_SETCURSEL, (WPARAM)(lang_choice() + 1), 0);
+            else
+                set_language(selected - 1); /* rebuilding destroys this combo and its list */
+        }
+        return TRUE;
+    }
     case WM_APP_SAVE_FAILED:
         if (S.active_page >= 0) {
             int current = S.active_page;

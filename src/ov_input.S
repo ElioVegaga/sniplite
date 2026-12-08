@@ -926,6 +926,7 @@ FUNC on_rbutton_up
         jmp .Lru_refresh
 .Lru_cancel:
         add rsp, 40
+        mov ecx, LEAVE_RIGHT
         jmp ov_leave
 .Lru_edit:
         mov eax, dword ptr [rip + O + OV_DRAG]
@@ -1481,6 +1482,7 @@ FUNC on_key
         pop rdi
         pop rsi
         pop rbx
+        mov ecx, LEAVE_ESC
         jmp ov_leave
 .Lky_save:
         mov ecx, ACT_SAVE

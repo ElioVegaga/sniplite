@@ -103,6 +103,7 @@
 #define IDC_PROJECT 193 /* the About page: opens the project's page */
 #define IDC_HK_LABEL6 194
 #define IDC_EXIT_ASK 195
+#define IDC_EXIT_ASK_LABEL 256
 #define IDC_THEME 196
 #define IDC_THEME_LABEL 197
 #define IDC_SAVE_LABEL 198 /* where files go and how they are named */

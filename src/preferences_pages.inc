@@ -279,7 +279,7 @@ static int compose_page(int which, int width, bool create)
         pair(f, IDC_NAME_LABEL, T(C_NAME), IDC_NAME, ROW_COMBO, NULL);
         pair_row(f, IDC_APP_NAME, ROW_CHECK, T(C_APP_NAME), IDC_APP_TITLE, ROW_COMBO, NULL);
         head(f, T(TAB_CAPTURE));
-        full(f, IDC_EXIT_ASK, ROW_CHECK, T(C_EXIT_ASK), 32);
+        pair(f, IDC_EXIT_ASK_LABEL, T(C_EXIT_ASK), IDC_EXIT_ASK, ROW_COMBO, NULL);
         pair(f, IDC_DETECT_LABEL, T(C_DETECT), IDC_DETECT, ROW_COMBO, NULL);
         head(f, T(C_MODE));
         choices(f, IDC_DXGI, T(C_DXGI), IDC_GDI, T(C_GDI));

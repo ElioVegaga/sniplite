@@ -10,6 +10,7 @@
 #include "lang.h"
 #include "ov_layout.inc"
 #include "rec.h"
+#include "settings.h"
 #include <dwmapi.h>
 #include <math.h>
 #include <windowsx.h>
@@ -18,7 +19,6 @@
 #define REC_CD_CLASS    L"sniplite.rec.cd"
 #define REC_TIP_CLASS   L"sniplite.rec.tip"
 
-#define REC_WM_STARTED  (WM_APP + 20)
 #define REC_WM_DONE     (WM_APP + 22)
 
 #define TMR_TICK        1
@@ -44,18 +44,13 @@ typedef struct {
     RECT rc;
 } RecBtn;
 
-typedef struct {
-    bool published;
-    HRESULT run_hr;
-    HRESULT close_hr;
-} RecDoneInfo;
-
 extern const uint32_t kPalLight[], kPalDark[];
 extern const uint32_t *ui_pal;
 
 static struct {
     int state;
-    RECT rc;          /* screen capture region */
+    RECT selection;   /* full selected area, retained when switching formats */
+    RECT rc;          /* screen capture region for the selected format */
     RECT mon_rc;      /* monitor bounds */
     RECT work_rc;     /* monitor work area */
     float s;          /* DPI scale */
@@ -64,7 +59,8 @@ static struct {
     /* options */
     int format;
     int fps_mp4, fps_gif;
-    bool fmt_changed, fps_changed;
+    int default_format;
+    bool fmt_changed;
     RecOptions base_opts;
     int countdown, saved_cd;
     int audio;
@@ -73,7 +69,8 @@ static struct {
     volatile LONG opt_cursor;
     volatile LONG opt_mute;
     volatile LONG opt_discard;
-    bool audio_active;
+    int active_audio;
+    WCHAR audio_warning[96];
 
     /* paths, IPC & stats */
     WCHAR base_path[2 * MAX_PATH];
@@ -367,6 +364,20 @@ static void frame_paint(HWND h)
     EndPaint(h, &ps);
 }
 
+static bool rec_set_selection(RECT selection)
+{
+    R.selection = selection;
+    RECT rc = rec_format_region(selection, R.format);
+    if (rect_eq(&rc, &R.rc))
+        return false;
+    R.rc = rc;
+    if (R.frame) {
+        win_move_frame(R.frame, R.rc, R.frame_t);
+        InvalidateRect(R.frame, NULL, FALSE);
+    }
+    return true;
+}
+
 static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
@@ -396,7 +407,7 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             GetClientRect(h, &cr);
             R.drag_edges = frame_hit_edges(pt.x, pt.y, cr.right, cr.bottom);
             GetCursorPos(&R.drag_pt);
-            R.drag_rc0 = R.rc;
+            R.drag_rc0 = R.selection;
             SetCapture(h);
             tip_hide();
             return 0;
@@ -421,15 +432,7 @@ static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 if (R.drag_edges & EDGE_T) nr.top = CLAMPI(nr.top + dy, R.mon_rc.top, nr.bottom - min_sz);
                 if (R.drag_edges & EDGE_B) nr.bottom = CLAMPI(nr.bottom + dy, nr.top + min_sz, R.mon_rc.bottom);
             }
-            /* Keep even dimensions for NV12 / H.264 / WMV9 compatibility */
-            if (((nr.right - nr.left) & 1) && nr.right - nr.left > min_sz)
-                nr.right--;
-            if (((nr.bottom - nr.top) & 1) && nr.bottom - nr.top > min_sz)
-                nr.bottom--;
-            if (!rect_eq(&nr, &R.rc)) {
-                R.rc = nr;
-                win_move_frame(R.frame, R.rc, R.frame_t);
-                InvalidateRect(R.frame, NULL, FALSE);
+            if (rec_set_selection(nr)) {
                 rec_bar_place(R.bar_img.w, R.bar_img.h, true);
                 InvalidateRect(R.bar, NULL, FALSE);
             }
@@ -504,7 +507,7 @@ static LRESULT CALLBACK cd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 /* ---- bar layout & themed Surf/d_icon painting ----------------------------------- */
 
-static const WCHAR *audio_label(int mode)
+const WCHAR *rec_audio_label(int mode)
 {
     switch (mode) {
     case REC_AUD_SYS:  return T(REC_AUD_SYS);
@@ -519,7 +522,7 @@ static const WCHAR *bar_btn_tip(int id)
     switch (id) {
     case RB_FMT:       return L"MP4 / WMV / GIF";
     case RB_FPS:       return L"FPS";
-    case RB_AUDIO:     return audio_label(R.audio);
+    case RB_AUDIO:     return rec_audio_label(R.audio);
     case RB_CURSOR:
     case RB_L_CURSOR:  return T(REC_CURSOR);
     case RB_CLICKFX:   return T(REC_CLICK_FX);
@@ -607,11 +610,11 @@ static void rec_bar_layout(void)
         add_btn(RB_CANCEL, x, by, bs, bs); x += bs;
         x += pad;
     } else {
-        /* Live recording bar: [dot + time · fmt · size] | [cur] [mute?] [pause] | [discard] [stop] */
+        /* Live recording bar: [dot + time  fmt  size] | [cur] [mute?] [pause] | [discard] [stop] */
         x += px(188);
         add_sep(&x);
         add_btn(RB_L_CURSOR, x, by, bs, bs); x += bs;
-        if (R.audio_active) {
+        if (R.active_audio) {
             add_btn(RB_L_MUTE, x, by, bs, bs); x += bs;
         }
         add_btn(RB_L_PAUSE, x, by, bs, bs); x += bs;
@@ -620,6 +623,8 @@ static void rec_bar_layout(void)
         add_btn(RB_L_STOP, x, by, bs, bs); x += bs;
         x += pad;
     }
+    if (R.audio_warning[0])
+        bh += px(22);
     int bw = x;
     if (R.bar_img.w != bw || R.bar_img.h != bh) {
         img_destroy(&R.bar_img);
@@ -656,7 +661,7 @@ static void rec_time_str(WCHAR *out, int cap, bool with_paused)
     else
         wsprintfW(tm, L"%02d:%02d", sec / 60, sec % 60);
     if (with_paused && R.paused)
-        wsprintfW(out, L"%s \x00B7 %s", tm, T(REC_PAUSED));
+        wsprintfW(out, L"%s  %s", tm, T(REC_PAUSED));
     else
         lstrcpynW(out, tm, cap);
 }
@@ -675,8 +680,13 @@ static void rec_bar_paint(HWND h)
     d_frame(&s, all, 1, ui_pal[P_EDGE]);
 
     int pad = px(4);
+    if (R.audio_warning[0]) {
+        RECT note = {pad + px(6), all.bottom - px(22), all.right - pad, all.bottom - pad};
+        draw_label_in(R.bar_img.dc, R.font_ui, note, R.audio_warning, ui_pal[P_WARN], DT_LEFT);
+    }
+    int controls_bottom = R.btns[0].rc.bottom + pad;
     for (int i = 0; i < R.nsep; i++) {
-        RECT sep = {R.seps[i], pad + px(6), R.seps[i] + 1, all.bottom - pad - px(6)};
+        RECT sep = {R.seps[i], pad + px(6), R.seps[i] + 1, controls_bottom - pad - px(6)};
         d_fill(&s, sep, ui_pal[P_SEP]);
     }
 
@@ -715,7 +725,7 @@ static void rec_bar_paint(HWND h)
                 float aisz = (float)px(15);
                 d_icon(&s, ic, (float)(b.left + px(5)), (float)(b.top + b.bottom) * 0.5f - aisz * 0.5f, aisz, fg);
                 RECT tr = {b.left + px(23), b.top, b.right - px(3), b.bottom};
-                draw_label_in(R.bar_img.dc, R.font_ui, tr, audio_label(R.audio), fg, DT_LEFT);
+                draw_label_in(R.bar_img.dc, R.font_ui, tr, rec_audio_label(R.audio), fg, DT_LEFT);
             } else if (id == RB_CURSOR) {
                 d_icon(&s, IC_CURSOR, (float)(b.left + b.right) * 0.5f - isz * 0.5f,
                        (float)(b.top + b.bottom) * 0.5f - isz * 0.5f, isz, fg);
@@ -733,7 +743,7 @@ static void rec_bar_paint(HWND h)
             }
         }
     } else {
-        float cy = (float)all.bottom * 0.5f;
+        float cy = (float)controls_bottom * 0.5f;
         bool lit = R.state == ST_SAVING || !R.started_set || ((GetTickCount64() / 500) & 1) == 0;
         uint32_t dot_col = R.state == ST_SAVING ? ui_pal[P_NOTE]
                            : R.paused           ? ui_pal[P_WARN]
@@ -746,20 +756,20 @@ static void rec_bar_paint(HWND h)
         if (R.state == ST_SAVING || R.paused) {
             WCHAR tm[48];
             rec_time_str(tm, COUNTOF(tm), true);
-            RECT tr = {text_x, 0, text_r, all.bottom};
+            RECT tr = {text_x, 0, text_r, controls_bottom};
             draw_label_in(R.bar_img.dc, R.font_ui, tr, tm, ui_pal[R.state == ST_SAVING ? P_NOTE : P_WARN], DT_LEFT);
         } else {
             WCHAR tm[32], sz[24], sub[48];
             rec_time_str(tm, COUNTOF(tm), false);
-            RECT tr = {text_x, 0, text_r, all.bottom};
+            RECT tr = {text_x, 0, text_r, controls_bottom};
             draw_label_in(R.bar_img.dc, R.font_ui, tr, tm, ui_pal[P_ICON], DT_LEFT);
             HGDIOBJ old = SelectObject(R.bar_img.dc, R.font_ui);
             SIZE tsz = {0, 0};
             GetTextExtentPoint32W(R.bar_img.dc, tm, lstrlenW(tm), &tsz);
             SelectObject(R.bar_img.dc, old);
             format_bytes_short(R.file_bytes, sz);
-            wsprintfW(sub, L" \x00B7 %s \x00B7 %s", fmt_name(R.format), sz);
-            RECT subr = {text_x + tsz.cx, 0, text_r, all.bottom};
+            wsprintfW(sub, L"  %s  %s", fmt_name(R.format), sz);
+            RECT subr = {text_x + tsz.cx, 0, text_r, controls_bottom};
             if (subr.left < subr.right)
                 draw_label_in(R.bar_img.dc, R.font_ui, subr, sub, ui_pal[P_NOTE], DT_LEFT);
         }
@@ -778,7 +788,7 @@ static void rec_bar_paint(HWND h)
             int ic = IC_STOP;
             if (id == RB_L_CURSOR) ic = IC_CURSOR;
             else if (id == RB_L_MUTE)
-                ic = (R.audio == REC_AUD_SYS) ? (R.opt_mute ? IC_VOLUME_OFF : IC_VOLUME)
+                ic = (R.active_audio == REC_AUD_SYS) ? (R.opt_mute ? IC_VOLUME_OFF : IC_VOLUME)
                                               : (R.opt_mute ? IC_MIC_OFF : IC_MIC);
             else if (id == RB_L_PAUSE) ic = R.paused ? IC_PLAY : IC_PAUSE;
             else if (id == RB_L_DISCARD) ic = IC_TRASH;
@@ -803,20 +813,9 @@ static DWORD WINAPI rec_worker(void *arg)
 {
     (void)arg;
     if (WaitForSingleObject(R.stop_ev, 0) == WAIT_OBJECT_0 ||
-        InterlockedCompareExchange(&R.opt_discard, 0, 0) != 0) {
-        RecDoneInfo *info = mem_alloc(sizeof *info);
-        if (info)
-            info->run_hr = E_ABORT;
-        if (!PostMessageW(R.bar, REC_WM_DONE, 0, (LPARAM)info) && info)
-            mem_free(info);
-        return 0;
-    }
-    if (!recording_temp(R.out_path, fmt_ext(R.format), R.temp_path, COUNTOF(R.temp_path))) {
-        RecDoneInfo *info = mem_alloc(sizeof *info);
-        if (info)
-            info->run_hr = E_FAIL;
-        if (!PostMessageW(R.bar, REC_WM_DONE, 0, (LPARAM)info) && info)
-            mem_free(info);
+        InterlockedCompareExchange(&R.opt_discard, 0, 0) != 0 ||
+        !recording_temp(R.out_path, fmt_ext(R.format), R.temp_path, COUNTOF(R.temp_path))) {
+        PostMessageW(R.bar, REC_WM_DONE, FALSE, 0);
         return 0;
     }
 
@@ -834,8 +833,7 @@ static DWORD WINAPI rec_worker(void *arg)
 
     unsigned written = 0;
     HRESULT close_hr = S_OK;
-    HRESULT run_hr = rec_session_run(&p, R.stop_ev, R.pause_ev, R.changed_ev, 0, R.bar, REC_WM_STARTED,
-                                     NULL, &written, &close_hr);
+    HRESULT run_hr = rec_session_run(&p, R.stop_ev, R.pause_ev, R.changed_ev, 0, R.bar, R.output, &written, &close_hr);
 
     bool published = false;
     if (InterlockedCompareExchange(&R.opt_discard, 0, 0) == 0 && written && SUCCEEDED(close_hr)) {
@@ -848,14 +846,7 @@ static DWORD WINAPI rec_worker(void *arg)
             rec_log(L"discard", HRESULT_FROM_WIN32(error));
     }
 
-    RecDoneInfo *info = mem_alloc(sizeof *info);
-    if (info) {
-        info->published = published;
-        info->run_hr = run_hr;
-        info->close_hr = close_hr;
-    }
-    if (!PostMessageW(R.bar, REC_WM_DONE, published && SUCCEEDED(run_hr) ? 1 : 0, (LPARAM)info) && info)
-        mem_free(info);
+    PostMessageW(R.bar, REC_WM_DONE, published && SUCCEEDED(run_hr), 0);
     return 0;
 }
 
@@ -891,8 +882,17 @@ static void rec_begin_worker(void)
     KillTimer(R.bar, TMR_CD);
     KillTimer(R.bar, TMR_WATCH);
     rec_hotkeys_ready(false);
-    config_set_rec(R.fmt_changed ? R.format : -1, R.fps_changed ? active_fps() : -1, R.countdown,
-                   R.opt_cursor != 0, R.click_fx, R.audio);
+    int previous_fps = R.base_opts.fps;
+    /* A dedicated GIF capture may cap a video preference without changing the next video. */
+    if (!R.fmt_changed && R.format != R.default_format)
+        previous_fps = rec_fps_for_format(R.format, previous_fps);
+    int fps = active_fps();
+    if (config_set_rec(R.fmt_changed ? R.format : -1, fps != previous_fps ? fps : -1, R.countdown,
+                       R.opt_cursor != 0, R.click_fx, R.audio)) {
+        HWND prefs = ipc_find_dialog(SETTINGS_MARK);
+        if (prefs)
+            PostMessageW(prefs, SETTINGS_WM_REC_PREFS, 0, 0);
+    }
     rec_make_out_path();
 
     R.state = ST_RECORDING;
@@ -901,7 +901,7 @@ static void rec_begin_worker(void)
     InterlockedExchange(&R.opt_discard, 0);
     R.paused_total = 0.0;
     R.file_bytes = 0;
-    R.audio_active = false;
+    R.active_audio = REC_AUD_OFF;
     R.hover = R.down = RB_NONE;
     frame_apply_live(true);
     rec_bar_layout();
@@ -1013,16 +1013,18 @@ static void rec_handle_click(int id)
     switch (id) {
     case RB_FMT:
         R.format = (R.format + 1) % REC_FORMAT_COUNT;
+        rec_set_selection(R.selection);
         R.fmt_changed = true;
         relayout = true;
         break;
-    case RB_FPS:
+    case RB_FPS: {
+        int index = (rec_fps_index(active_fps()) + 1) % rec_fps_count(R.format);
         if (R.format == REC_FORMAT_GIF)
-            R.fps_gif = (R.fps_gif == 10) ? 15 : 10;
+            R.fps_gif = rec_frame_rates[index];
         else
-            R.fps_mp4 = (R.fps_mp4 == 15) ? 30 : (R.fps_mp4 == 30) ? 60 : 15;
-        R.fps_changed = true;
+            R.fps_mp4 = rec_frame_rates[index];
         break;
+    }
     case RB_AUDIO:
         if (R.format == REC_FORMAT_MP4)
             R.audio = (R.audio + 1) % REC_AUD_COUNT;
@@ -1196,26 +1198,40 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         rec_stop_click();
         return 0;
     case REC_WM_STARTED:
-        R.started_at = now_ms();
-        R.started_set = true;
-        R.audio_active = wp != 0;
-        if (R.audio_active) {
-            rec_bar_layout();
-            rec_bar_place(R.bar_img.w, R.bar_img.h, true);
+    case REC_WM_AUDIO_LOST: {
+        bool lost = m == REC_WM_AUDIO_LOST;
+        if (!lost) {
+            R.started_at = now_ms();
+            R.started_set = true;
         }
-        rec_publish_state(REC_RUNNING);
+        R.active_audio = lost ? (int)lp : (int)wp;
+        if (R.format == REC_FORMAT_MP4 && R.active_audio != R.audio) {
+            wsprintfW(R.audio_warning, lost ? T(REC_AUD_LOST) : T(REC_AUD_MISSING),
+                      rec_audio_label(lost ? (int)wp : R.audio & ~R.active_audio),
+                      rec_audio_label(R.active_audio));
+            SetWindowTextW(h, R.audio_warning);
+            NotifyWinEvent(EVENT_SYSTEM_ALERT, h, OBJID_WINDOW, CHILDID_SELF);
+        }
+        if (R.active_audio || R.audio_warning[0]) {
+            rec_bar_layout();
+            if (lost) {
+                R.down = R.hover = RB_NONE;
+                tip_hide();
+                SetWindowPos(h, NULL, 0, 0, R.bar_img.w, R.bar_img.h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE);
+                SendMessageW(h, WM_EXITSIZEMOVE, 0, 0); /* keep a user-positioned bar in its work area */
+            } else {
+                rec_bar_place(R.bar_img.w, R.bar_img.h, true);
+            }
+        }
+        if (!lost)
+            rec_publish_state(REC_RUNNING);
         InvalidateRect(h, NULL, FALSE);
         return 0;
-    case REC_WM_DONE: {
-        RecDoneInfo *info = (RecDoneInfo *)lp;
-        if (InterlockedCompareExchange(&R.opt_discard, 0, 0) != 0)
-            R.ok = false;
-        else
-            R.ok = info ? (info->published && SUCCEEDED(info->run_hr)) : (wp != 0);
-        mem_free(info);
+    }
+    case REC_WM_DONE:
+        R.ok = wp != 0 && InterlockedCompareExchange(&R.opt_discard, 0, 0) == 0;
         DestroyWindow(h);
         return 0;
-    }
     case REC_WM_BORDER:
         if (R.show_border != (wp != 0)) {
             R.show_border = wp != 0;
@@ -1282,7 +1298,8 @@ int rec_main(int argc, WCHAR **argv)
     else
         R.format = REC_FORMAT_MP4;
     R.fps_mp4 = R.base_opts.fps;
-    R.fps_gif = R.base_opts.fps <= 50 ? R.base_opts.fps : 15;
+    R.fps_gif = rec_fps_for_format(REC_FORMAT_GIF, R.base_opts.fps);
+    R.default_format = cfg.rec_format;
     R.countdown = cfg.rec_countdown;
     R.saved_cd = cfg.rec_countdown > 0 ? cfg.rec_countdown : 3;
     R.audio = cfg.rec_audio;
@@ -1330,11 +1347,9 @@ int rec_main(int argc, WCHAR **argv)
         CloseHandle(R.changed_ev);
         return EXIT_FAIL;
     }
-    rc.right -= (rc.right - rc.left) & 1;
-    rc.bottom -= (rc.bottom - rc.top) & 1;
     R.mon_rc = mi.rcMonitor;
     R.work_rc = mi.rcWork;
-    R.rc = rc;
+    rec_set_selection(rc);
     lstrcpynW(R.base_path, argv[6], COUNTOF(R.base_path));
 
     POINT centre = {(rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2};
@@ -1427,16 +1442,13 @@ int rec_test_main(int argc, WCHAR **argv)
     if (!GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONULL), &mi) ||
         !IntersectRect(&rc, &rc, &mi.rcMonitor) || rc.right - rc.left < 2 || rc.bottom - rc.top < 2)
         return 1;
-    rc.right -= (rc.right - rc.left) & 1;
-    rc.bottom -= (rc.bottom - rc.top) & 1;
-
     volatile LONG cursor = 1, mute = 0;
     RecParams p;
     memset(&p, 0, sizeof p);
-    p.region = rc;
     lstrcpynW(p.path, argv[7], COUNTOF(p.path));
     p.format = path_ext_eq(argv[7], L".gif") ? REC_FORMAT_GIF
              : path_ext_eq(argv[7], L".wmv") ? REC_FORMAT_WMV : REC_FORMAT_MP4;
+    p.region = rec_format_region(rc, p.format);
     p.options = cfg.recording;
     p.audio = REC_AUD_OFF;
     p.click_fx = false;
@@ -1445,7 +1457,7 @@ int rec_test_main(int argc, WCHAR **argv)
 
     unsigned written = 0;
     HRESULT close_hr = S_OK;
-    HRESULT hr = rec_session_run(&p, NULL, NULL, NULL, sec * 1000, NULL, 0, NULL, &written, &close_hr);
+    HRESULT hr = rec_session_run(&p, NULL, NULL, NULL, sec * 1000, NULL, NULL, &written, &close_hr);
     if (SUCCEEDED(hr))
         hr = close_hr;
     if (FAILED(hr))

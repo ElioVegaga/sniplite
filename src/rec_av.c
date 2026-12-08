@@ -8,6 +8,7 @@
 #include "common.h"
 #include "config.h"
 #include "draw.h"
+#include "hdr.h"
 #include "rec.h"
 #include <audioclient.h>
 #include <d3d11.h>
@@ -99,9 +100,8 @@ typedef void(WINAPI *PFN_CoTaskMemFree)(LPVOID);
 
 typedef struct {
     HCURSOR handle;
-    int w, h, hot_x, hot_y;
-    uint32_t *px;
-    uint8_t *alpha; /* 0 transparent (or invert when px == 0xFFFFFFFFu), 1..254 alpha blend, 255 opaque */
+    int hot_x, hot_y;
+    Img image;
 } RecCursor;
 
 typedef struct {
@@ -143,21 +143,36 @@ typedef struct {
     int src_x, src_y, out_w, out_h;
     float scale;
     DXGI_MODE_ROTATION rotation;
+    DXGI_FORMAT capture_format;
+    WCHAR display_name[CCHDEVICENAME];
+    UINT white;
+    HdrTransfer *transfer;
+    ULONGLONG white_checked;
+    bool masked, hdr_verified, hdr_gdi, wgc_tried, output_hdr;
+    HdrWgc *wgc;
+    bool wgc_worked;
+    ULONGLONG wgc_rebuilt;
+    RECT wgc_rebuilt_bounds;
+    ULONGLONG blank_checked;
+    uint32_t *hdr_bgra;
     D3D11_BOX crop;
     HMONITOR mon;
     RECT region;
     int format, fps;
-    bool gdi_mode;
+    bool gdi_mode, staging_ready;
     Img gdi;
+    Img gdi_previous; /* swap completed video frames, avoiding a full-frame copy */
+    bool gdi_previous_valid;
 
-    uint32_t *clean_bgra; /* unmodified cropped desktop frame */
-    uint32_t *work_bgra;  /* composited with ripples + cursor */
+    uint32_t *scratch; /* only when a DXGI image needs drawing or a packed GIF frame */
     uint8_t *nv12;
 
     /* MF video + optional audio writer */
     IMFSinkWriter *writer;
     DWORD vstream, astream;
     bool audio_on;
+    int active_audio, lost_audio;
+    HWND notify_wnd;
     RecAudSrc aud_sys, aud_mic;
     int64_t aud_written;
 
@@ -165,7 +180,9 @@ typedef struct {
     IWICImagingFactory *wic;
     IWICStream *gstream;
     IWICBitmapEncoder *genc;
-    uint32_t *gif_pending, *gif_tile;
+    uint32_t *gif_pending;
+    BYTE *gif_tile, *gif_map;
+    WICColor gif_colors[256];
     size_t gif_tile_cap;
     bool gif_have_pending;
     RECT gif_dirty;
@@ -232,7 +249,7 @@ typedef struct {
 } RecPixels;
 
 /* DXGI provides the surface in the display's orientation. Normalize the crop
- * into standard top-down screen order when updating clean_bgra. */
+ * into standard top-down screen order. */
 static RecPixels screen_pixels(const Rec *r, const uint8_t *src, int pitch)
 {
     const uint32_t *p = (const uint32_t *)src;
@@ -249,12 +266,11 @@ static RecPixels screen_pixels(const Rec *r, const uint8_t *src, int pitch)
     }
 }
 
-static void bgra_copy_clean(Rec *r, const uint8_t *src, int pitch)
+static void bgra_copy(Rec *r, RecPixels pixels)
 {
-    RecPixels pixels = screen_pixels(r, src, pitch);
     for (int j = 0; j < r->out_h; j++) {
         const uint32_t *s = pixels.base + j * pixels.dy;
-        uint32_t *d = r->clean_bgra + (size_t)j * (size_t)r->out_w;
+        uint32_t *d = r->scratch + (size_t)j * (size_t)r->out_w;
         if (pixels.dx == 1) {
             memcpy(d, s, (size_t)r->out_w * 4);
         } else {
@@ -299,7 +315,7 @@ static inline void store_bytes(uint8_t *dst, __m128i pixels)
     memcpy(dst, &packed, sizeof packed);
 }
 
-static void bgra_to_nv12(Rec *r, const uint32_t *src)
+static void bgra_to_nv12(Rec *r, RecPixels pixels)
 {
     const int w = r->out_w, h = r->out_h;
     const __m128i zero = _mm_setzero_si128(), y_bias = _mm_set1_epi32(128 + 16 * 256);
@@ -308,11 +324,11 @@ static void bgra_to_nv12(Rec *r, const uint32_t *src)
     const __m128i v_weight = _mm_setr_epi16(-10, -102, 112, 0, -10, -102, 112, 0);
     const __m128i chroma_bias = _mm_set1_epi32(128 + 128 * 256);
     for (int j = 0; j < h; j += 2) {
-        const uint32_t *p0 = src + (size_t)j * (size_t)w, *p1 = p0 + w;
-        uint8_t *y0 = r->nv12 + (size_t)j * (size_t)w, *y1 = y0 + w;
-        uint8_t *uv = r->nv12 + ((size_t)w * (size_t)h + (size_t)(j / 2) * (size_t)w);
+        const uint32_t *p0 = pixels.base + j * pixels.dy, *p1 = p0 + pixels.dy;
+        uint8_t *y0 = r->nv12 + (size_t)j * w, *y1 = y0 + w;
+        uint8_t *uv = r->nv12 + ((size_t)w * h + (size_t)(j / 2) * w);
         int i = 0;
-        for (; i + 4 <= w; i += 4) {
+        for (; pixels.dx == 1 && i + 4 <= w; i += 4) {
             __m128i a = _mm_loadu_si128((const __m128i *)(p0 + i));
             __m128i b = _mm_loadu_si128((const __m128i *)(p1 + i));
             __m128i al = _mm_unpacklo_epi8(a, zero), ah = _mm_unpackhi_epi8(a, zero);
@@ -333,164 +349,39 @@ static void bgra_to_nv12(Rec *r, const uint32_t *src)
                                                       _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 0, 2, 0)));
             store_bytes(uv + i, _mm_srai_epi32(_mm_add_epi32(interleaved, chroma_bias), 8));
         }
-        for (; i < w; i += 2)
-            nv12_pair(y0 + i, y1 + i, uv + i, p0[i], p0[i + 1], p1[i], p1[i + 1]);
+        for (; i < w; i += 2) {
+            ptrdiff_t a = i * pixels.dx, b = a + pixels.dx;
+            nv12_pair(y0 + i, y1 + i, uv + i, p0[a], p0[b], p1[a], p1[b]);
+        }
     }
 }
 
 /* ---- cursor & click ripple ------------------------------------------------------ */
 
-static void rec_cursor_free(RecCursor *c)
-{
-    mem_free(c->px);
-    mem_free(c->alpha);
-    c->px = NULL;
-    c->alpha = NULL;
-    c->w = c->h = 0;
-}
-
-static bool cursor_decode_mask(HBITMAP hbmMask, int w, int h, uint32_t *px, uint8_t *a)
-{
-    BITMAP mb = {0};
-    if (!hbmMask || !GetObjectW(hbmMask, sizeof mb, &mb) || mb.bmWidth != w || mb.bmHeight < h * 2)
-        return false;
-    int stride = ((w + 31) / 32) * 4;
-    uint8_t *bits = mem_alloc((size_t)stride * (size_t)h * 2);
-    if (!bits)
-        return false;
-    BITMAPINFO mi = {0};
-    mi.bmiHeader.biSize = sizeof mi.bmiHeader;
-    mi.bmiHeader.biWidth = w;
-    mi.bmiHeader.biHeight = -2 * h;
-    mi.bmiHeader.biPlanes = 1;
-    mi.bmiHeader.biBitCount = 1;
-    mi.bmiHeader.biCompression = BI_RGB;
-    HDC dc = GetDC(NULL);
-    int got = dc && GetDIBits(dc, hbmMask, 0, 2 * h, bits, &mi, DIB_RGB_COLORS);
-    if (dc)
-        ReleaseDC(NULL, dc);
-    if (got) {
-        for (int j = 0; j < h; j++)
-            for (int i = 0; i < w; i++) {
-                int byte = i >> 3, bit = 7 - (i & 7);
-                int and_bit = (bits[j * stride + byte] >> bit) & 1;
-                int xor_bit = (bits[(h + j) * stride + byte] >> bit) & 1;
-                int k = j * w + i;
-                if (and_bit) {
-                    a[k] = 0;
-                    px[k] = xor_bit ? 0xFFFFFFFFu : 0; /* 0xFFFFFFFF marks XOR invert (I-beam) */
-                } else {
-                    px[k] = xor_bit ? 0x00FFFFFFu : 0;
-                    a[k] = 255;
-                }
-            }
-    }
-    mem_free(bits);
-    return got != 0;
-}
-
-static void rec_cursor_load(Rec *r, HCURSOR hcur)
+static void rec_cursor_load(Rec *r, HCURSOR cursor)
 {
     RecCursor *c = &r->cur;
-    rec_cursor_free(c);
-    c->handle = hcur;
-    ICONINFO ii;
-    if (!GetIconInfo(hcur, &ii))
+    img_destroy(&c->image);
+    c->handle = cursor;
+    ICONINFO icon = {0};
+    if (!GetIconInfo(cursor, &icon))
         return;
     BITMAP bm = {0};
-    int w = 0, h = 0;
-    bool ok = false;
-    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof bm, &bm)) {
-        w = bm.bmWidth;
-        h = bm.bmHeight;
-        if (w > 0 && h > 0 && w <= 256 && h <= 256) {
-            uint32_t *px = mem_alloc((size_t)w * (size_t)h * 4);
-            uint8_t *a = mem_alloc((size_t)w * (size_t)h);
-            if (px && a) {
-                BITMAPINFO bi = {0};
-                bi.bmiHeader.biSize = sizeof bi.bmiHeader;
-                bi.bmiHeader.biWidth = w;
-                bi.bmiHeader.biHeight = -h;
-                bi.bmiHeader.biPlanes = 1;
-                bi.bmiHeader.biBitCount = 32;
-                bi.bmiHeader.biCompression = BI_RGB;
-                HDC dc = GetDC(NULL);
-                int got = dc && GetDIBits(dc, ii.hbmColor, 0, h, px, &bi, DIB_RGB_COLORS);
-                if (dc)
-                    ReleaseDC(NULL, dc);
-                if (got) {
-                    bool any = false;
-                    for (int i = 0; i < w * h; i++) {
-                        a[i] = (uint8_t)(px[i] >> 24);
-                        px[i] &= 0x00FFFFFFu;
-                        any |= a[i] != 0;
-                    }
-                    if (!any && ii.hbmMask)
-                        cursor_decode_mask(ii.hbmMask, w, h, px, a);
-                    c->px = px;
-                    c->alpha = a;
-                    c->w = w;
-                    c->h = h;
-                    ok = true;
-                }
-            }
-            if (!ok) {
-                mem_free(px);
-                mem_free(a);
-            }
-        }
-    } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof bm, &bm)) {
-        w = bm.bmWidth;
-        h = bm.bmHeight / 2;
-        if (w > 0 && h > 0 && w <= 256 && h <= 256) {
-            uint32_t *px = mem_alloc((size_t)w * (size_t)h * 4);
-            uint8_t *a = mem_alloc((size_t)w * (size_t)h);
-            if (px && a && cursor_decode_mask(ii.hbmMask, w, h, px, a)) {
-                c->px = px;
-                c->alpha = a;
-                c->w = w;
-                c->h = h;
-                ok = true;
-            } else {
-                mem_free(px);
-                mem_free(a);
-            }
-        }
-    }
-    if (ii.hbmColor) DeleteObject(ii.hbmColor);
-    if (ii.hbmMask) DeleteObject(ii.hbmMask);
-    if (!ok)
+    bool ok = GetObjectW(icon.hbmColor ? icon.hbmColor : icon.hbmMask, sizeof bm, &bm) != 0;
+    if (icon.hbmColor) DeleteObject(icon.hbmColor);
+    if (icon.hbmMask) DeleteObject(icon.hbmMask);
+    int w = bm.bmWidth, h = icon.hbmColor ? bm.bmHeight : bm.bmHeight / 2;
+    if (!ok || w < 1 || h < 1 || w > 256 || h > 256)
         return;
-
-    int ow = w, oh = h;
     UINT dpi = (UINT)(96.f * r->scale + 0.5f);
     int tw = GetSystemMetricsForDpi(SM_CXCURSOR, dpi);
     if (tw < 8 || tw > 256)
-        tw = ow;
-    int th = MAXI(1, oh * tw / ow);
-    if (tw != ow || th != oh) {
-        uint32_t *np = mem_alloc((size_t)tw * (size_t)th * 4);
-        uint8_t *na = mem_alloc((size_t)tw * (size_t)th);
-        if (np && na) {
-            for (int j = 0; j < th; j++)
-                for (int i = 0; i < tw; i++) {
-                    int sx = i * ow / tw, sy = j * oh / th;
-                    np[j * tw + i] = c->px[sy * ow + sx];
-                    na[j * tw + i] = c->alpha[sy * ow + sx];
-                }
-            mem_free(c->px);
-            mem_free(c->alpha);
-            c->px = np;
-            c->alpha = na;
-            c->w = tw;
-            c->h = th;
-        } else {
-            mem_free(np);
-            mem_free(na);
-        }
+        tw = w;
+    int th = MAXI(1, h * tw / w);
+    if (img_create(&c->image, tw, th)) {
+        c->hot_x = (int)((int64_t)icon.xHotspot * tw / w);
+        c->hot_y = (int)((int64_t)icon.yHotspot * th / h);
     }
-    c->hot_x = (int)((int64_t)ii.xHotspot * c->w / ow);
-    c->hot_y = (int)((int64_t)ii.yHotspot * c->h / oh);
 }
 
 static void rec_ripple_spawn(Rec *r, int sx, int sy, bool right, double now)
@@ -514,7 +405,7 @@ static void rec_ripple_spawn(Rec *r, int sx, int sy, bool right, double now)
     r->rip[slot].t0 = now;
 }
 
-static void rec_ripple_poll_and_draw(Rec *r, bool enabled, double now)
+static bool rec_ripple_update(Rec *r, bool enabled, double now)
 {
     bool dl = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     bool dr = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
@@ -529,18 +420,23 @@ static void rec_ripple_poll_and_draw(Rec *r, bool enabled, double now)
     }
     r->btn_l = dl;
     r->btn_r = dr;
+    bool active = false;
+    for (int i = 0; i < REC_MAX_RIPPLE; i++) {
+        RecRipple *rp = &r->rip[i];
+        rp->active = rp->active && enabled && now >= rp->t0 && now - rp->t0 < 360.0;
+        active |= rp->active;
+    }
+    return active;
+}
 
-    Surf s = {r->work_bgra, r->out_w, 0, 0, {0, 0, r->out_w, r->out_h}};
+static void rec_ripple_draw(Rec *r, uint32_t *frame, double now)
+{
+    Surf s = {frame, r->out_w, 0, 0, {0, 0, r->out_w, r->out_h}};
     for (int i = 0; i < REC_MAX_RIPPLE; i++) {
         RecRipple *rp = &r->rip[i];
         if (!rp->active)
             continue;
-        double age = now - rp->t0;
-        if (age < 0.0 || age >= 360.0) {
-            rp->active = false;
-            continue;
-        }
-        float t = (float)(age / 360.0);
+        float t = (float)((now - rp->t0) / 360.0);
         float ease = 1.f - (1.f - t) * (1.f - t);
         float rad = (6.f + 22.f * ease) * r->scale;
         int alpha = CLAMPI((int)((1.f - t) * 225.f), 0, 255);
@@ -550,45 +446,45 @@ static void rec_ripple_poll_and_draw(Rec *r, bool enabled, double now)
     }
 }
 
-static void rec_cursor_composite(Rec *r)
+/* The visible cursor state is sampled once per frame, including pointer-only DXGI updates. */
+static CURSORINFO rec_cursor_sample(Rec *r, bool enabled)
+{
+    CURSORINFO ci = {sizeof ci};
+    if (enabled && GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
+        RecCursor *c = &r->cur;
+        if (ci.hCursor != c->handle)
+            rec_cursor_load(r, ci.hCursor);
+        int x = ci.ptScreenPos.x - r->region.left - c->hot_x;
+        int y = ci.ptScreenPos.y - r->region.top - c->hot_y;
+        if (c->image.px && x < r->out_w && y < r->out_h && x + c->image.w > 0 && y + c->image.h > 0)
+            return ci;
+    }
+    ci.hCursor = NULL;
+    return ci;
+}
+
+static void rec_cursor_composite(Rec *r, uint32_t *frame, const CURSORINFO *ci)
 {
     RecCursor *c = &r->cur;
-    CURSORINFO ci = {sizeof ci};
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING))
+    const Img *im = &c->image;
+    int cx = ci->ptScreenPos.x - r->region.left - c->hot_x;
+    int cy = ci->ptScreenPos.y - r->region.top - c->hot_y;
+    int left = MAXI(cx, 0), right = MINI(cx + im->w, r->out_w);
+    int top = MAXI(cy, 0), bottom = MINI(cy + im->h, r->out_h);
+    if (left >= right || top >= bottom)
         return;
-    if (ci.hCursor != c->handle)
-        rec_cursor_load(r, ci.hCursor);
-    if (!c->px)
+    /* Windows composites alpha cursors and legacy AND/XOR masks differently.
+     * Draw onto the real background in a cursor-sized DIB for both paths. */
+    size_t bytes = (size_t)(right - left) * sizeof *frame;
+    for (int y = top; y < bottom; y++)
+        memcpy(im->px + (size_t)(y - cy) * im->w + left - cx,
+               frame + (size_t)y * r->out_w + left, bytes);
+    if (!DrawIconEx(im->dc, 0, 0, ci->hCursor, im->w, im->h, 0, NULL, DI_NORMAL))
         return;
-    int cx = (int)ci.ptScreenPos.x - r->region.left - c->hot_x;
-    int cy = (int)ci.ptScreenPos.y - r->region.top - c->hot_y;
-    for (int j = 0; j < c->h; j++) {
-        int y = cy + j;
-        if (y < 0 || y >= r->out_h)
-            continue;
-        uint32_t *row = r->work_bgra + (size_t)y * (size_t)r->out_w;
-        for (int i = 0; i < c->w; i++) {
-            int x = cx + i;
-            if (x < 0 || x >= r->out_w)
-                continue;
-            uint8_t a = c->alpha[j * c->w + i];
-            uint32_t fg = c->px[j * c->w + i], bg = row[x];
-            if (!a) {
-                if (fg == 0xFFFFFFFFu)
-                    row[x] = (bg ^ 0x00FFFFFFu) | 0xFF000000u;
-                continue;
-            }
-            if (a == 255) {
-                row[x] = (fg & 0xFFFFFFu) | 0xFF000000u;
-            } else {
-                int nb = 255 - a;
-                int rr = (((fg >> 16) & 255) * a + ((bg >> 16) & 255) * nb + 127) / 255;
-                int gg = (((fg >> 8) & 255) * a + ((bg >> 8) & 255) * nb + 127) / 255;
-                int bb = ((fg & 255) * a + (bg & 255) * nb + 127) / 255;
-                row[x] = 0xFF000000u | ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | (uint32_t)bb;
-            }
-        }
-    }
+    GdiFlush();
+    for (int y = top; y < bottom; y++)
+        memcpy(frame + (size_t)y * r->out_w + left,
+               im->px + (size_t)(y - cy) * im->w + left - cx, bytes);
 }
 
 /* ---- DXGI capture (4-rotation crop) + GDI fallback ------------------------------ */
@@ -615,6 +511,8 @@ static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, c
     if (!IntersectRect(&selected, &region, &desc->DesktopCoordinates) ||
         selected.right - selected.left < 2 || selected.bottom - selected.top < 2)
         return E_INVALIDARG;
+    int mode = shot_output_mode(out, desc->DeviceName);
+    r->output_hdr = mode == SHOT_COLOR_HDR;
     IDXGIOutput1 *out1 = NULL;
     HRESULT hr = IDXGIOutput_QueryInterface(out, &k_iid_output1, (void **)&out1);
     if (FAILED(hr))
@@ -625,15 +523,31 @@ static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, c
     IDXGIOutputDuplication *dupl = NULL;
     hr = r->create_device((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
                           D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, COUNTOF(levels), D3D11_SDK_VERSION, &dev, NULL, &ctx);
-    if (SUCCEEDED(hr))
-        hr = IDXGIOutput1_DuplicateOutput(out1, (IUnknown *)dev, &dupl);
+    UINT white = 0;
+    if (SUCCEEDED(hr)) {
+        if (mode == SHOT_COLOR_HDR) {
+            white = shot_hdr_duplicate(out1, dev, desc->DeviceName, &dupl);
+            if (!white)
+                hr = DXGI_ERROR_UNSUPPORTED;
+        } else if (mode == SHOT_COLOR_SDR) {
+            hr = IDXGIOutput1_DuplicateOutput(out1, (IUnknown *)dev, &dupl);
+        } else {
+            hr = DXGI_ERROR_UNSUPPORTED;
+        }
+    }
     IDXGIOutput1_Release(out1);
     if (SUCCEEDED(hr)) {
         DXGI_OUTDUPL_DESC dd = {0};
         IDXGIOutputDuplication_GetDesc(dupl, &dd);
-        int ow = (selected.right - selected.left) & ~1;
-        int oh = (selected.bottom - selected.top) & ~1;
-        if (dd.ModeDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && ow >= 2 && oh >= 2) {
+        selected = rec_format_region(selected, r->format);
+        int ow = selected.right - selected.left;
+        int oh = selected.bottom - selected.top;
+        DXGI_FORMAT format = white ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (dd.ModeDesc.Format == format && ow >= 2 && oh >= 2) {
+            r->capture_format = format;
+            r->white = white;
+            r->white_checked = GetTickCount64();
+            lstrcpynW(r->display_name, desc->DeviceName, COUNTOF(r->display_name));
             r->dev = dev;
             r->ctx = ctx;
             r->dupl = dupl;
@@ -641,7 +555,7 @@ static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, c
             r->src_y = selected.top - desc->DesktopCoordinates.top;
             r->out_w = ow;
             r->out_h = oh;
-            r->region = (RECT){selected.left, selected.top, selected.left + ow, selected.top + oh};
+            r->region = selected;
             r->rotation = desc->Rotation;
             r->crop = texture_crop(r, desc->DesktopCoordinates.right - desc->DesktopCoordinates.left,
                                    desc->DesktopCoordinates.bottom - desc->DesktopCoordinates.top);
@@ -692,7 +606,7 @@ static HRESULT rec_open_staging(Rec *r)
     d.Height = r->crop.bottom - r->crop.top;
     d.MipLevels = 1;
     d.ArraySize = 1;
-    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.Format = r->capture_format;
     d.SampleDesc.Count = 1;
     d.Usage = D3D11_USAGE_STAGING;
     d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -707,22 +621,40 @@ static HRESULT rec_open_gdi(Rec *r, HMONITOR mon, RECT region)
     RECT selected;
     if (!IntersectRect(&selected, &region, &mi.rcMonitor))
         return E_INVALIDARG;
-    int w = (selected.right - selected.left) & ~1;
-    int h = (selected.bottom - selected.top) & ~1;
+    selected = rec_format_region(selected, r->format);
+    int w = selected.right - selected.left;
+    int h = selected.bottom - selected.top;
     if (w < 2 || h < 2)
         return E_INVALIDARG;
     if (!img_create(&r->gdi, w, h))
         return E_OUTOFMEMORY;
+    if (r->format != REC_FORMAT_GIF)
+        img_create(&r->gdi_previous, w, h); /* optional, recording also works with one DIB */
     r->gdi_mode = true;
     r->out_w = w;
     r->out_h = h;
-    r->region = (RECT){selected.left, selected.top, selected.left + w, selected.top + h};
+    r->region = selected;
     r->rotation = DXGI_MODE_ROTATION_IDENTITY;
     return S_OK;
 }
 
 static void rec_release_display(Rec *r)
 {
+    shot_wgc_close(r->wgc);
+    r->wgc = NULL;
+    r->wgc_tried = false;
+    r->wgc_worked = false;
+    r->wgc_rebuilt = 0;
+    r->staging_ready = false;
+    img_destroy(&r->gdi);
+    img_destroy(&r->gdi_previous);
+    r->gdi_mode = r->gdi_previous_valid = false;
+    r->masked = false;
+    r->white = 0;
+    mem_free(r->transfer);
+    r->transfer = NULL;
+    r->hdr_verified = r->hdr_gdi = false;
+    r->blank_checked = 0;
     if (r->dupl) { IDXGIOutputDuplication_Release(r->dupl); r->dupl = NULL; }
     if (r->staging) { ID3D11Texture2D_Release(r->staging); r->staging = NULL; }
     if (r->ctx) { ID3D11DeviceContext_Release(r->ctx); r->ctx = NULL; }
@@ -735,23 +667,25 @@ static HRESULT rec_open_capture(Rec *r)
     if (SUCCEEDED(hr))
         hr = rec_open_staging(r);
     if (FAILED(hr)) {
-        rec_log(L"DXGI unavailable, trying GDI", hr);
+        rec_log(L"DXGI unavailable, trying alternate capture", hr);
         rec_release_display(r);
         hr = rec_open_gdi(r, r->mon, r->region);
     }
     return hr;
 }
 
-static HRESULT rec_reopen(Rec *r)
+static HRESULT rec_reopen(Rec *r, bool use_gdi)
 {
     int w = r->out_w, h = r->out_h;
     rec_release_display(r);
     HMONITOR mon = MonitorFromRect(&r->region, MONITOR_DEFAULTTONULL);
-    HRESULT hr = mon ? rec_open_output(r, mon, r->region) : E_FAIL;
+    if (!mon)
+        return E_ABORT;
+    if (r->mon != mon) r->output_hdr = false;
+    r->mon = mon;
+    HRESULT hr = use_gdi ? rec_open_gdi(r, mon, r->region) : rec_open_capture(r);
     if (SUCCEEDED(hr) && (r->out_w != w || r->out_h != h))
         hr = E_ABORT;
-    if (SUCCEEDED(hr))
-        hr = rec_open_staging(r);
     r->out_w = w;
     r->out_h = h;
     if (FAILED(hr))
@@ -759,18 +693,102 @@ static HRESULT rec_reopen(Rec *r)
     return hr;
 }
 
+/* GDI supplies no dirty rectangles. Compare completed frames in SSE2 batches.
+ * The high byte of a 32-bit DIB does not affect captured RGB. */
+static bool rec_same_rgb(const uint32_t *a, const uint32_t *b, size_t count)
+{
+    const __m128i rgb = _mm_set1_epi32(0x00ffffff);
+    while (count >= 16) {
+        if (count > 128) {
+            _mm_prefetch((const char *)(a + 128), _MM_HINT_T0);
+            _mm_prefetch((const char *)(b + 128), _MM_HINT_T0);
+        }
+        __m128i delta = _mm_setzero_si128();
+#pragma GCC unroll 4
+        for (int lane = 0; lane < 16; lane += 4) {
+            __m128i x = _mm_loadu_si128((const __m128i *)(a + lane));
+            __m128i y = _mm_loadu_si128((const __m128i *)(b + lane));
+            delta = _mm_or_si128(delta, _mm_xor_si128(x, y));
+        }
+        delta = _mm_and_si128(delta, rgb);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(delta, _mm_setzero_si128())) != 0xffff)
+            return false;
+        a += 16;
+        b += 16;
+        count -= 16;
+    }
+
+    while (count >= 4) {
+        __m128i x = _mm_loadu_si128((const __m128i *)a);
+        __m128i y = _mm_loadu_si128((const __m128i *)b);
+        __m128i delta = _mm_and_si128(_mm_xor_si128(x, y), rgb);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(delta, _mm_setzero_si128())) != 0xffff)
+            return false;
+        a += 4;
+        b += 4;
+        count -= 4;
+    }
+    while (count--)
+        if ((*a++ ^ *b++) & 0x00ffffffu)
+            return false;
+    return true;
+}
+
+static bool rec_read_alternate(Rec *r)
+{
+    if (!r->wgc_tried) {
+        r->wgc_tried = true;
+        r->wgc = shot_wgc_open(r->mon, r->output_hdr);
+        if (r->wgc)
+            rec_log(L"HDR Windows Graphics Capture", S_OK);
+    }
+    if (r->wgc) {
+        if (shot_wgc_read(r->wgc, &r->gdi, &r->region, 250, true)) {
+            r->wgc_worked = true;
+            return true;
+        }
+        shot_wgc_close(r->wgc);
+        r->wgc = NULL;
+        /* A mode change can close the capture item itself. Recreating only the
+         * frame pool cannot revive it. Reopen before exposing fallback pixels. */
+        MONITORINFO mi = {sizeof mi};
+        RECT visible;
+        if (!GetMonitorInfoW(r->mon, &mi) || !IntersectRect(&visible, &r->region, &mi.rcMonitor) ||
+            !EqualRect(&visible, &r->region))
+            return false;
+        ULONGLONG now = GetTickCount64();
+        if (r->wgc_worked && (!r->wgc_rebuilt || now - r->wgc_rebuilt >= 1000 ||
+                              !EqualRect(&mi.rcMonitor, &r->wgc_rebuilt_bounds))) {
+            r->wgc_rebuilt = now;
+            r->wgc_rebuilt_bounds = mi.rcMonitor;
+            r->wgc = shot_wgc_open(r->mon, r->output_hdr);
+            if (r->wgc && shot_wgc_read(r->wgc, &r->gdi, &r->region, 750, true)) {
+                rec_log(L"Rebuilt HDR Windows Graphics Capture", S_OK);
+                return true;
+            }
+            shot_wgc_close(r->wgc);
+            r->wgc = NULL;
+        }
+        rec_log(L"Windows Graphics Capture unavailable; using GDI", E_FAIL);
+    }
+    return shot_gdi_read(&r->gdi, r->region.left, r->region.top, SRCCOPY);
+}
+
 static HRESULT rec_grab_gdi(Rec *r, bool *got)
 {
     *got = false;
-    HDC sdc = GetDC(NULL);
-    if (!sdc)
+    MONITORINFO mi = {sizeof mi};
+    RECT visible;
+    if (!GetMonitorInfoW(r->mon, &mi) || !IntersectRect(&visible, &r->region, &mi.rcMonitor) ||
+        !EqualRect(&visible, &r->region))
+        return E_ABORT;
+    if (r->gdi_previous_valid) {
+        Img swap = r->gdi_previous;
+        r->gdi_previous = r->gdi;
+        r->gdi = swap;
+    }
+    if (!rec_read_alternate(r))
         return E_FAIL;
-    bool ok = BitBlt(r->gdi.dc, 0, 0, r->out_w, r->out_h, sdc, r->region.left, r->region.top, SRCCOPY) != FALSE;
-    ReleaseDC(NULL, sdc);
-    if (!ok)
-        return E_FAIL;
-    GdiFlush();
-    memcpy(r->clean_bgra, r->gdi.px, (size_t)r->out_w * (size_t)r->out_h * 4);
     *got = true;
     return S_OK;
 }
@@ -780,23 +798,49 @@ static HRESULT rec_grab(Rec *r, UINT timeout, bool *got)
     if (r->gdi_mode)
         return rec_grab_gdi(r, got);
     *got = false;
+    bool refresh = false;
+    if (r->white && GetTickCount64() - r->white_checked >= 1000) {
+        r->white_checked = GetTickCount64();
+        UINT white = shot_sdr_white(r->display_name);
+        if (!white)
+            return DXGI_ERROR_ACCESS_LOST;
+        refresh = white != r->white;
+        r->white = white;
+    }
     DXGI_OUTDUPL_FRAME_INFO fi = {0};
     IDXGIResource *res = NULL;
     HRESULT hr = IDXGIOutputDuplication_AcquireNextFrame(r->dupl, timeout, &fi, &res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        *got = refresh && r->staging_ready;
         return S_FALSE;
+    }
     if (FAILED(hr))
         return hr;
     ID3D11Texture2D *tex = NULL;
     bool copied = false;
-    if (res && fi.LastPresentTime.QuadPart != 0 &&
+    if (res && (fi.LastPresentTime.QuadPart != 0 || !r->staging_ready) &&
         SUCCEEDED(IDXGIResource_QueryInterface(res, &k_iid_texture2d, (void **)&tex))) {
         D3D11_TEXTURE2D_DESC desc;
         ID3D11Texture2D_GetDesc(tex, &desc);
+        /* Some HDR drivers advertise scRGB but deliver an 8-bit surface. Keep
+         * acquiring frames so the protected-content flag remains authoritative. */
+        if (r->white && desc.Format != r->capture_format &&
+            (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+            ID3D11Texture2D_Release(r->staging);
+            r->staging = NULL;
+            r->staging_ready = false;
+            r->capture_format = desc.Format;
+            r->hdr_verified = r->hdr_gdi = false;
+            r->blank_checked = 0;
+            hr = rec_open_staging(r);
+            if (SUCCEEDED(hr) && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
+                rec_log(L"HDR delivered BGRA; trying HDR fallback for unmasked frames", S_OK);
+        }
         if (r->crop.right <= desc.Width && r->crop.bottom <= desc.Height &&
-            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+            SUCCEEDED(hr) && desc.Format == r->capture_format) {
             ID3D11DeviceContext_CopySubresourceRegion(r->ctx, (ID3D11Resource *)r->staging, 0, 0, 0, 0,
                                                       (ID3D11Resource *)tex, 0, &r->crop);
+            r->masked = fi.ProtectedContentMaskedOut != FALSE;
             copied = true;
         }
         ID3D11Texture2D_Release(tex);
@@ -804,15 +848,12 @@ static HRESULT rec_grab(Rec *r, UINT timeout, bool *got)
     if (res)
         IDXGIResource_Release(res);
     IDXGIOutputDuplication_ReleaseFrame(r->dupl);
+    if (!copied && fi.ProtectedContentMaskedOut && fi.LastPresentTime.QuadPart)
+        return E_ABORT; /* never replace a failed protected desktop update */
     if (!copied)
-        return S_FALSE;
+        return FAILED(hr) ? hr : S_FALSE;
 
-    D3D11_MAPPED_SUBRESOURCE map;
-    hr = ID3D11DeviceContext_Map(r->ctx, (ID3D11Resource *)r->staging, 0, D3D11_MAP_READ, 0, &map);
-    if (FAILED(hr))
-        return hr;
-    bgra_copy_clean(r, map.pData, (int)map.RowPitch);
-    ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)r->staging, 0);
+    r->staging_ready = true;
     *got = true;
     return S_OK;
 }
@@ -914,17 +955,18 @@ static void rec_aud_push(RecAudSrc *s, int16_t l, int16_t r)
     s->count++;
 }
 
-static void rec_aud_src_drain(RecAudSrc *s, bool discard)
+static bool rec_aud_src_drain(RecAudSrc *s, bool discard)
 {
     if (!s->cap)
-        return;
+        return false;
     const double step = (double)s->rate / (double)REC_AUD_RATE;
     UINT32 pkt = 0;
-    while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(s->cap, &pkt)) && pkt > 0) {
+    HRESULT hr;
+    while (SUCCEEDED(hr = IAudioCaptureClient_GetNextPacketSize(s->cap, &pkt)) && pkt > 0) {
         BYTE *data = NULL;
         UINT32 nf = 0;
         DWORD flags = 0;
-        if (FAILED(IAudioCaptureClient_GetBuffer(s->cap, &data, &nf, &flags, NULL, NULL)))
+        if (FAILED(hr = IAudioCaptureClient_GetBuffer(s->cap, &data, &nf, &flags, NULL, NULL)))
             break;
         if (!discard && nf > 0) {
             bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data;
@@ -958,13 +1000,22 @@ static void rec_aud_src_drain(RecAudSrc *s, bool discard)
                 s->count -= drop;
             }
         }
-        IAudioCaptureClient_ReleaseBuffer(s->cap, nf);
+        if (FAILED(hr = IAudioCaptureClient_ReleaseBuffer(s->cap, nf)))
+            break;
     }
+    if (hr != AUDCLNT_E_DEVICE_INVALIDATED && hr != AUDCLNT_E_RESOURCES_INVALIDATED &&
+        hr != AUDCLNT_E_SERVICE_NOT_RUNNING)
+        return false;
+
+    /* This client cannot recover. Keep queued PCM for the mixer and report the loss once. */
+    IAudioCaptureClient_Release(s->cap);
+    s->cap = NULL;
+    return true;
 }
 
 static bool rec_aud_pop(RecAudSrc *s, int16_t *l, int16_t *r)
 {
-    if (!s->cap || s->count <= 0)
+    if (s->count <= 0)
         return false;
     *l = s->ring[s->rd * 2];
     *r = s->ring[s->rd * 2 + 1];
@@ -1053,31 +1104,128 @@ static bool bgra_diff(const uint32_t *a, const uint32_t *b, int w, int h, RECT *
     return true;
 }
 
+/* Reusing a screen color must restore the same decoded pixel, even when the
+ * surrounding rectangle changes. Use one palette and screen-aligned dithering. */
+static BYTE gif_nearest(const WICColor *colors, UINT count, int red, int green, int blue)
+{
+    int best = INT_MAX;
+    BYTE index = 0;
+    for (UINT i = 0; i < count; i++) {
+        int dr = red - (int)((colors[i] >> 16) & 255);
+        int dg = green - (int)((colors[i] >> 8) & 255);
+        int db = blue - (int)(colors[i] & 255);
+        int dist = dr * dr + dg * dg + db * db;
+        if (dist < best) {
+            best = dist;
+            index = (BYTE)i;
+        }
+    }
+    return index;
+}
+
+static HRESULT rec_gif_palette(Rec *r)
+{
+    IWICBitmap *first = NULL;
+    IWICPalette *pal = NULL;
+    UINT count = 0, stride = (UINT)r->out_w * 4;
+    HRESULT hr = IWICImagingFactory_CreateBitmapFromMemory(r->wic, (UINT)r->out_w, (UINT)r->out_h,
+                         &k_wic_bgr32, stride, stride * (UINT)r->out_h, (BYTE *)r->gif_pending, &first);
+    if (SUCCEEDED(hr))
+        hr = IWICImagingFactory_CreatePalette(r->wic, &pal);
+    if (SUCCEEDED(hr))
+        hr = IWICPalette_InitializeFromBitmap(pal, (IWICBitmapSource *)first, 108, FALSE);
+    if (SUCCEEDED(hr))
+        hr = IWICPalette_GetColors(pal, 108, r->gif_colors, &count);
+    if (first) IWICBitmap_Release(first);
+    if (SUCCEEDED(hr)) {
+        /* A nearly flat first screen leaves room for a denser fallback cube.
+         * Fill the remaining entries with grays for text and window chrome. */
+        int levels = count <= 8 ? 6 : 5;
+        for (int red = 0; red < levels; red++)
+            for (int green = 0; green < levels; green++)
+                for (int blue = 0; blue < levels; blue++) {
+                    UINT steps = (UINT)levels - 1;
+                    UINT rr = (red * 255u + steps / 2) / steps;
+                    UINT gg = (green * 255u + steps / 2) / steps;
+                    UINT bb = (blue * 255u + steps / 2) / steps;
+                    r->gif_colors[count++] = 0xff000000u | rr << 16 | gg << 8 | bb;
+                }
+        UINT space = 256 - count;
+        for (UINT i = 1; i <= space; i++)
+            r->gif_colors[count++] = 0xff000000u | ((i * 255 + (space + 1) / 2) / (space + 1)) * 0x010101u;
+        hr = IWICPalette_InitializeCustom(pal, r->gif_colors, count);
+    }
+    if (SUCCEEDED(hr))
+        hr = IWICBitmapEncoder_SetPalette(r->genc, pal);
+    if (pal) IWICPalette_Release(pal);
+    if (FAILED(hr))
+        return hr;
+    r->gif_map = mem_alloc(32768 + 256);
+    if (!r->gif_map)
+        return E_OUTOFMEMORY;
+    for (int i = 0; i < 32768; i++)
+        r->gif_map[i] = gif_nearest(r->gif_colors, count, ((i >> 10) & 31) * 8 + 4,
+                                    ((i >> 5) & 31) * 8 + 4, (i & 31) * 8 + 4);
+    for (int i = 0; i < 256; i++)
+        r->gif_map[32768 + i] = gif_nearest(r->gif_colors, count, i, i, i);
+    return S_OK;
+}
+
+static BYTE gif_lookup(const Rec *r, int red, int green, int blue)
+{
+    if (red == green && red == blue)
+        return r->gif_map[32768 + red];
+    return r->gif_map[((red >> 3) << 10) | ((green >> 3) << 5) | (blue >> 3)];
+}
+
+static BYTE gif_index(const Rec *r, uint32_t pixel, int x, int y)
+{
+    static const BYTE threshold[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+    int red = (pixel >> 16) & 255, green = (pixel >> 8) & 255, blue = pixel & 255;
+    BYTE first = gif_lookup(r, red, green, blue);
+    uint32_t one = r->gif_colors[first];
+    int dr = red - (int)((one >> 16) & 255), dg = green - (int)((one >> 8) & 255);
+    int db = blue - (int)(one & 255);
+    if (!dr && !dg && !db)
+        return first;
+    /* Look across the requested color for a second palette entry. Project the
+     * requested color onto that pair to select the ordered pattern's coverage. */
+    BYTE other = gif_lookup(r, CLAMPI(red + dr, 0, 255), CLAMPI(green + dg, 0, 255), CLAMPI(blue + db, 0, 255));
+    if (other == first)
+        return first;
+    uint32_t two = r->gif_colors[other];
+    int vr = (int)((two >> 16) & 255) - (int)((one >> 16) & 255);
+    int vg = (int)((two >> 8) & 255) - (int)((one >> 8) & 255);
+    int vb = (int)(two & 255) - (int)(one & 255);
+    int projection = dr * vr + dg * vg + db * vb, length = vr * vr + vg * vg + vb * vb;
+    int phase = threshold[(y & 3) * 4 + (x & 3)];
+    return projection * 32 > (phase * 2 + 1) * length ? other : first;
+}
+
 static HRESULT rec_gif_write_frame(Rec *r, RECT dirty, int delay_cs)
 {
     int rw = dirty.right - dirty.left, rh = dirty.bottom - dirty.top;
     if (rw <= 0 || rh <= 0)
         return S_OK;
-    const uint32_t *src = r->gif_pending + (size_t)dirty.top * (size_t)r->out_w + (size_t)dirty.left;
-    if (rw != r->out_w) {
-        size_t need = (size_t)rw * (size_t)rh * 4;
-        if (need > r->gif_tile_cap) {
-            uint32_t *buf = mem_grow(r->gif_tile, need);
-            if (!buf)
-                return E_OUTOFMEMORY;
-            r->gif_tile = buf;
-            r->gif_tile_cap = need;
-        }
-        for (int j = 0; j < rh; j++)
-            memcpy(r->gif_tile + (size_t)j * (size_t)rw, src + (size_t)j * (size_t)r->out_w, (size_t)rw * 4);
-        src = r->gif_tile;
+    HRESULT hr;
+    if (!r->gif_map && FAILED(hr = rec_gif_palette(r)))
+        return hr;
+    size_t need = (size_t)rw * (size_t)rh;
+    if (need > r->gif_tile_cap) {
+        BYTE *buf = mem_grow(r->gif_tile, need);
+        if (!buf)
+            return E_OUTOFMEMORY;
+        r->gif_tile = buf;
+        r->gif_tile_cap = need;
     }
-
+    for (int j = 0; j < rh; j++) {
+        const uint32_t *src = r->gif_pending + (size_t)(dirty.top + j) * r->out_w + dirty.left;
+        BYTE *dest = r->gif_tile + (size_t)j * rw;
+        for (int i = 0; i < rw; i++)
+            dest[i] = gif_index(r, src[i], dirty.left + i, dirty.top + j);
+    }
     IWICBitmapFrameEncode *frame = NULL;
-    IWICBitmap *bmp = NULL;
-    IWICPalette *pal = NULL;
-    IWICFormatConverter *conv = NULL;
-    HRESULT hr = IWICBitmapEncoder_CreateNewFrame(r->genc, &frame, NULL);
+    hr = IWICBitmapEncoder_CreateNewFrame(r->genc, &frame, NULL);
     if (FAILED(hr))
         goto done;
     hr = IWICBitmapFrameEncode_Initialize(frame, NULL);
@@ -1102,38 +1250,15 @@ static HRESULT rec_gif_write_frame(Rec *r, RECT dirty, int delay_cs)
         }
         IWICMetadataQueryWriter_Release(mqw);
     }
-    UINT stride = (UINT)rw * 4;
-    hr = IWICImagingFactory_CreateBitmapFromMemory(r->wic, (UINT)rw, (UINT)rh, &k_wic_bgr32, stride,
-                                                   stride * (UINT)rh, (BYTE *)src, &bmp);
-    if (FAILED(hr))
-        goto done;
-    hr = IWICImagingFactory_CreatePalette(r->wic, &pal);
-    if (FAILED(hr))
-        goto done;
-    hr = IWICPalette_InitializeFromBitmap(pal, (IWICBitmapSource *)bmp, 256, FALSE);
-    if (FAILED(hr))
-        goto done;
-    hr = IWICImagingFactory_CreateFormatConverter(r->wic, &conv);
-    if (FAILED(hr))
-        goto done;
-    hr = IWICFormatConverter_Initialize(conv, (IWICBitmapSource *)bmp, &k_wic_idx8,
-                                        WICBitmapDitherTypeErrorDiffusion, pal, 0.0, WICBitmapPaletteTypeCustom);
-    if (FAILED(hr))
-        goto done;
     WICPixelFormatGUID pf = k_wic_idx8;
     hr = IWICBitmapFrameEncode_SetSize(frame, (UINT)rw, (UINT)rh);
     if (SUCCEEDED(hr))
         hr = IWICBitmapFrameEncode_SetPixelFormat(frame, &pf);
     if (SUCCEEDED(hr))
-        hr = IWICBitmapFrameEncode_SetPalette(frame, pal);
-    if (SUCCEEDED(hr))
-        hr = IWICBitmapFrameEncode_WriteSource(frame, (IWICBitmapSource *)conv, NULL);
+        hr = IWICBitmapFrameEncode_WritePixels(frame, (UINT)rh, (UINT)rw, (UINT)need, r->gif_tile);
     if (SUCCEEDED(hr))
         hr = IWICBitmapFrameEncode_Commit(frame);
 done:
-    if (conv) IWICFormatConverter_Release(conv);
-    if (pal) IWICPalette_Release(pal);
-    if (bmp) IWICBitmap_Release(bmp);
     if (frame) IWICBitmapFrameEncode_Release(frame);
     if (SUCCEEDED(hr))
         r->gif_written++;
@@ -1154,31 +1279,41 @@ static HRESULT rec_gif_flush(Rec *r, double end_ms)
     return rec_gif_write_frame(r, r->gif_dirty, delay_cs);
 }
 
-static HRESULT rec_gif_step(Rec *r, double elapsed_ms)
+/* GIF delays are at most 65535 centiseconds. Keep long still periods using
+ * one-pixel continuation frames, without retaining or scanning another screen. */
+static HRESULT rec_gif_hold(Rec *r, double elapsed_ms)
+{
+    while (r->gif_have_pending && elapsed_ms - r->gif_start_ms >= 600020.0) {
+        double split = r->gif_start_ms + 600000.0;
+        HRESULT hr = rec_gif_flush(r, split);
+        if (FAILED(hr))
+            return hr;
+        r->gif_dirty = (RECT){0, 0, 1, 1};
+        r->gif_start_ms = split;
+    }
+    return S_OK;
+}
+
+static HRESULT rec_gif_step(Rec *r, const uint32_t *pixels, double elapsed_ms)
 {
     size_t bytes = (size_t)r->out_w * (size_t)r->out_h * 4;
     if (!r->gif_have_pending) {
-        memcpy(r->gif_pending, r->work_bgra, bytes);
+        memcpy(r->gif_pending, pixels, bytes);
         r->gif_dirty = (RECT){0, 0, r->out_w, r->out_h};
         r->gif_start_ms = elapsed_ms;
         r->gif_have_pending = true;
         return S_OK;
     }
-    RECT dirty;
-    if (!bgra_diff(r->gif_pending, r->work_bgra, r->out_w, r->out_h, &dirty)) {
-        if (elapsed_ms - r->gif_start_ms >= 600000.0) {
-            HRESULT hr = rec_gif_flush(r, elapsed_ms);
-            if (FAILED(hr))
-                return hr;
-            r->gif_dirty = (RECT){0, 0, 1, 1};
-            r->gif_start_ms = elapsed_ms;
-        }
-        return S_OK;
-    }
-    HRESULT hr = rec_gif_flush(r, elapsed_ms);
+    HRESULT hr = rec_gif_hold(r, elapsed_ms);
     if (FAILED(hr))
         return hr;
-    memcpy(r->gif_pending, r->work_bgra, bytes);
+    RECT dirty;
+    if (!bgra_diff(r->gif_pending, pixels, r->out_w, r->out_h, &dirty))
+        return S_OK;
+    hr = rec_gif_flush(r, elapsed_ms);
+    if (FAILED(hr))
+        return hr;
+    memcpy(r->gif_pending, pixels, bytes);
     r->gif_dirty = dirty;
     r->gif_start_ms = elapsed_ms;
     return S_OK;
@@ -1186,7 +1321,9 @@ static HRESULT rec_gif_step(Rec *r, double elapsed_ms)
 
 static HRESULT rec_gif_finish(Rec *r, double end_ms)
 {
-    HRESULT hr = rec_gif_flush(r, end_ms);
+    HRESULT hr = rec_gif_hold(r, end_ms);
+    if (SUCCEEDED(hr))
+        hr = rec_gif_flush(r, end_ms);
     r->gif_have_pending = false;
     return hr;
 }
@@ -1351,8 +1488,15 @@ static void rec_audio_pump(Rec *r, double elapsed_ms, bool paused, bool muted)
 {
     if (!r->audio_on)
         return;
-    rec_aud_src_drain(&r->aud_sys, paused || muted);
-    rec_aud_src_drain(&r->aud_mic, paused || muted);
+    int lost = rec_aud_src_drain(&r->aud_sys, paused || muted) ? REC_AUD_SYS : 0;
+    if (rec_aud_src_drain(&r->aud_mic, paused || muted))
+        lost |= REC_AUD_MIC;
+    if (lost) {
+        r->lost_audio |= lost;
+        r->active_audio &= ~lost;
+        if (r->notify_wnd)
+            PostMessageW(r->notify_wnd, REC_WM_AUDIO_LOST, r->lost_audio, r->active_audio);
+    }
     if (paused)
         return;
     while ((double)(r->aud_written + REC_AUD_CHUNK) * 1000.0 / (double)REC_AUD_RATE <= elapsed_ms) {
@@ -1393,6 +1537,115 @@ static void rec_audio_pump(Rec *r, double elapsed_ms, bool paused, bool muted)
     }
 }
 
+static HRESULT rec_hdr_pixels(Rec *r, const D3D11_MAPPED_SUBRESOURCE *map, RecPixels *pixels)
+{
+    int w = (int)(r->crop.right - r->crop.left), h = (int)(r->crop.bottom - r->crop.top);
+    if (r->capture_format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+        if (r->masked) {
+            *pixels = screen_pixels(r, map->pData, (int)map->RowPitch);
+        } else {
+            if (!r->gdi.px && !img_create(&r->gdi, r->out_w, r->out_h))
+                return E_OUTOFMEMORY;
+            if (!rec_read_alternate(r))
+                return E_FAIL;
+            *pixels = (RecPixels){r->gdi.px, 1, r->out_w};
+        }
+        return S_OK;
+    }
+    if (!r->masked && !r->hdr_verified) {
+        ULONGLONG now = GetTickCount64();
+        if (r->hdr_gdi || !r->blank_checked || now - r->blank_checked >= 1000) {
+            r->blank_checked = now;
+            if (!r->hdr_gdi && !shot_hdr_blank(map->pData, map->RowPitch, w, h)) {
+                r->hdr_verified = true;
+            } else {
+                if (!r->gdi.px && !img_create(&r->gdi, r->out_w, r->out_h))
+                    return E_OUTOFMEMORY;
+                if (rec_read_alternate(r)) {
+                    /* Keep a genuinely black frame. Switch only when the alternate capture has color. */
+                    if (!r->hdr_gdi) {
+                        size_t n = (size_t)r->out_w * r->out_h;
+                        for (size_t i = 0; i < n; i++)
+                            if (r->gdi.px[i] & 0xffffffu) {
+                                r->hdr_gdi = true;
+                                break;
+                            }
+                    }
+                    if (r->hdr_gdi) {
+                        *pixels = (RecPixels){r->gdi.px, 1, r->out_w};
+                        return S_OK;
+                    }
+                }
+            }
+        }
+    }
+    if (!r->hdr_bgra)
+        r->hdr_bgra = mem_alloc((size_t)w * h * sizeof *r->hdr_bgra);
+    if (!r->hdr_bgra || !shot_scrgb_to_bgra(&r->transfer, r->hdr_bgra, w, map->pData, map->RowPitch, w, h, r->white))
+        return E_OUTOFMEMORY;
+    *pixels = screen_pixels(r, (const BYTE *)r->hdr_bgra, w * 4);
+    return S_OK;
+}
+
+/* The DIB is already writable. A staged DXGI frame can feed NV12 directly
+ * with its native pitch and orientation when no decoration is requested. */
+static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks, double now, double elapsed)
+{
+    bool gif = r->format == REC_FORMAT_GIF;
+    bool mapped = !r->gdi_mode;
+    D3D11_MAPPED_SUBRESOURCE map;
+    RecPixels pixels = {r->gdi.px, 1, r->out_w};
+    uint32_t *draw = r->gdi.px;
+    HRESULT hr = S_OK;
+    if (mapped) {
+        if (!r->staging_ready)
+            return S_FALSE;
+        hr = ID3D11DeviceContext_Map(r->ctx, (ID3D11Resource *)r->staging, 0, D3D11_MAP_READ, 0, &map);
+        if (FAILED(hr))
+            return hr;
+        if (r->white) {
+            hr = rec_hdr_pixels(r, &map, &pixels);
+            if (FAILED(hr)) {
+                ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)r->staging, 0);
+                return hr;
+            }
+        } else {
+            pixels = screen_pixels(r, map.pData, (int)map.RowPitch);
+        }
+        if (cursor->hCursor || clicks || (gif && (pixels.dx != 1 || pixels.dy != r->out_w))) {
+            if (!r->scratch)
+                r->scratch = mem_alloc((size_t)r->out_w * r->out_h * sizeof *r->scratch);
+            if (!r->scratch) {
+                ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)r->staging, 0);
+                return E_OUTOFMEMORY;
+            }
+            bgra_copy(r, pixels);
+            draw = r->scratch;
+            pixels = (RecPixels){draw, 1, r->out_w};
+        }
+    }
+    if (clicks)
+        rec_ripple_draw(r, draw, now);
+    if (cursor->hCursor)
+        rec_cursor_composite(r, draw, cursor);
+    if (!mapped) {
+        /* GDI refreshed its DIB this tick. Compare after pointer composition so
+         * a still cursor does not create a false change. GIF already caches BGRA. */
+        const uint32_t *previous = gif ? (r->gif_have_pending ? r->gif_pending : NULL)
+                                       : (r->gdi_previous_valid ? r->gdi_previous.px : NULL);
+        if (previous && rec_same_rgb(pixels.base, previous, (size_t)r->out_w * r->out_h))
+            return gif ? rec_gif_hold(r, elapsed) : S_OK;
+        r->gdi_previous_valid = r->gdi_previous.px != NULL;
+    }
+    if (gif)
+        hr = rec_gif_step(r, pixels.base, elapsed);
+    else
+        bgra_to_nv12(r, pixels);
+    if (mapped)
+        ID3D11DeviceContext_Unmap(r->ctx, (ID3D11Resource *)r->staging, 0);
+    return hr;
+}
+
 /* ---- lifecycle & session loop --------------------------------------------------- */
 
 static HRESULT rec_close(Rec *r)
@@ -1424,17 +1677,17 @@ static HRESULT rec_close(Rec *r)
     rec_aud_src_close(&r->aud_sys);
     rec_aud_src_close(&r->aud_mic);
     rec_release_display(r);
-    img_destroy(&r->gdi);
-    r->gdi_mode = false;
-    mem_free(r->clean_bgra);
-    mem_free(r->work_bgra);
+    mem_free(r->hdr_bgra);
+    mem_free(r->scratch);
     mem_free(r->gif_pending);
     mem_free(r->gif_tile);
+    mem_free(r->gif_map);
     mem_free(r->nv12);
-    r->clean_bgra = r->work_bgra = r->gif_pending = r->gif_tile = NULL;
+    r->scratch = r->gif_pending = NULL;
+    r->gif_tile = r->gif_map = NULL;
     r->gif_tile_cap = 0;
     r->nv12 = NULL;
-    rec_cursor_free(&r->cur);
+    img_destroy(&r->cur.image);
     if (r->mf_started && r->mf_shutdown) r->mf_shutdown();
     if (r->com_owned && r->co_uninit) r->co_uninit();
     if (r->mfreadwrite) FreeLibrary(r->mfreadwrite);
@@ -1449,7 +1702,7 @@ static HRESULT rec_open(Rec *r, const RecParams *p)
 {
     memset(r, 0, sizeof *r);
     r->format = p->format;
-    r->fps = r->format == REC_FORMAT_GIF ? CLAMPI(p->options.fps, 5, 50) : CLAMPI(p->options.fps, 5, 60);
+    r->fps = rec_fps_for_format(r->format, p->options.fps);
     r->ole32 = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     r->dxgi = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     r->d3d11 = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1509,11 +1762,6 @@ static HRESULT rec_open(Rec *r, const RecParams *p)
         return E_INVALIDARG;
 
     size_t npx = (size_t)r->out_w * (size_t)r->out_h;
-    r->clean_bgra = mem_alloc(npx * 4);
-    r->work_bgra = mem_alloc(npx * 4);
-    if (!r->clean_bgra || !r->work_bgra)
-        return E_OUTOFMEMORY;
-
     if (r->format == REC_FORMAT_GIF) {
         r->gif_pending = mem_alloc(npx * 4);
         if (!r->gif_pending)
@@ -1566,7 +1814,7 @@ static void rec_wait(HANDLE stop, HANDLE changed, HANDLE timer, double ms)
 }
 
 HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE changed, int max_ms,
-                        HWND notify_wnd, UINT msg_started, bool *out_audio_active,
+                        HWND notify_wnd, RecOutput *output,
                         unsigned *out_written, HRESULT *out_close_hr)
 {
     if (out_written) *out_written = 0;
@@ -1585,17 +1833,20 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         DeleteFileW(p->path);
         return E_ABORT;
     }
-    if (out_audio_active)
-        *out_audio_active = r.audio_on;
-    if (notify_wnd && msg_started)
-        PostMessageW(notify_wnd, msg_started, r.audio_on ? 1 : 0, 0);
+    /* An AAC writer can have just one of the two requested capture clients. */
+    r.active_audio = r.audio_on ? (r.aud_sys.cap ? REC_AUD_SYS : 0) | (r.aud_mic.cap ? REC_AUD_MIC : 0) : REC_AUD_OFF;
+    r.notify_wnd = notify_wnd;
+    if (notify_wnd)
+        PostMessageW(notify_wnd, REC_WM_STARTED, r.active_audio, 0);
 
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
     double start = now_ms(), paused_at = 0, paused_total = 0, retry_at = 0;
+    CURSORINFO previous_cursor = {sizeof previous_cursor};
+    bool previous_ripples = false;
     int last = -1;
     unsigned written = 0;
-    bool have = false, paused = false;
+    bool have = false, paused = false, last_masked = false;
     r.btn_l = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     r.btn_r = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
 
@@ -1635,12 +1886,20 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         bool got = false;
         hr = (r.gdi_mode || r.dupl) ? rec_grab(&r, have ? 0 : 100, &got) : DXGI_ERROR_ACCESS_LOST;
         if (hr == DXGI_ERROR_ACCESS_LOST) {
-            if (now_ms() >= retry_at) {
+            /* A new duplication can open successfully but immediately lose access
+             * on every AcquireNextFrame. Try DXGI once, then keep the GDI session. */
+            bool use_gdi = retry_at && r.dupl && !r.staging_ready;
+            if (use_gdi || now_ms() >= retry_at) {
                 retry_at = now_ms() + 250;
-                if (rec_reopen(&r) == E_ABORT) {
+                if (use_gdi)
+                    rec_log(L"Reopened DXGI still lost access; trying alternate capture", hr);
+                HRESULT reopened = rec_reopen(&r, use_gdi);
+                if (reopened == E_ABORT || (SUCCEEDED(reopened) && r.gdi_mode && last_masked)) {
                     hr = E_ABORT;
                     break;
                 }
+                if (SUCCEEDED(reopened))
+                    continue; /* wait for valid pixels from the new source */
             }
             if (!have) {
                 rec_wait(stop, changed, timer, 10.0);
@@ -1650,8 +1909,10 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         }
         if (FAILED(hr))
             break;
-        if (got)
+        if (got) {
             have = true;
+            last_masked = r.masked;
+        }
         if (!have) {
             rec_wait(stop, changed, timer, 10.0);
             continue;
@@ -1659,17 +1920,25 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         if (stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0)
             break;
 
-        /* Composite cursor & click ripples onto work_bgra while keeping clean_bgra untouched. */
-        memcpy(r.work_bgra, r.clean_bgra, (size_t)r.out_w * (size_t)r.out_h * 4);
         bool show_cur = !p->cursor || InterlockedCompareExchange((volatile LONG *)p->cursor, 0, 0) != 0;
-        rec_ripple_poll_and_draw(&r, p->click_fx && show_cur, now);
-        if (show_cur)
-            rec_cursor_composite(&r);
-
-        if (r.format == REC_FORMAT_GIF) {
-            hr = rec_gif_step(&r, elapsed);
-        } else {
-            bgra_to_nv12(&r, r.work_bgra);
+        CURSORINFO cursor = rec_cursor_sample(&r, show_cur);
+        bool cursor_changed = cursor.hCursor != previous_cursor.hCursor ||
+                              (cursor.hCursor && (cursor.ptScreenPos.x != previous_cursor.ptScreenPos.x ||
+                                                  cursor.ptScreenPos.y != previous_cursor.ptScreenPos.y));
+        bool ripples = p->click_fx && rec_ripple_update(&r, show_cur, now);
+        bool check_blank = r.white && r.capture_format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+                           !r.hdr_verified && !r.masked &&
+                           (r.hdr_gdi || GetTickCount64() - r.blank_checked >= 1000);
+        if (got || check_blank || cursor_changed || ripples || previous_ripples) {
+            hr = rec_prepare_pixels(&r, &cursor, ripples, now, elapsed);
+            if (hr == S_OK) {
+                previous_cursor = cursor;
+                previous_ripples = ripples;
+            }
+        } else if (r.format == REC_FORMAT_GIF) {
+            hr = rec_gif_hold(&r, elapsed);
+        }
+        if (SUCCEEDED(hr) && r.format != REC_FORMAT_GIF) {
             hr = rec_write_video(&r, (LONGLONG)frame * 10000000LL / r.fps);
             if (SUCCEEDED(hr))
                 written++;
@@ -1697,6 +1966,11 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
     if (FAILED(hr))
         rec_log(L"run", hr);
 
+    if (output) {
+        output->requested_audio = p->audio;
+        output->active_audio = r.active_audio;
+        output->lost_audio = r.lost_audio;
+    }
     HRESULT close_hr = rec_close(&r);
     if (out_written) *out_written = written;
     if (out_close_hr) *out_close_hr = close_hr;

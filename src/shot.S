@@ -124,6 +124,8 @@
 #define DUP_STAGE 24                    /* staging copy */
 #define DUP_GD 32                       /* GDev * */
 #define DUP_WHITE 40                    /* SDR white level for a linear scRGB frame, 0 for SDR */
+#define DUP_MASKED 46                   /* never replace an OS-masked frame with another source */
+#define DUP_NOT_HDR 45                  /* output enumeration already identified an SDR monitor */
 #define DUP_BYTES 48
 /* MonList: the monitors of one capture */
 #define ML_H 0                          /* HMONITOR[16] */
@@ -318,20 +320,19 @@ SFUNC gpu_build
         COM V_Output_GetDesc
         test eax, eax
         js .Lgb_release_output
-        /* The desktop must be attached and in its unrotated orientation. */
         cmp dword ptr [rsp + GB_D + OD_ATTACHED], 0
         je .Lgb_release_output
-        mov eax, dword ptr [rsp + GB_D + OD_ROTATION]
-        cmp eax, K_ROTATION_IDENTITY
-        je .Lgb_rot_ok
-        cmp eax, K_ROTATION_UNSPECIFIED
-        jne .Lgb_release_output
-.Lgb_rot_ok:
         mov rcx, qword ptr [rsp + GB_O]
         lea rdx, [rsp + GB_D + OD_NAME]
         call shot_output_mode
-        cmp eax, SHOT_COLOR_GDI         /* SDR advanced color retains the #36 GDI fallback */
+        cmp eax, SHOT_COLOR_GDI
         je .Lgb_release_output
+        cmp dword ptr [rsp + GB_D + OD_ROTATION], K_ROTATION_IDENTITY
+        jbe .Lgb_rot_ok
+        cmp eax, SHOT_COLOR_HDR
+        jne .Lgb_release_output
+        mov eax, SHOT_COLOR_HDR_ROTATED /* WGC already presents desktop orientation */
+.Lgb_rot_ok:
         mov dword ptr [rsp + GB_MODE], eax
         test r13d, r13d
         jns .Lgb_have_dev
@@ -616,6 +617,43 @@ FUNC gpu_display_changed
 1:      ret
 ENDF
 
+/* bool shot_has_hdr(const RECT *area): coordinates are on the virtual desktop. */
+FUNC shot_has_hdr
+        ENDPROLOG
+        cmp byte ptr [rip + g_shot + G_ENABLED], 0
+        je .Lhdr_no
+        mov rax, qword ptr [rip + g_shot + G_ST]
+        test rax, rax
+        jz .Lhdr_no
+        mov r8d, dword ptr [rax + GS_NOUT]
+        lea rdx, [rax + GS_OUT]
+.Lhdr_next:
+        dec r8d
+        js .Lhdr_no
+        cmp dword ptr [rdx + GO_MODE], SHOT_COLOR_HDR
+        jb 1f
+        mov eax, dword ptr [rcx + RC_L]
+        cmp eax, dword ptr [rdx + GO_RC + RC_R]
+        jge 1f
+        mov eax, dword ptr [rcx + RC_R]
+        cmp eax, dword ptr [rdx + GO_RC + RC_L]
+        jle 1f
+        mov eax, dword ptr [rcx + RC_T]
+        cmp eax, dword ptr [rdx + GO_RC + RC_B]
+        jge 1f
+        mov eax, dword ptr [rcx + RC_B]
+        cmp eax, dword ptr [rdx + GO_RC + RC_T]
+        jg .Lhdr_yes
+1:      add rdx, GO_BYTES
+        jmp .Lhdr_next
+.Lhdr_no:
+        xor eax, eax
+        ret
+.Lhdr_yes:
+        mov eax, 1
+        ret
+ENDF
+
 /* bool gpu_enabled(void) */
 FUNC gpu_enabled
         ENDPROLOG
@@ -860,6 +898,7 @@ SFUNC gdi_tile
         mov rbx, rcx
         mov rsi, rdx
         mov rdi, r8
+        mov dword ptr [rsp + 72], r9d
         mov r12d, dword ptr [rcx + TILE_RC + RC_R]
         sub r12d, dword ptr [rcx + TILE_RC + RC_L]      /* w */
         mov r13d, dword ptr [rcx + TILE_RC + RC_B]
@@ -870,6 +909,16 @@ SFUNC gdi_tile
         call img_create
         test al, al
         jz .Lgt_ret
+        cmp byte ptr [rip + g_shot + G_ENABLED], 0
+        je .Lgt_gdi                     /* explicit --gdi */
+        cmp dword ptr [rsp + 72], 0
+        jne .Lgt_gdi                    /* known SDR output */
+        lea rcx, [rbx + TILE_GDI]
+        mov rdx, rdi
+        call shot_wgc_snapshot          /* only if this unserved output is active HDR */
+        test al, al
+        jnz .Lgt_bits
+.Lgt_gdi:
         mov rax, qword ptr [rsi]
         test rax, rax
         jnz 1f
@@ -892,6 +941,7 @@ SFUNC gdi_tile
         API BitBlt
         test eax, eax
         jz .Lgt_failed
+.Lgt_bits:
         mov rax, qword ptr [rbx + TILE_GDI + IMG_PX]
         mov qword ptr [rbx + TILE_BITS], rax
         shl r12d, 2
@@ -1194,7 +1244,7 @@ SFUNC adopt_frames
         PUSHREG rsi
         PUSHREG rdi
         PUSHREG r12
-        ALLOC 40
+        ALLOC 56
         ENDPROLOG
         mov rbx, rcx
         mov rsi, rdx
@@ -1223,6 +1273,11 @@ SFUNC adopt_frames
         mov rdx, qword ptr [rdx + GD_CTX]
         mov r8, rax
         mov r9d, dword ptr [rsi + DUP_WHITE]
+        mov rax, qword ptr [rbx + SHOT_VX]
+        mov qword ptr [rsp + 32], rax
+        movzx eax, byte ptr [rsi + DUP_MASKED]
+        xor eax, 1                      /* either duplication interface can return an empty HDR frame */
+        mov qword ptr [rsp + 40], rax
         call shot_hdr_map
         test al, al
         jz .Laf_hdr_gap
@@ -1255,7 +1310,7 @@ SFUNC adopt_frames
         add r12, TILE_BYTES
         jmp .Laf_loop
 .Laf_ret:
-        add rsp, 40
+        add rsp, 56
         pop r12
         pop rdi
         pop rsi
@@ -1551,6 +1606,8 @@ SFUNC take
         call find_output
         test rax, rax
         jz .Ltk_dup_next
+        cmp dword ptr [rax + GO_MODE], SHOT_COLOR_HDR_ROTATED
+        je .Ltk_dup_next
         movsxd rbp, dword ptr [rax + GO_DEV]
         shl rbp, 4
         add rbp, qword ptr [rip + g_shot + G_ST]        /* gd = &G.st->dev[o->dev] */
@@ -1566,6 +1623,7 @@ SFUNC take
         mov dword ptr [rsi + DUP_WHITE], eax
         jmp .Ltk_dup_ok
 .Ltk_dup_sdr:
+        mov byte ptr [rsi + DUP_NOT_HDR], 1
         lea r8, [rsi + DUP_DUP]
         COM V_Output1_DuplicateOutput
         test eax, eax
@@ -1657,7 +1715,10 @@ SFUNC take
         or byte ptr [rsp + TK_REBUILD], al
         jmp .Ltk_acquired
 .Ltk_got:
-        cmp qword ptr [rsp + TK_FI + FI_LASTPRESENT], 0
+        cmp dword ptr [rsp + TK_FI + 24], 0   /* ProtectedContentMaskedOut */
+        je 1f
+        mov byte ptr [rsi + DUP_MASKED], 1
+1:      cmp qword ptr [rsp + TK_FI + FI_LASTPRESENT], 0
         jne .Ltk_keep
         mov rcx, qword ptr [rsp + TK_RES]       /* pointer-only or the empty first frame */
         COM V_Release
@@ -1679,10 +1740,26 @@ SFUNC take
         COM V_QueryInterface
         test eax, eax
         js .Ltk_no_tex
+        cmp dword ptr [rsi + DUP_WHITE], 0
+        je .Ltk_sdr_frame
+        mov rcx, qword ptr [rsi + DUP_TEX]
+        lea rdx, [rsp + TK_FI]          /* the acquired frame info is no longer needed */
+        COM V_Texture2D_GetDesc
+        cmp dword ptr [rsp + TK_FI + TD_FORMAT], K_FORMAT_FP16
+        je .Ltk_frame_next
+        cmp byte ptr [rsi + DUP_MASKED], 0
+        je .Ltk_bad_hdr_format
+        cmp dword ptr [rsp + TK_FI + TD_FORMAT], K_FORMAT_BGRA
+        jne .Ltk_bad_hdr_format
+        mov dword ptr [rsi + DUP_WHITE], 0  /* stage only the OS-masked BGRA surface */
+        jmp .Ltk_frame_next
+.Ltk_bad_hdr_format:
+        mov rcx, qword ptr [rsi + DUP_TEX]
+        COM V_Release
+        jmp .Ltk_no_tex                 /* even a deferred screenshot must fill this tile */
+.Ltk_sdr_frame:
         test r14, r14
         jz .Ltk_frame_next
-        cmp dword ptr [rsi + DUP_WHITE], 0
-        jne .Ltk_frame_next             /* the float frame first needs conversion to sRGB */
         mov rcx, r15                    /* the caller's GPU copy for display */
         mov edx, edi
         mov rax, qword ptr [rsi + DUP_GD]
@@ -1726,6 +1803,8 @@ SFUNC take
 .Ltk_gdi:
         cmp edi, dword ptr [rsp + TK_ML + ML_N]
         jge .Ltk_gdi_done
+        cmp byte ptr [rsi + DUP_MASKED], 0
+        jne 3f                          /* a failed masked tile remains unavailable */
         cmp qword ptr [rsi + DUP_STAGE], 0
         jne 3f
         cmp qword ptr [rsi + DUP_TEX], 0
@@ -1755,6 +1834,7 @@ SFUNC take
 .Ltk_gdi_take:
         mov rcx, rbp
         lea rdx, [rsp + TK_SCR]
+        movzx r9d, byte ptr [rsi + DUP_NOT_HDR]
         call gdi_tile
 3:      inc edi
         add rsi, DUP_BYTES
@@ -2202,35 +2282,13 @@ FUNC shot_pick_grab
         or rcx, rdx
         call dpi_scale_at
         movss dword ptr [rbx + SHOT_TILE + TILE_SCALE], xmm0
-        xor ecx, ecx
-        API GetDC
-        mov rdi, rax
-        test rax, rax
-        jz .Lspg_false
-        mov rcx, qword ptr [rbx + SHOT_TILE + TILE_GDI + IMG_DC]
-        xor edx, edx
-        xor r8d, r8d
-        mov r9d, PICK_W
-        mov qword ptr [rsp + 32], PICK_H
-        mov qword ptr [rsp + 40], rdi
-        mov eax, dword ptr [rbx + SHOT_TILE + TILE_RC + RC_L]
-        add eax, dword ptr [rbx + SHOT_VX]
-        cdqe
-        mov qword ptr [rsp + 48], rax
-        mov eax, dword ptr [rbx + SHOT_TILE + TILE_RC + RC_T]
-        add eax, dword ptr [rbx + SHOT_VY]
-        cdqe
-        mov qword ptr [rsp + 56], rax
-        mov qword ptr [rsp + 64], K_SRCCOPY
-        API BitBlt
-        mov esi, eax
-        API GdiFlush
-        xor ecx, ecx
-        mov rdx, rdi
-        API ReleaseDC
-        test esi, esi
-        jz .Lspg_false
-        mov eax, 1
+        lea rcx, [rbx + SHOT_TILE + TILE_GDI]
+        mov edx, dword ptr [rbx + SHOT_TILE + TILE_RC + RC_L]
+        add edx, dword ptr [rbx + SHOT_VX]
+        mov r8d, dword ptr [rbx + SHOT_TILE + TILE_RC + RC_T]
+        add r8d, dword ptr [rbx + SHOT_VY]
+        mov r9d, K_SRCCOPY
+        call shot_grab_live
         jmp .Lspg_ret
 .Lspg_false:
         xor eax, eax

@@ -35,7 +35,7 @@ static DISPLAYCONFIG_PATH_INFO *active_paths(UINT32 *count)
     return NULL;
 }
 
-static int display_color(const WCHAR *name, UINT *white)
+static int display_color(const WCHAR *name, UINT *white, bool confirmed_hdr)
 {
     if (white)
         *white = 0;
@@ -72,9 +72,12 @@ static int display_color(const WCHAR *name, UINT *white)
                 mode = SHOT_COLOR_HDR;
             else if (c2.mode == 1 && mode == SHOT_COLOR_SDR)
                 mode = SHOT_COLOR_GDI;
-        } else if (mode == SHOT_COLOR_SDR && DisplayConfigGetDeviceInfo(&c.header) == ERROR_SUCCESS &&
-                   c.advancedColorEnabled) {
-            mode = SHOT_COLOR_GDI;
+        } else if (mode == SHOT_COLOR_SDR) {
+            LONG legacy = DisplayConfigGetDeviceInfo(&c.header);
+            if (confirmed_hdr && (legacy != ERROR_SUCCESS || c.advancedColorEnabled))
+                mode = SHOT_COLOR_HDR; /* Output6 reported PQ and this OS lacks INFO_2. */
+            else if (legacy == ERROR_SUCCESS && c.advancedColorEnabled)
+                mode = SHOT_COLOR_GDI;
         }
     }
     mem_free(paths);
@@ -94,29 +97,52 @@ int shot_output_mode(IDXGIOutput *out, const WCHAR *device)
         if (SUCCEEDED(hr) && desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
             return SHOT_COLOR_HDR;
     }
-    return display_color(device, NULL);
+    return display_color(device, NULL, false);
+}
+
+UINT shot_sdr_white(const WCHAR *name)
+{
+    UINT white;
+    display_color(name, &white, false);
+    return white;
+}
+
+UINT shot_active_hdr_white(const WCHAR *name, bool confirmed_hdr)
+{
+    return display_color(name, NULL, confirmed_hdr) == SHOT_COLOR_HDR ? shot_sdr_white(name) : 0;
+}
+
+static bool hdr_dup_float(IDXGIOutputDuplication **dup)
+{
+    if (!*dup)
+        return false;
+    DXGI_OUTDUPL_DESC desc;
+    IDXGIOutputDuplication_GetDesc(*dup, &desc);
+    if (desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+        return true;
+    IDXGIOutputDuplication_Release(*dup);
+    *dup = NULL;
+    return false;
 }
 
 UINT shot_hdr_duplicate(IDXGIOutput1 *out, ID3D11Device *device, const WCHAR *name, IDXGIOutputDuplication **dup)
 {
     static const GUID iid = {0x80a07424, 0xab52, 0x42eb, {0x83, 0x3c, 0x0c, 0x42, 0xfd, 0x28, 0x2d, 0x98}};
     static const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM};
-    UINT white = 0;
+    UINT white = shot_sdr_white(name);
     *dup = NULL;
-    display_color(name, &white);
+    if (!white)
+        return 0;
     IDXGIOutput5 *out5 = NULL;
-    if (!white || FAILED(IDXGIOutput1_QueryInterface(out, &iid, (void **)&out5)))
-        return 0;
-    HRESULT hr = IDXGIOutput5_DuplicateOutput1(out5, (IUnknown *)device, 0, COUNTOF(formats), formats, dup);
-    IDXGIOutput5_Release(out5);
-    if (FAILED(hr) || !*dup)
-        return 0;
-    DXGI_OUTDUPL_DESC desc;
-    IDXGIOutputDuplication_GetDesc(*dup, &desc);
-    if (desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+    if (SUCCEEDED(IDXGIOutput1_QueryInterface(out, &iid, (void **)&out5))) {
+        HRESULT hr = IDXGIOutput5_DuplicateOutput1(out5, (IUnknown *)device, 0, COUNTOF(formats), formats, dup);
+        IDXGIOutput5_Release(out5);
+        if (SUCCEEDED(hr) && hdr_dup_float(dup))
+            return white;
+    }
+    /* Some HDR drivers expose scRGB only through the original interface. */
+    if (SUCCEEDED(IDXGIOutput1_DuplicateOutput(out, (IUnknown *)device, dup)) && hdr_dup_float(dup))
         return white;
-    IDXGIOutputDuplication_Release(*dup);
-    *dup = NULL;
     return 0;
 }
 
@@ -150,22 +176,32 @@ static float positive_half(unsigned bits)
     return single.value;
 }
 
-bool shot_scrgb_to_bgra(uint32_t *dst, int stride, const void *src, UINT pitch, int w, int h, UINT white)
+struct HdrTransfer {
+    UINT white;
+    uint8_t codes[1u << 16];
+};
+
+bool shot_scrgb_to_bgra(HdrTransfer **table, uint32_t *dst, int stride, const void *src,
+                        UINT pitch, int w, int h, UINT white)
 {
     if (!dst || !src || w <= 0 || h <= 0 || stride < w || (pitch & 1u) || pitch / 8 < (UINT)w || !white)
         return false;
-    /* The heap is zeroed: negatives and NaNs become black. Anything brighter
-     * than the display's SDR white saturates in the SDR screenshot. */
-    uint8_t *codes = mem_alloc(1u << 16);
-    if (!codes)
+    if (!*table)
+        *table = mem_alloc(sizeof **table);
+    if (!*table)
         return false;
-    unsigned sample = 0;
-    for (unsigned code = 0; code < 255; code++) {
-        float limit = srgb_boundary(code) * (white / 1000.f);
-        while (sample < 0x7c00 && positive_half(sample) < limit)
-            codes[sample++] = (uint8_t)code;
+    uint8_t *codes = (*table)->codes;
+    if ((*table)->white != white) {
+        /* Negatives and NaNs stay zero. Rebuild all positive codes including infinity. */
+        unsigned sample = 0;
+        for (unsigned code = 0; code < 255; code++) {
+            float limit = srgb_boundary(code) * (white / 1000.f);
+            while (sample < 0x7c00 && positive_half(sample) < limit)
+                codes[sample++] = (uint8_t)code;
+        }
+        memset(codes + sample, 255, 0x7c01 - sample);
+        (*table)->white = white;
     }
-    memset(codes + sample, 255, 0x7c01 - sample); /* includes positive infinity */
     const uint8_t *row = src;
     for (int y = 0; y < h; y++, row += pitch, dst += stride) {
         const uint16_t *rgba = (const uint16_t *)row;
@@ -173,19 +209,69 @@ bool shot_scrgb_to_bgra(uint32_t *dst, int stride, const void *src, UINT pitch, 
             dst[x] = 0xff000000u | ((uint32_t)codes[rgba[0]] << 16) | ((uint32_t)codes[rgba[1]] << 8) |
                      codes[rgba[2]];
     }
-    mem_free(codes);
     return true;
 }
 
-bool shot_hdr_map(Tile *tile, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, UINT white)
+/* A driver can return a successful FP16 readback with every bit zero, even
+ * alpha. Ordinary black with an opaque alpha is valid scRGB. */
+bool shot_hdr_blank(const void *src, UINT pitch, int w, int h)
+{
+    const BYTE *row = src;
+    for (int y = 0; y < h; y++, row += pitch) {
+        const uint64_t *px = (const uint64_t *)row;
+        for (int x = 0; x < w; x++)
+            if (px[x])
+                return false;
+    }
+    return true;
+}
+
+bool shot_gdi_read(Img *img, int x, int y, DWORD operation)
+{
+    HDC screen = GetDC(NULL);
+    bool ok = screen && BitBlt(img->dc, 0, 0, img->w, img->h, screen, x, y, operation);
+    if (screen)
+        ReleaseDC(NULL, screen);
+    if (ok)
+        GdiFlush();
+    return ok;
+}
+
+bool shot_grab_live(Img *img, int x, int y, DWORD operation)
+{
+    RECT area = {x, y, x + img->w, y + img->h};
+    if (shot_has_hdr(&area)) {
+        Shot shot;
+        bool ok = shot_take_in(&shot, &area);
+        OffsetRect(&area, -shot.vx, -shot.vy);
+        if (ok && (!shot.gaps || shot_region_ready(&shot, area))) {
+            shot_copy(&shot, area, img->px, img->w);
+            shot_free(&shot);
+            return true;
+        }
+        shot_free(&shot);
+        return false; /* each requested HDR tile already exhausted its permitted fallbacks */
+    }
+    return shot_gdi_read(img, x, y, operation);
+}
+
+bool shot_hdr_map(Tile *tile, ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, UINT white, POINT origin, bool check_blank)
 {
     int w = tile->rc.right - tile->rc.left, h = tile->rc.bottom - tile->rc.top;
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)tex, 0, D3D11_MAP_READ, 0, &mapped)))
         return false;
-    bool ok = img_create(&tile->gdi, w, h) &&
-              shot_scrgb_to_bgra(tile->gdi.px, w, mapped.pData, mapped.RowPitch, w, h, white);
+    bool blank = check_blank && shot_hdr_blank(mapped.pData, mapped.RowPitch, w, h);
+    bool ok = img_create(&tile->gdi, w, h);
+    if (ok && !blank) {
+        HdrTransfer *table = NULL;
+        ok = shot_scrgb_to_bgra(&table, tile->gdi.px, w, mapped.pData, mapped.RowPitch, w, h, white);
+        mem_free(table);
+    }
     ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)tex, 0);
+    RECT area = {origin.x + tile->rc.left, origin.y + tile->rc.top, origin.x + tile->rc.right, origin.y + tile->rc.bottom};
+    if (ok && blank)
+        ok = shot_wgc_snapshot(&tile->gdi, &area) || shot_gdi_read(&tile->gdi, area.left, area.top, SRCCOPY);
     if (!ok) {
         img_destroy(&tile->gdi);
         return false;

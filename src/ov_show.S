@@ -3165,6 +3165,7 @@ FUNC on_button
         jne .Lob_refresh
         add rsp, 32
         pop rbx
+        mov ecx, LEAVE_CLOSE
         jmp ov_leave                    /* the user leaves, which may ask first (main.c) */
 .Lob_finish:
         add rsp, 32

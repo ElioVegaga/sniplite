@@ -6,6 +6,11 @@
 /* Eight editable annotation colors, in the original toolbar order. */
 #define OV_DEFAULT_COLORS 0xE53935, 0xFB8C00, 0xFDD835, 0x43A047, 0x1E88E5, 0x8E24AA, 0x000000, 0xFFFFFF
 
+/* Exit sources shared by the assembly overlay and the confirmation dialog. */
+#define LEAVE_ESC    1
+#define LEAVE_RIGHT  2
+#define LEAVE_CLOSE  3
+
 /* constants */
 #define BAND_H                       64
 #define MAG_COLS                     25
