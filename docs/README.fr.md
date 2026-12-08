@@ -65,8 +65,9 @@ La version portable standard est `sniplite_<version>_portable_x64.exe`. Pour la 
 | **Ctrl+Shift+C** | Copier le texte de la sélection |
 | **Ctrl+L** | Capture défilante : la page défile seule, cliquez sur le texte d'état pour suspendre |
 | **Ctrl+R** | Saisir la position et la taille de la sélection, ou choisir un préréglage |
-| **Ctrl+Shift+R** | Enregistrer la sélection en vidéo MP4 ; cliquez sur le bouton d'arrêt ou appuyez sur Esc pour terminer |
-| **Bouton pause** | Met l'enregistrement en pause ou le reprend ; le temps en pause n'est pas dans la vidéo |
+| **Ctrl+Shift+G** | Ouvrir la barre d'enregistrement en mode GIF animé |
+| **Ctrl+Shift+R** | Ouvrir la barre d'enregistrement (MP4, WMV ou GIF) ; Entrée démarre, Esc annule |
+| **Ctrl+Shift+P** | Suspendre ou reprendre l'enregistrement ; le temps en pause n'est pas dans la vidéo |
 | **Shift+F10** | Ouvrir les autres actions après avoir sélectionné une zone |
 | **Tab / Shift+Tab** | Après la sélection, déplacer le focus entre les boutons. Entrée ou Espace active le bouton sélectionné. |
 | **Esc** | Annuler la capture |
@@ -127,9 +128,9 @@ Cliquez sur le crayon de la barre de capture défilante pour retoucher l'image a
 
 **Comment enregistrer l'écran ?**
 
-Dans les préférences d’enregistrement, choisissez MP4 (H.264) ou WMV (WMV9) pour le prochain enregistrement.
+Dans les préférences d’enregistrement, choisissez MP4 (H.264), WMV (WMV9) ou GIF pour le bouton d’enregistrement principal (Ctrl+Shift+R), ou utilisez directement le bouton GIF (Ctrl+Shift+G) de la barre d’outils pour enregistrer un GIF animé. Le choix s’applique au prochain enregistrement.
 
-Sélectionnez la zone et appuyez sur Ctrl+Shift+R : une petite barre apparaît avec le temps écoulé, un bouton de pause et un bouton d'arrêt ; cliquez sur l'arrêt ou appuyez sur Esc pour terminer, et le fichier vidéo est enregistré et une notification s’affiche. Dans **Préférences → Enregistrement → Dossier des enregistrements**, vous pouvez choisir un dossier distinct. Laissez ce champ vide pour utiliser le dossier d’enregistrement par défaut. Cliquez sur pause (ou appuyez sur Espace quand la barre a le focus) pour mettre en pause, et le temps de pause n'est pas dans la vidéo ; le pointeur de la souris est enregistré aussi. L'enregistrement utilise la carte graphique (duplication de bureau DXGI et Media Foundation), nécessite Windows 10 ou 11 et couvre un seul écran à la fois ; les contenus protégés par le matériel (certains lecteurs, vidéos DRM) apparaissent en noir. La barre d'enregistrement n'apparaît pas dans la vidéo.
+Sélectionnez une zone et appuyez sur Ctrl+Shift+R (ou Ctrl+Shift+G pour GIF) : un cadre redimensionnable et une barre de réglages rapides s'affichent pour choisir le format (MP4 / WMV / GIF), les FPS, l'audio MP4 (Muet / Système / Micro / Les deux), le curseur, le surlignage des clics et un compte à rebours de 3 s. Appuyez sur Entrée ou cliquez sur Démarrer (le compte à rebours est cliquable pour passer). Pendant l'enregistrement, la barre déplaçable affiche la durée, le format et la taille en direct, avec des boutons pour basculer le curseur, couper le son, suspendre (`Ctrl+Shift+P`), supprimer ou arrêter. Dans **Préférences → Enregistrement → Dossier des enregistrements**, vous pouvez choisir un dossier distinct. L'enregistrement privilégie DXGI Desktop Duplication (avec repli GDI) et Media Foundation (H.264/AAC MP4 ou WMV9) ou un encodeur GIF WIC incrémental, requiert Windows 10/11 et couvre un écran à la fois ; les contenus protégés (DRM) apparaissent en noir. L'interface d'enregistrement n'apparaît jamais dans la capture.
 
 **Où sont enregistrées les captures ?**
 

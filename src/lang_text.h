@@ -791,6 +791,8 @@ X(SC_LONG, "长截图", "長截圖", "Scrolling capture", "スクロールキャ
   "Captura con desplazamiento")
 X(SC_REC, "录屏", "螢幕錄影", "Screen recording", "画面録画", "화면 녹화", "Enregistrement d'écran",
   "Bildschirmaufnahme", "Grabar pantalla")
+X(SC_GIF, "录制 GIF", "錄製 GIF", "Record GIF", "GIF 録画", "GIF 녹화", "Enregistrer en GIF",
+  "GIF aufnehmen", "Grabar GIF")
 X(SC_CANCEL, "退出", "取消", "Cancel", "キャンセル", "취소", "Quitter", "Abbrechen", "Cancelar")
 X(SC_UNDO, "撤销", "復原", "Undo", "元に戻す", "실행 취소", "Annuler", "Rückgängig", "Deshacer")
 X(SC_PIN_CLIP,
@@ -990,6 +992,8 @@ X(TIP_BACK, "置于底层", "移到最下層", "Send to back", "最背面へ移�
   "In den Hintergrund", "Enviar al fondo")
 X(TIP_REC, "录屏  Ctrl+Shift+R", "螢幕錄影  Ctrl+Shift+R", "Record  Ctrl+Shift+R", "画面録画  Ctrl+Shift+R", "화면 녹화  Ctrl+Shift+R",
   "Enregistrer l'écran  Ctrl+Shift+R", "Bildschirm aufnehmen  Ctrl+Shift+R", "Grabar pantalla  Ctrl+Shift+R")
+X(TIP_GIF, "录制 GIF  Ctrl+Shift+G", "錄製 GIF  Ctrl+Shift+G", "Record GIF  Ctrl+Shift+G", "GIF 録画  Ctrl+Shift+G", "GIF 녹화  Ctrl+Shift+G",
+  "Enregistrer en GIF  Ctrl+Shift+G", "GIF aufnehmen  Ctrl+Shift+G", "Grabar GIF  Ctrl+Shift+G")
 /* the three sizes */
 X(TIP_SIZE0, "细  (滚轮调节)", "細  (滾輪調整)", "Thin  (wheel to change)", "細い  (ホイールで調整)",
   "가늘게  (휠로 조절)", "Fin  (molette pour changer)", "Dünn  (Mausrad zum Ändern)", "Fino  (rueda para cambiar)")
@@ -1039,6 +1043,31 @@ X(REC_TRAY_RESUME, "继续录屏", "繼續錄影", "Resume recording", "録画�
   "Reprendre l’enregistrement", "Aufnahme fortsetzen", "Reanudar la grabación")
 X(REC_TRAY_END, "结束录屏", "結束錄影", "Stop recording", "録画を終了", "녹화 종료",
   "Arrêter l’enregistrement", "Aufnahme beenden", "Finalizar la grabación")
+X(REC_START, "开始录制  Enter", "開始錄影  Enter", "Start  Enter", "録画開始  Enter", "녹화 시작  Enter",
+  "Démarrer  Entrée", "Starten  Eingabe", "Iniciar  Intro")
+X(REC_CANCEL, "取消  Esc", "取消  Esc", "Cancel  Esc", "キャンセル  Esc", "취소  Esc", "Annuler  Échap",
+  "Abbrechen  Esc", "Cancelar  Esc")
+X(REC_STOP, "停止录制", "停止錄影", "Stop recording", "録画を停止", "녹화 중지", "Arrêter l'enregistrement",
+  "Aufnahme stoppen", "Detener grabación")
+X(REC_PAUSE, "暂停  Ctrl+Shift+P", "暫停  Ctrl+Shift+P", "Pause  Ctrl+Shift+P", "一時停止  Ctrl+Shift+P",
+  "일시 정지  Ctrl+Shift+P", "Pause  Ctrl+Shift+P", "Pause  Ctrl+Shift+P", "Pausar  Ctrl+Shift+P")
+X(REC_RESUME, "继续  Ctrl+Shift+P", "繼續  Ctrl+Shift+P", "Resume  Ctrl+Shift+P", "再開  Ctrl+Shift+P",
+  "재개  Ctrl+Shift+P", "Reprendre  Ctrl+Shift+P", "Fortsetzen  Ctrl+Shift+P", "Reanudar  Ctrl+Shift+P")
+X(REC_DISCARD, "放弃录制", "放棄錄影", "Discard recording", "録画を破棄", "녹화 버리기",
+  "Supprimer l'enregistrement", "Aufnahme verwerfen", "Descartar grabación")
+X(REC_CURSOR, "录制鼠标", "錄製游標", "Record cursor", "カーソルを録画", "커서 녹화", "Capturer le curseur",
+  "Cursor aufnehmen", "Grabar cursor")
+X(REC_CLICK_FX, "点击高亮", "點擊高亮", "Click highlight", "クリック強調", "클릭 강조", "Surligner les clics",
+  "Klick hervorheben", "Resaltar clics")
+X(REC_COUNTDOWN, "倒计时", "倒數計時", "Countdown", "カウントダウン", "카운트다운", "Compte à rebours",
+  "Countdown", "Cuenta atrás")
+X(REC_AUD_OFF, "无声", "無聲", "Off", "無音", "끔", "Muet", "Aus", "Sin audio")
+X(REC_AUD_SYS, "系统音", "系統音", "System", "システム", "시스템", "Système", "System", "Sistema")
+X(REC_AUD_MIC, "麦克风", "麥克風", "Mic", "マイク", "마이크", "Micro", "Mikro", "Micro")
+X(REC_AUD_BOTH, "全部", "全部", "Both", "両方", "모두", "Les deux", "Beide", "Ambos")
+X(REC_MUTE, "静音", "靜音", "Mute", "ミュート", "음소거", "Couper le son", "Stummschalten", "Silenciar")
+X(REC_UNMUTE, "取消静音", "取消靜音", "Unmute", "ミュート解除", "음소거 해제", "Réactiver le son",
+  "Ton einschalten", "Activar audio")
 
 /* ---- pins (pin.c) ---- */
 X(PIN_OPACITY, "不透明度 %d%%", "不透明度 %d%%", "Opacity %d%%", "不透明度 %d%%", "불투명도 %d%%", "Opacité %d%%",

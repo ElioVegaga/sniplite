@@ -65,8 +65,9 @@ The standard portable is `sniplite_<version>_portable_x64.exe`. For offline text
 | **Ctrl+Shift+C** | Copy the text of the selection |
 | **Ctrl+L** | Long screenshot: scrolls automatically, click the status text to pause |
 | **Ctrl+R** | Type in the selection's position and size, or pick a preset |
-| **Ctrl+Shift+R** | Record the selection as an MP4 video; click the stop button or press Esc to finish |
-| **Pause button** | Pause or resume the recording; the paused time is left out of the video |
+| **Ctrl+Shift+G** | Open the recording bar in animated GIF mode |
+| **Ctrl+Shift+R** | Open the recording bar (MP4, WMV, or GIF); Enter starts and Esc cancels before starting |
+| **Ctrl+Shift+P** | Pause or resume while recording; the paused time is left out of the video |
 | **Shift+F10** | Open More actions after selecting a region |
 | **Tab / Shift+Tab** | Move between the toolbar buttons after selecting a region. Enter or Space activates the focused button. |
 | **Esc** | Cancel the capture |
@@ -125,9 +126,9 @@ Click the pencil on the long screenshot bar to edit the stitched image. Use the 
 
 **How do I record the screen?**
 
-In Settings → Recording, choose MP4 (H.264) or WMV (WMV9). The choice applies to the next recording.
+In Settings → Recording, choose MP4 (H.264), WMV (WMV9), or GIF for the main record button (`Ctrl+Shift+R`), or click the GIF button (`Ctrl+Shift+G`) on the toolbar directly to record an animated GIF regardless of the default format. The choice applies to the next recording.
 
-Select the area and press Ctrl+Shift+R: a small bar appears with the elapsed time, a pause button and a stop button; click stop or press Esc to finish, and the video is saved to the recording location, with a notice. Settings → Recording has a separate **Recording save location** (leave it empty to use the default save location); the folder is created when it is gone. Click pause (or press Space while the bar has focus) to pause, and the paused time is left out of the video; the mouse pointer is recorded too. Recording uses the graphics card (DXGI Desktop Duplication and Media Foundation), needs Windows 10 or 11 and covers one monitor at a time; content protected by the hardware (some players, DRM video) shows as black. The recording bar is kept out of the video.
+Select an area and press Ctrl+Shift+R (or Ctrl+Shift+G for GIF): a hollow frame lets you adjust the region and the recording bar gives quick toggles for format (MP4 / WMV / GIF), frame rate, audio source for MP4 (Off / System / Mic / Both), mouse cursor, click highlights, and a 3-second countdown. Press Enter or click Start to begin (click the countdown badge or press Enter to skip it). While recording, the draggable bar shows elapsed time, format, and live file size, with one-click toggles for cursor, mute, pause (`Ctrl+Shift+P`), discard, or stop. Settings → Recording has a separate **Recording save location** (leave it empty to use the default save location); the folder is created when it is gone. Recording prefers DXGI Desktop Duplication (falling back to GDI if unavailable) with Media Foundation (H.264/AAC MP4 or WMV9) or incremental dirty-rect WIC animated GIF output, needs Windows 10 or 11 and covers one monitor at a time; content protected by the hardware (some players, DRM video) shows as black. All recording UI overlays are excluded from the capture.
 
 **How do I pick a color?**
 

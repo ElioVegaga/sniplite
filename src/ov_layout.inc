@@ -71,9 +71,10 @@
 #define B_FRONT                      29    /* in the property bar, with B_BACK */
 #define B_BACK                       30
 #define B_REC                        31
-#define B_LAST                       B_REC /* the commands are B_UNDO .. B_LAST */
-#define B_MORE                       32
-#define TB_ITEMS                     23    /* entries of kTbOrder, separators included */
+#define B_GIF                        32
+#define B_LAST                       B_GIF /* the commands are B_UNDO .. B_LAST */
+#define B_MORE                       33
+#define TB_ITEMS                     24    /* entries of kTbOrder, separators included */
 #define B_SIZE                       40
 #define B_FINE                       58
 #define B_RANDOM_MOSAIC              59
@@ -95,6 +96,7 @@
 #define ACT_OCR                      3
 #define ACT_LONG                     4
 #define ACT_RECORD                   5
+#define ACT_GIF                      6
 #define SHOT_MAX_TILES               16
 
 /* Tile */
@@ -278,7 +280,7 @@
 #define OV_C_NWSE                    2736
 #define OV_C_NESW                    2744
 #define OV_PICK_MON                  2752 /* the picker's monitor, client coordinates */
-#define OV_SELECT_ACTION             2768 /* byte: ACT_LONG / ACT_RECORD after selecting, otherwise edit */
+#define OV_SELECT_ACTION             2768 /* byte: ACT_LONG / ACT_RECORD / ACT_GIF after selecting, otherwise edit */
 #define OV_FINISHING                 2769 /* byte: an output action is in progress */
 #define OV_STARTING                  2770 /* byte: the overlay is preparing the first frame */
 #define OV_PRESENT_LOST              2771 /* byte: a GDI recovery has been queued */

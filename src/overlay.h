@@ -18,6 +18,7 @@ bool ov_begin(void);      /* start an interactive capture; false if busy or fail
 bool ov_begin_pick(void); /* the color picker: the same overlay, no selection */
 bool ov_begin_long(void);   /* pick an area, then start scrolling capture */
 bool ov_begin_record(void); /* pick an area, then record it to a video file */
+bool ov_begin_gif(void);    /* pick an area, then record it to an animated GIF */
 bool ov_active(void);
 void ov_recover_gdi(DWORD session); /* after a composition failure, keep the selected image */
 void ov_pin_hotkey(void); /* pin hotkey pressed while capturing */

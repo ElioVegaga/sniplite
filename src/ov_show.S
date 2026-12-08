@@ -1252,6 +1252,13 @@ FUNC ov_begin_record
         jmp ov_begin_ex
 ENDF
 
+/* bool ov_begin_gif(void): choose an area, then record it as an animated GIF. */
+FUNC ov_begin_gif
+        ENDPROLOG
+        mov ecx, ACT_GIF
+        jmp ov_begin_ex
+ENDF
+
 FUNC ov_begin_long
         ENDPROLOG
         mov ecx, ACT_LONG
@@ -1446,6 +1453,8 @@ FUNC finish
         je .Lfi_ret
         cmp ebx, ACT_RECORD
         je .Lfi_ret
+        cmp ebx, ACT_GIF
+        je .Lfi_ret
 5:
         call ocr_hide                   /* the text panel belongs to the capture window */
         cmp ebx, ACT_OCR
@@ -1463,7 +1472,10 @@ FUNC finish
         jmp .Lfi_cancel
 .Lfi_notlong:
         cmp ebx, ACT_RECORD
+        je .Lfi_record
+        cmp ebx, ACT_GIF
         jne .Lfi_picture
+.Lfi_record:
         mov rcx, qword ptr OV(OV_HWND)
         xor edx, edx
         API ShowWindow
@@ -1475,7 +1487,13 @@ FUNC finish
         sub r8d, dword ptr OV(OV_SEL + RC_L)
         mov r9d, dword ptr OV(OV_SEL + RC_B)
         sub r9d, dword ptr OV(OV_SEL + RC_T)
+        cmp ebx, ACT_GIF
+        je .Lfi_rec_gif
         call record_begin               /* starts the recording helper (main.c) */
+        jmp .Lfi_rec_chk
+.Lfi_rec_gif:
+        call record_begin_gif           /* starts the GIF recording helper (main.c) */
+.Lfi_rec_chk:
         test al, al
         jz .Lfi_restore
         jmp .Lfi_cancel
@@ -3091,6 +3109,9 @@ FUNC on_button
 7:
         mov ecx, ACT_OCR
         cmp ebx, B_OCRCOPY
+        je .Lob_finish
+        mov ecx, ACT_GIF
+        cmp ebx, B_GIF
         je .Lob_finish
         mov ecx, ACT_RECORD
         cmp ebx, B_REC

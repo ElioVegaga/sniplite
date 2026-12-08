@@ -2,7 +2,7 @@
 #pragma once
 #include "common.h"
 
-enum { INI_MAX_EDITS = 64 };
+enum { INI_MAX_EDITS = 80 };
 
 typedef struct {
     WCHAR *text;

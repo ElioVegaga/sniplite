@@ -1979,6 +1979,11 @@ typedef struct {
     RecOutput output;
 } RecDone;
 
+static const WCHAR *rec_ext(int format)
+{
+    return format == REC_FORMAT_WMV ? L".wmv" : format == REC_FORMAT_GIF ? L".gif" : L".mp4";
+}
+
 /* The file's path: as the settings say, on the desktop when they say nothing; a second
  * recording with the same name gets a number when the helper publishes it. */
 static bool rec_path(const RecStart *rs, WCHAR *path, int cap)
@@ -1994,7 +1999,7 @@ static bool rec_path(const RecStart *rs, WCHAR *path, int cap)
     bool slash = n && path_slash(dir[n - 1]);
     if (n + name + (slash ? 9 : 10) >= cap)
         return false;
-    wsprintfW(path, L"%s%s%s%s", dir, slash ? L"" : L"\\", rs->name, rs->format == REC_FORMAT_WMV ? L".wmv" : L".mp4");
+    wsprintfW(path, L"%s%s%s%s", dir, slash ? L"" : L"\\", rs->name, rec_ext(rs->format));
     return true;
 }
 
@@ -2050,7 +2055,7 @@ static DWORD WINAPI rec_start_thread(void *arg)
 }
 
 /* Called by the capture overlay (ov_show.S) with the selection in screen coordinates. */
-bool record_begin(int x, int y, int w, int h)
+static bool record_start(int x, int y, int w, int h, int format)
 {
     POINT at = {x + w / 2, y + h / 2};
     if (w < 2 || h < 2)
@@ -2071,7 +2076,7 @@ bool record_begin(int x, int y, int w, int h)
     rs->x = x, rs->y = y, rs->w = w, rs->h = h;
     rs->at = at;
     rs->stop = stop;
-    rs->format = D.cfg.rec_format;
+    rs->format = format;
     rs->options = D.cfg.recording;
     rs->border = D.cfg.rec_border;
     file_name(rs->name, at);
@@ -2088,6 +2093,10 @@ bool record_begin(int x, int y, int w, int h)
     notice_corner(T(REC_FAILED), L"", at, 4000);
     return false;
 }
+
+bool record_begin(int x, int y, int w, int h) { return record_start(x, y, w, h, D.cfg.rec_format); }
+
+bool record_begin_gif(int x, int y, int w, int h) { return record_start(x, y, w, h, REC_FORMAT_GIF); }
 
 /* ---- leaving a capture ---------------------------------------------------------------------- */
 
@@ -2364,7 +2373,7 @@ void prepare_capture_order(void)
     for (int i = 0; i < TB_ITEMS; ++i) {
         int id = kTbOrder[i];
         if (((id == B_OCR || id == B_OCRCOPY) && !ocr_there) || (id == B_LONG && image_editing) ||
-            (id == B_REC && !can_record))
+            ((id == B_REC || id == B_GIF) && !can_record))
             continue;
         capture_order[capture_count++] = id;
     }
@@ -2409,7 +2418,7 @@ static bool toolbar_enabled(int id)
     if (id == B_FINE && size_tool() == T_LENS && lens_slider_max() <= 0)
         return false;
     uint64_t key = *(const uint64_t *)(O + OV_VIS + VIS_TB_KEY);
-    return (id != B_REC || !g_rec_busy) &&
+    return ((id != B_REC && id != B_GIF) || !g_rec_busy) &&
            ((id != B_UNDO && id != B_REDO && id != B_FRONT && id != B_BACK) || (key & (UINT64_C(1) << (id + 4))));
 }
 
@@ -2558,7 +2567,8 @@ static void update_toolbar_labels(const Config *cfg)
     static WCHAR labels[BK_COUNT][128];
     static const BYTE ids[BK_COUNT] = {
         [BK_COPY] = B_OK,          [BK_SAVE] = B_SAVE, [BK_PIN] = B_PIN,         [BK_OCR] = B_OCR,
-        [BK_OCR_COPY] = B_OCRCOPY, [BK_LONG] = B_LONG, [BK_RECORD] = B_REC,      [BK_UNDO] = B_UNDO,
+        [BK_OCR_COPY] = B_OCRCOPY, [BK_LONG] = B_LONG, [BK_RECORD] = B_REC,      [BK_GIF] = B_GIF,
+        [BK_UNDO] = B_UNDO,
         [BK_REDO] = B_REDO,        [BK_RECT] = T_RECT, [BK_ELLIPSE] = T_ELLIPSE, [BK_LINE] = T_LINE,
         [BK_ARROW] = T_ARROW,      [BK_PEN] = T_PEN,   [BK_MARKER] = T_MARKER,   [BK_MOSAIC] = T_MOSAIC,
         [BK_NUMBER] = T_NUMBER,    [BK_TEXT] = T_TEXT, [BK_SPOT] = T_SPOT,       [BK_LENS] = T_LENS};
@@ -2658,6 +2668,7 @@ int overlay_more(void)
         }
         if (!image_editing) {
             capture_menu_item(menu, B_LONG, S_TIP_LONG, 0);
+            capture_menu_item(menu, B_GIF, S_TIP_GIF, g_rec_busy ? MF_GRAYED : 0);
             capture_menu_item(menu, B_REC, S_TIP_REC, g_rec_busy ? MF_GRAYED : 0);
         }
     }
@@ -2676,6 +2687,7 @@ enum {
     TM_CAPTURE = 1,
     TM_PIN,
     TM_PICK,
+    TM_GIF,
     TM_RECORD,
     TM_TOGGLE,
     TM_CLOSE_PINS,
@@ -2731,6 +2743,7 @@ static void tray_menu(POINT at)
     menu_item(m, TM_CAPTURE, T(M_CAPTURE), HK_CAPTURE, true);
     menu_item(m, TM_PIN, T(M_PIN), HK_PIN, true);
     menu_item(m, TM_PICK, T(SC_PICKER), HK_PICK, true);
+    menu_item(m, TM_GIF, T(SC_GIF), 0, !g_rec_busy);
     menu_item(m, TM_RECORD, T(SC_REC), HK_RECORD, !g_rec_busy);
     HWND recorder = tray_recorder();
     int state = tray_rec_state(recorder);
@@ -2773,6 +2786,10 @@ static void tray_menu(POINT at)
     case TM_PICK:
         if (!ov_active())
             ov_begin_pick();
+        break;
+    case TM_GIF:
+        if (!ov_active() && !g_rec_busy)
+            ov_begin_gif();
         break;
     case TM_RECORD:
         if (!ov_active() && !g_rec_busy)
@@ -2823,8 +2840,18 @@ static __attribute__((noinline)) void rec_message(WPARAM failed, LPARAM lp)
             bool complete = d->code == EXIT_OK;
             notice_corner(complete ? T(REC_SAVED) : T(REC_INTERRUPTED), d->output.path, d->at,
                           complete ? 3000 : 4500);
-        } else {
+        } else if (d->code != EXIT_CANCELLED) {
             notice_corner(T(REC_FAILED), L"", d->at, 4000);
+        }
+        if (d->code == EXIT_OK) {
+            Config fresh;
+            config_load(&fresh);
+            D.cfg.rec_format = fresh.rec_format;
+            D.cfg.recording.fps = fresh.recording.fps;
+            D.cfg.rec_countdown = fresh.rec_countdown;
+            D.cfg.rec_cursor = fresh.rec_cursor;
+            D.cfg.rec_click_fx = fresh.rec_click_fx;
+            D.cfg.rec_audio = fresh.rec_audio;
         }
         mem_free(d);
     }
