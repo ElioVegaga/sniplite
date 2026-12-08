@@ -65,8 +65,9 @@ Die portable Standardausgabe heißt `sniplite_<Version>_portable_x64.exe`. Für 
 | **Ctrl+Shift+C** | Text der Auswahl kopieren |
 | **Ctrl+L** | Scrollaufnahme: scrollt von selbst, Klick auf den Statustext pausiert |
 | **Ctrl+R** | Position und Größe der Auswahl eingeben oder eine Vorgabe wählen |
-| **Ctrl+Shift+R** | Auswahl als MP4-Video aufnehmen; zum Beenden auf die Stopp-Schaltfläche klicken oder Esc drücken |
-| **Pause-Schaltfläche** | Pausiert die Aufnahme oder setzt sie fort; die Pausenzeit ist nicht im Video |
+| **Ctrl+Shift+G** | Aufnahmeleiste direkt im GIF-Modus öffnen |
+| **Ctrl+Shift+R** | Aufnahmeleiste öffnen (MP4, WMV oder GIF); Eingabe startet, Esc bricht vorher ab |
+| **Ctrl+Shift+P** | Aufnahme pausieren oder fortsetzen; die Pausenzeit ist nicht im Video |
 | **Shift+F10** | Nach der Bereichsauswahl weitere Aktionen öffnen |
 | **Tab / Shift+Tab** | Nach der Bereichsauswahl zwischen den Schaltflächen wechseln. Eingabe oder Leertaste aktiviert die fokussierte Schaltfläche. |
 | **Esc** | Aufnahme abbrechen |
@@ -127,9 +128,9 @@ Ein Klick auf den Stift in der Leiste öffnet die zusammengesetzte Aufnahme zur 
 
 **Wie nehme ich den Bildschirm auf?**
 
-Unter Einstellungen → Bildschirmaufnahme stehen MP4 (H.264) und WMV (WMV9) für die nächste Aufnahme zur Wahl.
+Unter Einstellungen → Bildschirmaufnahme stehen MP4 (H.264), WMV (WMV9) und GIF für die normale Aufnahmeschaltfläche (Ctrl+Shift+R) zur Wahl; über die Schaltfläche GIF (oder Ctrl+Shift+G) lässt sich direkt ein animiertes GIF aufnehmen. Die Auswahl gilt für die nächste Aufnahme.
 
-Bereich auswählen und Ctrl+Shift+R drücken: Eine kleine Leiste mit Laufzeit, Pause- und Stopp-Schaltfläche erscheint; auf Stopp klicken oder Esc drücken, und die Videodatei wird gespeichert und eine Meldung erscheint. Unter **Einstellungen → Bildschirmaufnahme → Speicherort für Aufnahmen** können Sie einen eigenen Ordner festlegen. Ohne Angabe gilt der Standardspeicherort. Pause anklicken (oder Leertaste, wenn die Leiste den Fokus hat) hält die Aufnahme an, und die Pausenzeit ist nicht im Video; der Mauszeiger wird ebenfalls aufgenommen. Die Aufnahme nutzt die Grafikkarte (DXGI Desktop Duplication und Media Foundation), setzt Windows 10 oder 11 voraus und erfasst jeweils einen Monitor; hardwaregeschützte Inhalte (manche Player, DRM-Videos) erscheinen schwarz. Die Aufnahmeleiste selbst ist nicht im Video.
+Bereich auswählen und Ctrl+Shift+R (oder Ctrl+Shift+G für GIF) drücken: Ein anpassbarer Rahmen und eine Aufnahmeleiste erscheinen, über die sich Format (MP4 / WMV / GIF), Bildrate, MP4-Audio (Aus / System / Mikro / Beide), Mauszeiger, Klick-Hervorhebung und ein 3-Sekunden-Countdown umschalten lassen. Eingabe oder Klick auf Start beginnt die Aufnahme (der Countdown lässt sich per Klick überspringen). Während der Aufnahme zeigt die verschiebbare Leiste Laufzeit, Format und Dateigröße samt Tasten für Cursor, Stummschalten, Pause (`Ctrl+Shift+P`), Verwerfen und Stopp. Unter **Einstellungen → Bildschirmaufnahme → Speicherort für Aufnahmen** können Sie einen eigenen Ordner festlegen. Die Aufnahme nutzt DXGI Desktop Duplication (mit GDI-Fallback) sowie Media Foundation (H.264/AAC MP4 oder WMV9) bzw. inkrementelle WIC-GIF-Kodierung unter Windows 10/11; DRM-geschützte Inhalte bleiben schwarz. Alle Aufnahmeleisten und Rahmen sind aus der Aufnahme ausgeschlossen.
 
 **Wo werden die Aufnahmen gespeichert?**
 

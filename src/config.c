@@ -123,7 +123,7 @@ bool binding_allowed(UINT mod, UINT vk)
     return (mod & (MOD_CONTROL | MOD_ALT)) && ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9'));
 }
 
-const int rec_frame_rates[] = {15, 24, 25, 30, 50, 60};
+const int rec_frame_rates[] = {10, 15, 24, 25, 30, 50, 60};
 
 int rec_fps_index(int fps)
 {
@@ -185,6 +185,10 @@ void config_defaults(Config *c)
     c->color_hex = true;
     c->recording = (RecOptions){30, REC_QUALITY_AUTO, 8000};
     c->rec_border = true;
+    c->rec_cursor = true;
+    c->rec_click_fx = false;
+    c->rec_countdown = 3;
+    c->rec_audio = REC_AUD_OFF;
 }
 
 void config_path(WCHAR *out, int cap) { ini_path(out, cap); }
@@ -253,7 +257,7 @@ int name_format(int name, const SYSTEMTIME *t, const WCHAR *app, WCHAR *out)
 }
 
 
-enum { KEY_BOOL, KEY_WORD_BOOL, KEY_NONZERO, KEY_CHOICE, KEY_TEXT, KEY_FPS, KEY_KBPS };
+enum { KEY_BOOL, KEY_WORD_BOOL, KEY_NONZERO, KEY_CHOICE, KEY_TEXT, KEY_FPS, KEY_KBPS, KEY_COUNTDOWN };
 typedef struct {
     const WCHAR *name;
     size_t offset;
@@ -261,8 +265,9 @@ typedef struct {
     const WCHAR *const *words;
 } ConfigKey;
 
-static const WCHAR *const kRecordingFormats[REC_FORMAT_COUNT] = {L"mp4", L"wmv"};
+static const WCHAR *const kRecordingFormats[REC_FORMAT_COUNT] = {L"mp4", L"wmv", L"gif"};
 static const WCHAR *const kRecordingQuality[REC_QUALITY_COUNT] = {L"auto", L"small", L"high", L"custom"};
+static const WCHAR *const kRecordingAudio[REC_AUD_COUNT] = {L"off", L"system", L"mic", L"both"};
 static const WCHAR *kCapture[] = {L"dxgi", L"gdi"};
 #define WIDEN_(value) L##value
 #define WIDEN(value) WIDEN_(value)
@@ -280,6 +285,10 @@ static const ConfigKey kSettings[] = {
     FLAG(exit_ask),
     CHOICE(rec_format, "rec_format", kRecordingFormats),
     FLAG(rec_border),
+    FLAG(rec_cursor),
+    FLAG(rec_click_fx),
+    {L"rec_countdown", offsetof(Config, rec_countdown), KEY_COUNTDOWN, 0, NULL},
+    CHOICE(rec_audio, "rec_audio", kRecordingAudio),
     {L"rec_fps", offsetof(Config, recording.fps), KEY_FPS, 0, NULL},
     CHOICE(recording.quality, "rec_quality", kRecordingQuality),
     {L"rec_kbps", offsetof(Config, recording.kbps), KEY_KBPS, 0, NULL},
@@ -351,6 +360,12 @@ static void read_setting(Config *c, const ConfigKey *key, const IniEntry *entry)
     case KEY_KBPS:
         rec_parse_kbps(v, field);
         break;
+    case KEY_COUNTDOWN: {
+        int cd;
+        if (decimal_value(v, 9, &cd))
+            *(int *)field = cd;
+        break;
+    }
     case KEY_BOOL:
         *(bool *)field = nonzero(v);
         break;
@@ -507,7 +522,7 @@ static bool save_fields(const Config *before, const Config *after, int language,
 {
     IniEdit edits[BK_COUNT + HK_COUNT - 1 + COUNTOF(kSettings) + 1];
     _Static_assert(COUNTOF(edits) <= INI_MAX_EDITS, "configuration edit capacity");
-    WCHAR fps[12], kbps[12];
+    WCHAR fps[12], kbps[12], cd[12];
     WCHAR shortcuts[HK_COUNT][40], commands[BK_COUNT][40];
     int n = 0;
     for (int i = 0; i < BK_COUNT; i++) {
@@ -529,8 +544,8 @@ static bool save_fields(const Config *before, const Config *after, int language,
         if (before && setting_matches(key, (const char *)before + key->offset, field))
             continue;
         const WCHAR *value;
-        if (key->kind == KEY_FPS || key->kind == KEY_KBPS) {
-            WCHAR *number = key->kind == KEY_FPS ? fps : kbps;
+        if (key->kind == KEY_FPS || key->kind == KEY_KBPS || key->kind == KEY_COUNTDOWN) {
+            WCHAR *number = key->kind == KEY_FPS ? fps : key->kind == KEY_KBPS ? kbps : cd;
             wsprintfW(number, L"%d", *(const int *)field);
             value = number;
         } else
@@ -571,3 +586,23 @@ bool config_set_swatch(int slot, uint32_t rgb)
 
 bool config_set_color_hex(bool on) { return save_one(L"color_hex", on ? L"1" : L"0"); }
 bool config_set_last_dir(const WCHAR *dir) { return wcslen(dir) < MAX_PATH && save_one(L"last_dir", dir); }
+
+bool config_set_rec(int format, int fps, int countdown, bool cursor, bool click_fx, int audio)
+{
+    IniEdit edits[6];
+    WCHAR fps_buf[12], cd_buf[12];
+    int n = 0;
+    if (format >= 0 && format < REC_FORMAT_COUNT)
+        edits[n++] = (IniEdit){L"rec_format", kRecordingFormats[format]};
+    if (rec_fps_index(fps) >= 0) {
+        wsprintfW(fps_buf, L"%d", fps);
+        edits[n++] = (IniEdit){L"rec_fps", fps_buf};
+    }
+    wsprintfW(cd_buf, L"%d", CLAMPI(countdown, 0, 9));
+    edits[n++] = (IniEdit){L"rec_countdown", cd_buf};
+    edits[n++] = (IniEdit){L"rec_cursor", cursor ? L"1" : L"0"};
+    edits[n++] = (IniEdit){L"rec_click_fx", click_fx ? L"1" : L"0"};
+    int aud = audio >= 0 && audio < REC_AUD_COUNT ? audio : REC_AUD_OFF;
+    edits[n++] = (IniEdit){L"rec_audio", kRecordingAudio[aud]};
+    return save_edits(edits, n, false);
+}

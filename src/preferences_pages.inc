@@ -6,7 +6,7 @@ enum {
     P_LABEL = 3800,
     P_GLOBAL_LABEL = 3900,
     P_SAVE_LABEL = 3930,
-    P_FORMAT_LABEL = 3940, P_FPS_LABEL, P_QUALITY_LABEL
+    P_FORMAT_LABEL = 3940, P_FPS_LABEL
 };
 enum { ROW_TITLE, ROW_HEAD, ROW_TEXT, ROW_ACTION, ROW_CHECK, ROW_RADIO, ROW_EDIT, ROW_COMBO, ROW_KEY, ROW_PROGRESS };
 _Static_assert(P_GLOBAL_LABEL + HK_COUNT < P_SAVE_LABEL, "global shortcut label IDs");
@@ -299,14 +299,19 @@ static int compose_page(int which, int width, bool create)
             f->y = before;
         pair(f, P_FORMAT_LABEL, T(P_RECORD_FORMAT), PREF_REC_FORMAT, ROW_COMBO, NULL);
         pair(f, P_FPS_LABEL, T(P_FPS), PREF_FPS, ROW_COMBO, NULL);
-        pair(f, P_QUALITY_LABEL, T(P_QUALITY), PREF_QUALITY, ROW_COMBO, NULL);
+        {
+            int qy = f->y;
+            pair(f, PREF_QUALITY_LABEL, T(P_QUALITY), PREF_QUALITY, ROW_COMBO, NULL);
+            if (S.cfg.rec_format == REC_FORMAT_GIF)
+                f->y = qy;
+        }
         {
             int top = f->y, gap = dip(p, 7), button = action_width(f, T(P_APPLY));
             int split = MINI(f->w * 46 / 100, dip(p, 230)), h = dip(p, 31);
             widget(f, PREF_RATE_LABEL, ROW_TEXT, T(P_RATE), f->x, top + dip(p, 4), split - gap, h);
             widget(f, PREF_RATE, ROW_EDIT, NULL, f->x + split, top + dip(p, 3), f->w - split - button - gap, h - dip(p, 5));
             widget(f, PREF_RATE_APPLY, ROW_ACTION, T(P_APPLY), f->x + f->w - button, top, button, h);
-            if (S.cfg.recording.quality == REC_QUALITY_CUSTOM)
+            if (S.cfg.rec_format != REC_FORMAT_GIF && S.cfg.recording.quality == REC_QUALITY_CUSTOM)
                 f->y += h + f->gap;
         }
         full(f, PREF_REC_BORDER, ROW_CHECK, T(P_REC_BORDER), 32);

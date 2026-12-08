@@ -1412,6 +1412,8 @@ FUNC on_key
         je .Lky_long
         cmp eax,CMD_RECORD
         je .Lky_rec
+        cmp eax,CMD_GIF
+        je .Lky_gif
         cmp eax,CMD_SIZE
         je .Lky_size
         cmp eax,CMD_UNDO
@@ -1491,6 +1493,9 @@ FUNC on_key
         jmp .Lky_finish
 .Lky_rec:
         mov ecx, ACT_RECORD
+        jmp .Lky_finish
+.Lky_gif:
+        mov ecx, ACT_GIF
         jmp .Lky_finish
 .Lky_ocr:
         call ocr_panel                  /* the text panel, shown or hidden */

@@ -411,12 +411,17 @@ static void layout_record_page(HWND p)
     }
 }
 
-static void show_record_bitrate(HWND p)
+static void show_record_quality(HWND p)
 {
+    bool video = S.cfg.rec_format != REC_FORMAT_GIF;
+    int qids[] = {PREF_QUALITY_LABEL, PREF_QUALITY};
+    for (int i = 0; i < COUNTOF(qids); i++)
+        ShowWindow(GetDlgItem(p, qids[i]), video ? SW_SHOWNA : SW_HIDE);
     SetDlgItemInt(p, PREF_RATE, S.cfg.recording.kbps, FALSE);
     int ids[] = {PREF_RATE_LABEL, PREF_RATE, PREF_RATE_APPLY};
     for (int i = 0; i < COUNTOF(ids); i++)
-        ShowWindow(GetDlgItem(p, ids[i]), S.cfg.recording.quality == REC_QUALITY_CUSTOM ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(GetDlgItem(p, ids[i]),
+                   (video && S.cfg.recording.quality == REC_QUALITY_CUSTOM) ? SW_SHOWNA : SW_HIDE);
     layout_record_page(p);
 }
 
@@ -425,7 +430,7 @@ static void show_record_options(HWND p)
     CheckDlgButton(p, PREF_REC_BORDER, S.cfg.rec_border ? BST_CHECKED : BST_UNCHECKED);
     SendDlgItemMessageW(p, PREF_FPS, CB_SETCURSEL, rec_fps_index(S.cfg.recording.fps), 0);
     SendDlgItemMessageW(p, PREF_QUALITY, CB_SETCURSEL, S.cfg.recording.quality, 0);
-    show_record_bitrate(p);
+    show_record_quality(p);
 }
 
 static void show_rec_dir(void)
@@ -890,10 +895,12 @@ static void page_command(HWND page, int id, int code, HWND ctl)
             if (*choice == next)
                 return;
             bool was_custom = S.cfg.recording.quality == REC_QUALITY_CUSTOM;
+            bool was_gif = S.cfg.rec_format == REC_FORMAT_GIF;
             *choice = next;
             apply();
-            if (id == PREF_QUALITY && was_custom != (S.cfg.recording.quality == REC_QUALITY_CUSTOM))
-                show_record_bitrate(page);
+            if ((id == PREF_QUALITY && was_custom != (S.cfg.recording.quality == REC_QUALITY_CUSTOM)) ||
+                (id == PREF_REC_FORMAT && was_gif != (S.cfg.rec_format == REC_FORMAT_GIF)))
+                show_record_quality(page);
             if (id == IDC_THEME) {
                 pref_palette();
                 RedrawWindow(S.dlg, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
@@ -1681,6 +1688,7 @@ static void populate_page(int i)
         add_pref_tip(p, IDC_SAVE_LABEL, S.shared_path);
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"MP4 (H.264)");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"WMV (WMV9)");
+        SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"GIF");
         SendDlgItemMessageW(p, PREF_REC_FORMAT, CB_SETCURSEL, S.cfg.rec_format, 0);
         for (int i = 0; i < COUNTOF(rec_frame_rates); i++) {
             WCHAR rate[16];

@@ -152,3 +152,10 @@ typedef struct {
 } Img;
 bool img_create(Img *im, int w, int h);
 void img_destroy(Img *im);
+
+#if !defined(CONSOLE) && !defined(SETUP)
+void win_set_hollow_rgn(HWND hwnd, int w, int h, int t);
+HWND win_make_frame(const WCHAR *cls, RECT rc, int t, DWORD extra_ex);
+void win_move_frame(HWND hwnd, RECT rc, int t);
+bool theme_is_dark(int theme_setting);
+#endif

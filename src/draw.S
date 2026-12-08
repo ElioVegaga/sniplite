@@ -3906,8 +3906,10 @@ ENDF
 .Lic_table:                             /* by icon id (draw.h); the mosaic is special */
         .quad .Lic_rect, .Lic_ellipse, .Lic_line, .Lic_arrow, .Lic_pen, .Lic_marker, 0
         .quad .Lic_text, .Lic_number, .Lic_spot, .Lic_lens, .Lic_undo, .Lic_redo, .Lic_pin, .Lic_save
-        .quad .Lic_close, .Lic_ok, .Lic_ocr, .Lic_ocrcopy, .Lic_long, .Lic_front, .Lic_back, .Lic_rec, .Lic_more
+        .quad .Lic_close, .Lic_ok, .Lic_ocr, .Lic_ocrcopy, .Lic_long, .Lic_front, .Lic_back, .Lic_rec, .Lic_gif, .Lic_more
         .quad .Lic_random_mosaic, .Lic_sampler
+        .quad .Lic_play, .Lic_pause, .Lic_stop, .Lic_trash, .Lic_cursor, .Lic_volume, .Lic_volume_off
+        .quad .Lic_mic, .Lic_mic_off
 .Lic_table_end:
         .balign 4
 #include "draw_icons.inc"

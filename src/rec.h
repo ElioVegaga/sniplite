@@ -1,8 +1,9 @@
-/* Recording: DXGI desktop duplication -> NV12 -> Media Foundation H.264/MP4 or WMV9/ASF.
- * The overlay starts `--record` when the user asks for a recording; --record-test
- * is the same path without a window, for measuring and for tests. */
+/* Recording: DXGI desktop duplication (with GDI fallback) + optional cursor &
+ * click-ripple compositing + WASAPI system/mic audio -> Media Foundation
+ * H.264/MP4 or WMV9/ASF, or dirty-rect BGRA tiles -> WIC animated GIF. */
 #pragma once
 #include "common.h"
+#include "config.h"
 
 #define REC_CLASS L"sniplite.recorder"
 #define REC_STATE_PROP L"sniplite.recording.state"
@@ -13,8 +14,27 @@ enum { REC_IDLE, REC_RUNNING, REC_ON_PAUSE };
 enum { REC_CTL_PAUSE, REC_CTL_RESUME, REC_CTL_END };
 
 typedef struct {
-    WCHAR path[2 * MAX_PATH + 38]; /* final location, including a retained temporary file */
+    WCHAR path[2 * MAX_PATH + 48]; /* final location, including a retained temporary file */
 } RecOutput;
+
+typedef struct {
+    RECT region;
+    WCHAR path[2 * MAX_PATH + 48];
+    int format;            /* REC_FORMAT_MP4 / WMV / GIF */
+    RecOptions options;    /* fps, quality, kbps */
+    int audio;             /* REC_AUD_* (effective for MP4) */
+    bool click_fx;
+    volatile LONG *cursor; /* live toggle */
+    volatile LONG *mute;   /* live toggle */
+} RecParams;
+
+void rec_log(const WCHAR *stage, HRESULT hr);
+bool rec_int(const WCHAR *s, int *out);
+bool rec_region(WCHAR **args, RECT *region);
+
+HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE changed, int max_ms,
+                        HWND notify_wnd, UINT msg_started, bool *out_audio_active,
+                        unsigned *out_written, HRESULT *out_close_hr);
 
 int rec_test_main(int argc, WCHAR **argv); /* sniplite.exe --record-test x y w h seconds out.mp4 */
 int rec_main(int argc, WCHAR **argv);      /* --record x y w h file [stop output [daemon [fps quality kbps [border]]]] */

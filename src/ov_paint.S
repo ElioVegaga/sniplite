@@ -62,8 +62,8 @@
 /* draw.h icons */
 #define DIC_RECT 0
 #define DIC_UNDO 11
-#define DIC_MORE 23
-#define DIC_RANDOM_MOSAIC 24
+#define DIC_MORE 24
+#define DIC_RANDOM_MOSAIC 25
 /* what the property bar holds (VIS_PB_RUNS): runs of buttons */
 #define PB_SIZES 1
 #define PB_COLORS 2
@@ -1512,8 +1512,11 @@ SFUNC fit_bars
         mov r13d, dword ptr [rip + .Ltb_seps]
         cmp byte ptr [rcx + VIS_BAR_ROWS],2
         jne 8f
-        mov r12d,11
-        xor r13d,r13d
+        mov r13d, 1
+        xor eax, eax
+        cmp r12d, 21
+        cmovle r13d, eax
+        mov r12d, 11
 8:      lea rax, [rip + .Lpb_counts]
         mov r14d, r9d
         and r14d, 7

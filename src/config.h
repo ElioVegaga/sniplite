@@ -4,13 +4,14 @@
 
 /* The two OCR shortcuts are registered only while the text recognition module is there. */
 enum { HK_CAPTURE = 1, HK_COPY, HK_QUICK, HK_PIN, HK_TOGGLE, HK_PICK, HK_RECORD, HK_OCR, HK_OCRCOPY, HK_WINDOW, HK_LONG, HK_COUNT };
-enum { REC_FORMAT_MP4, REC_FORMAT_WMV, REC_FORMAT_COUNT };
+enum { REC_FORMAT_MP4, REC_FORMAT_WMV, REC_FORMAT_GIF, REC_FORMAT_COUNT };
+enum { REC_AUD_OFF, REC_AUD_SYS, REC_AUD_MIC, REC_AUD_BOTH, REC_AUD_COUNT };
 enum { REC_QUALITY_AUTO, REC_QUALITY_SMALL, REC_QUALITY_HIGH, REC_QUALITY_CUSTOM, REC_QUALITY_COUNT };
 enum { REC_MIN_KBPS = 500, REC_MAX_KBPS = 100000 };
 typedef struct {
     int fps, quality, kbps;
 } RecOptions;
-extern const int rec_frame_rates[6];
+extern const int rec_frame_rates[7];
 int rec_fps_index(int fps);
 bool rec_parse_kbps(const WCHAR *text, int *value);
 enum { THEME_AUTO, THEME_LIGHT, THEME_DARK }; /* the capture's bars: as Windows is set, or always one */
@@ -44,9 +45,13 @@ typedef struct {
     bool also_save;                   /* a capture that is copied or pinned goes into a file as well */
     bool picker_live;                 /* continuous sampling; off keeps the panel visible to remote viewers */
     bool rec_border;                  /* outline the active recording area */
+    bool rec_cursor;                  /* capture the mouse cursor while recording */
+    bool rec_click_fx;                /* highlight left/right clicks while recording */
+    int rec_countdown;                /* countdown seconds before recording starts (0..9) */
+    int rec_audio;                    /* REC_AUD_* for MP4 recording */
     bool color_hex;                    /* a picked color is copied as #RRGGBB (else R, G, B) */
     bool block_fullscreen;            /* no hotkeys while the window in front fills its screen */
-    int rec_format;                   /* 0: MP4 (H.264), 1: WMV (WMV9) */
+    int rec_format;                   /* 0: MP4 (H.264), 1: WMV (WMV9), 2: GIF */
     RecOptions recording;
     int theme;                        /* THEME_* */
     int detect;                       /* DETECT_* (ov_layout.inc) */
@@ -72,6 +77,7 @@ bool config_set_exit_ask(bool on);           /* from the confirmation itself */
 bool config_set_last_dir(const WCHAR *dir);  /* after the save dialog closes */
 bool config_set_color_hex(bool on);          /* from the color picker */
 bool config_set_swatch(int slot, uint32_t rgb);
+bool config_set_rec(int format, int fps, int countdown, bool cursor, bool click_fx, int audio);
 void config_path(WCHAR *out, int cap);
 /* The name of a file made at that time, without its ending. app: a program's file name or a window's title to put in
  * front of it with a "_", or NULL; as name_app makes it. out: NAME_CAP characters; returns its length. */

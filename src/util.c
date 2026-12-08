@@ -405,3 +405,70 @@ void img_destroy(Img *im)
         DeleteObject(im->bmp);
     memset(im, 0, sizeof *im);
 }
+
+#if !defined(CONSOLE) && !defined(SETUP)
+void win_set_hollow_rgn(HWND hwnd, int w, int h, int t)
+{
+    if (!hwnd || w <= 0 || h <= 0 || t <= 0)
+        return;
+    HRGN ring = CreateRectRgn(0, 0, w + 2 * t, h + 2 * t);
+    HRGN hole = CreateRectRgn(t, t, t + w, t + h);
+    if (ring && hole) {
+        CombineRgn(ring, ring, hole, RGN_DIFF);
+        DeleteObject(hole);
+        SetWindowRgn(hwnd, ring, TRUE);
+    } else {
+        if (ring)
+            DeleteObject(ring);
+        if (hole)
+            DeleteObject(hole);
+    }
+}
+
+HWND win_make_frame(const WCHAR *cls, RECT rc, int t, DWORD extra_ex)
+{
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0 || t <= 0)
+        return NULL;
+    HWND wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra_ex, cls, L"sniplite",
+                               WS_POPUP, rc.left - t, rc.top - t, w + 2 * t, h + 2 * t, NULL, NULL,
+                               GetModuleHandleW(NULL), NULL);
+    if (!wnd)
+        return NULL;
+    SetWindowDisplayAffinity(wnd, 0x11); /* WDA_EXCLUDEFROMCAPTURE */
+    if (extra_ex & WS_EX_LAYERED)
+        SetLayeredWindowAttributes(wnd, 0, 255, LWA_ALPHA);
+    win_set_hollow_rgn(wnd, w, h, t);
+    return wnd;
+}
+
+void win_move_frame(HWND hwnd, RECT rc, int t)
+{
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (!hwnd || w <= 0 || h <= 0 || t <= 0)
+        return;
+    SetWindowPos(hwnd, HWND_TOPMOST, rc.left - t, rc.top - t, w + 2 * t, h + 2 * t,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+    win_set_hollow_rgn(hwnd, w, h, t);
+}
+
+bool theme_is_dark(int theme_setting)
+{
+    if (theme_setting == 2) /* THEME_DARK */
+        return true;
+    if (theme_setting == 1) /* THEME_LIGHT */
+        return false;
+    typedef LSTATUS(WINAPI *PFN_RegGetValueW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+    static PFN_RegGetValueW get;
+    if (!get) {
+        HMODULE k = GetModuleHandleW(L"kernelbase.dll");
+        if (k)
+            get = (PFN_RegGetValueW)(void *)GetProcAddress(k, "RegGetValueW");
+    }
+    DWORD light = 1, n = sizeof light;
+    if (get && get(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                   L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &n) == ERROR_SUCCESS)
+        return !light;
+    return false;
+}
+#endif

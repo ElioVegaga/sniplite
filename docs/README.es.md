@@ -65,8 +65,9 @@ La versión portátil estándar es `sniplite_<versión>_portable_x64.exe`. Para 
 | **Ctrl+Shift+C** | Copiar el texto de la selección |
 | **Ctrl+L** | Captura con desplazamiento: se desplaza sola, clic en el texto de estado para pausar |
 | **Ctrl+R** | Escribir la posición y el tamaño de la selección, o elegir uno predefinido |
-| **Ctrl+Shift+R** | Grabar la selección como vídeo MP4; pulsa el botón de detener o Esc para terminar |
-| **Botón de pausa** | Pausa o reanuda la grabación; el tiempo en pausa no aparece en el vídeo |
+| **Ctrl+Shift+G** | Abrir la barra de grabación en modo GIF animado |
+| **Ctrl+Shift+R** | Abrir la barra de grabación (MP4, WMV o GIF); Intro inicia, Esc cancela antes de empezar |
+| **Ctrl+Shift+P** | Pausar o reanudar la grabación; el tiempo en pausa no aparece en el vídeo |
 | **Shift+F10** | Abrir Más acciones tras seleccionar una zona |
 | **Tab / Shift+Tab** | Después de seleccionar una zona, mover el foco entre los botones. Intro o Espacio activa el botón enfocado. |
 | **Esc** | Cancelar la captura |
@@ -127,9 +128,9 @@ Haz clic en el lápiz de la barra de captura larga para editar la imagen unida. 
 
 **¿Cómo grabo la pantalla?**
 
-En los ajustes de grabación se puede elegir MP4 (H.264) o WMV (WMV9) para la próxima grabación.
+En los ajustes de grabación se puede elegir MP4 (H.264), WMV (WMV9) o GIF para el botón principal de grabación (Ctrl+Shift+R), o usar directamente el botón GIF (Ctrl+Shift+G) de la barra para grabar un GIF animado. El cambio se aplica a la próxima grabación.
 
-Selecciona la zona y pulsa Ctrl+Shift+R: aparece una barra pequeña con el tiempo transcurrido, un botón de pausa y otro de detener; pulsa detener o Esc para terminar, y el vídeo se guarda y aparece un aviso. En **Ajustes → Grabación → Carpeta de grabaciones** puedes elegir otra carpeta. Si dejas el campo vacío, se usa la de guardado predeterminada. Pulsa pausa (o Espacio cuando la barra tiene el foco) para pausar, y el tiempo en pausa no aparece en el vídeo; el puntero del ratón también se graba. La grabación usa la tarjeta gráfica (duplicación de escritorio DXGI y Media Foundation), requiere Windows 10 u 11 y cubre un monitor a la vez; el contenido protegido por el hardware (algunos reproductores, vídeo DRM) sale en negro. La barra de grabación no aparece en el vídeo.
+Selecciona una zona y pulsa Ctrl+Shift+R (o Ctrl+Shift+G para GIF): aparece un marco ajustable y una barra rápida para cambiar formato (MP4 / WMV / GIF), FPS, audio MP4 (Sin audio / Sistema / Micro / Ambos), cursor, resaltado de clics y cuenta atrás de 3 s. Pulsa Intro o Iniciar para empezar (haz clic en la cuenta atrás para saltarla). Durante la grabación, la barra movible muestra el tiempo, el formato y el tamaño del archivo en directo, con botones para cursor, silencio, pausa (`Ctrl+Shift+P`), descartar o detener. En **Ajustes → Grabación → Carpeta de grabaciones** puedes elegir otra carpeta. La grabación usa DXGI Desktop Duplication (con respaldo GDI) y Media Foundation (MP4 H.264/AAC o WMV9) o codificación GIF incremental con WIC, requiere Windows 10 u 11 y cubre un monitor a la vez; el contenido DRM sale en negro. Los controles y el marco de grabación quedan excluidos de la captura.
 
 **¿Dónde se guardan las capturas?**
 
