@@ -29,6 +29,7 @@
 #include "image.h"
 #include "lang.h"
 #include "overlay.h"
+#include "ov_rot.h"
 #include "settings.h"
 #include "shot.h"
 #include "ov_layout.inc"
@@ -73,6 +74,7 @@ static struct {
     HANDLE proc, pipe; /* the helper and the pipe to its standard input */
     LONG *pending;     /* one shared view per helper, until the daemon forgets it */
     RECT sent;         /* the selection the panel was last given */
+    uint32_t sent_rot; /* its rotation version */
     bool seen;         /* the panel has been on the screen */
     int then;          /* a text capture waits for its selection: 1 show the text, 2 copy it */
 } H;
@@ -178,6 +180,7 @@ typedef struct {
     RECT r; /* in the screenshot */
     const uint32_t *px;
     int w, h;
+    bool rotated;
 } Pic;
 
 static bool job_send(uint32_t op, const Pic *pic, const RECT *at, HWND owner)
@@ -187,8 +190,8 @@ static bool job_send(uint32_t op, const Pic *pic, const RECT *at, HWND owner)
     if (at)
         wire.at = *at;
     if (pic) {
-        wire.w = pic->px ? pic->w : pic->r.right - pic->r.left;
-        wire.h = pic->px ? pic->h : pic->r.bottom - pic->r.top;
+        wire.w = (pic->px || pic->rotated) ? pic->w : pic->r.right - pic->r.left;
+        wire.h = (pic->px || pic->rotated) ? pic->h : pic->r.bottom - pic->r.top;
         if (wire.w <= 0 || wire.h <= 0)
             return false;
         if (!pic->px && pic->sh->gaps && !shot_region_ready(pic->sh, pic->r))
@@ -203,7 +206,13 @@ static bool job_send(uint32_t op, const Pic *pic, const RECT *at, HWND owner)
         }
         if (pic->px)
             memcpy(view, pic->px, bytes);
-        else
+        else if (pic->rotated) {
+            if (!ov_rot_copy_shot(pic->sh, view, wire.w, wire.h)) {
+                UnmapViewOfFile(view);
+                CloseHandle(map);
+                return false;
+            }
+        } else
             shot_copy(pic->sh, pic->r, view, wire.w);
         UnmapViewOfFile(view);
     }
@@ -261,9 +270,11 @@ void ocr_hide(void)
 static Pic selection(RECT *at)
 {
     const Shot *sh = (const Shot *)(O + OV_SHOT);
-    Pic pic = {sh, *OV_RC(OV_SEL), NULL, 0, 0};
-    at->left = sh->vx + pic.r.left, at->top = sh->vy + pic.r.top;
-    at->right = sh->vx + pic.r.right, at->bottom = sh->vy + pic.r.bottom;
+    bool rot = ov_rot_active();
+    RECT r = *OV_RC(OV_SEL);
+    Pic pic = {sh, r, NULL, rot ? ov_rot_out_w() : 0, rot ? ov_rot_out_h() : 0, rot};
+    at->left = sh->vx + r.left, at->top = sh->vy + r.top;
+    at->right = sh->vx + r.right, at->bottom = sh->vy + r.bottom;
     return pic;
 }
 
@@ -282,7 +293,8 @@ void ocr_follow(void)
         return;
     }
     RECT sel = *OV_RC(OV_SEL);
-    if (OV_I32(OV_DRAG) != DR_NONE || rect_eq(&sel, &H.sent))
+    uint32_t rver = ov_rot_ver();
+    if (OV_I32(OV_DRAG) != DR_NONE || (rect_eq(&sel, &H.sent) && rver == H.sent_rot))
         return; /* still being dragged, or read already */
     if (!panel_alive()) {
         ocr_panel_on = 0;
@@ -290,9 +302,10 @@ void ocr_follow(void)
     }
     RECT at;
     Pic pic = selection(&at);
-    if (job_send(OP_PANEL, &pic, &at, *(HWND *)(O + OV_HWND)))
+    if (job_send(OP_PANEL, &pic, &at, *(HWND *)(O + OV_HWND))) {
         H.sent = sel;
-    else
+        H.sent_rot = rver;
+    } else
         ocr_panel_on = 0;
 }
 
@@ -324,6 +337,7 @@ void ocr_panel(void)
         return;
     }
     memset(&H.sent, 0, sizeof H.sent);
+    H.sent_rot = 0;
     H.seen = false;
     ocr_panel_on = 1;
     ocr_follow();
@@ -371,7 +385,7 @@ void ocr_capture(bool copy)
 
 bool ocr_picture(const uint32_t *px, int w, int h, RECT beside, HWND owner)
 {
-    Pic pic = {NULL, {0, 0, 0, 0}, px, w, h};
+    Pic pic = {NULL, {0, 0, 0, 0}, px, w, h, false};
     if (!module_there())
         return false;
     H.seen = false;

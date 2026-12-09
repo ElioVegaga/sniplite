@@ -248,6 +248,12 @@ HFUNC on_mouse_move, 32
         mov eax, dword ptr [rip + O + OV_DRAG]
         cmp eax, DR_BAR
         je .Lmm_bar
+        cmp eax, DR_ROTATE
+        jne 90f
+        mov rcx, rbx
+        call ov_rot_update
+        jmp .Lmm_refresh
+90:
         cmp eax, DR_SLIDER
         jne 91f
         mov ecx, ebx
@@ -344,6 +350,10 @@ HFUNC on_mouse_move, 32
         call image_edit_drag_move
         jmp .Lmm_refresh
 .Lmm_move_sel:
+        mov rcx, rbx
+        call ov_rot_move
+        test al, al
+        jnz .Lmm_refresh
         mov r8d, dword ptr [rip + O + OV_SEL0 + RC_R]
         sub r8d, dword ptr [rip + O + OV_SEL0 + RC_L]   /* w */
         mov r9d, dword ptr [rip + O + OV_SEL0 + RC_B]
@@ -375,6 +385,10 @@ HFUNC on_mouse_move, 32
         jmp .Lmm_refresh
 
 .Lmm_resize:                            /* the grabbed edges follow; at least 1x1, on screen */
+        mov rcx, rbx
+        call ov_rot_resize
+        test al, al
+        jnz .Lmm_refresh
         mov eax, dword ptr [rip + O + OV_SEL0 + RC_L]
         mov ecx, dword ptr [rip + O + OV_SEL0 + RC_T]
         mov edx, dword ptr [rip + O + OV_SEL0 + RC_R]
@@ -576,22 +590,34 @@ FUNC on_lbutton_down
         mov dword ptr [rip + O + OV_EDGES], eax
         jmp .Lld_drag0
 .Lld_label:                             /* the size badge may move to an open lane around the selection */
-        SEL_HAS_RBX .Lld_badge_bounds
-        jmp .Lld_tool                   /* the badge never takes clicks inside the picture */
+        mov rcx, rbx
+        call ov_rot_has
+        test al, al
+        jnz .Lld_tool                   /* the badge never takes clicks inside the picture */
 .Lld_badge_bounds:
         cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_L]
-        jl .Lld_tool
+        jl .Lld_rot_chk
         cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_R]
-        jge .Lld_tool
+        jge .Lld_rot_chk
         mov rax, rbx
         shr rax, 32
         cmp eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_T]
-        jl .Lld_tool
+        jl .Lld_rot_chk
         cmp eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_B]
-        jge .Lld_tool
+        jge .Lld_rot_chk
         add rsp, LD_FRAME
         pop rbx
         jmp size_dialog
+.Lld_rot_chk:
+        cmp byte ptr [rip + image_editing], 0
+        jne .Lld_tool
+        mov rcx, rbx
+        call ov_rot_hit
+        test al, al
+        jz .Lld_tool
+        mov rcx, rbx
+        call ov_rot_begin
+        jmp .Lld_refresh
 .Lld_tool:
         cmp dword ptr [rip + O + OV_TOOL], T_TEXT
         jne .Lld_target
@@ -599,7 +625,10 @@ FUNC on_lbutton_down
 .Lld_blank:
         or dword ptr [rsp + LD_A], -1   /* no text being typed */
 .Lld_text_at:
-        SEL_HAS_RBX .Lld_refresh
+        mov rcx, rbx
+        call ov_rot_has
+        test al, al
+        jz .Lld_refresh
         mov rcx, rbx
         mov edx, dword ptr [rsp + LD_A]
         call text_at
@@ -641,15 +670,22 @@ FUNC on_lbutton_down
         call image_edit_drag_begin
         jmp .Lld_refresh
 .Lld_move_sel:
-        SEL_HAS_RBX .Lld_refresh
+        mov rcx, rbx
+        call ov_rot_has
+        test al, al
+        jz .Lld_refresh
         mov dword ptr [rip + O + OV_DRAG], DR_MOVE
 .Lld_drag0:
+        call ov_rot_drag_save
         movups xmm0, xmmword ptr [rip + O + OV_SEL]
         movups xmmword ptr [rip + O + OV_SEL0], xmm0
         mov qword ptr [rip + O + OV_DRAG0], rbx
         jmp .Lld_refresh
 .Lld_number:                            /* the number tool places its disc at once */
-        SEL_HAS_RBX .Lld_refresh
+        mov rcx, rbx
+        call ov_rot_has
+        test al, al
+        jz .Lld_refresh
         xorps xmm0, xmm0
         movups xmmword ptr [rsp + LD_A], xmm0
         movups xmmword ptr [rsp + LD_A + 16], xmm0
@@ -769,7 +805,11 @@ FUNC on_lbutton_up
         je .Llu_grab
         cmp eax, DR_AGRAB
         je .Llu_grab
-        mov dword ptr [rip + O + OV_DRAG], DR_NONE
+        cmp eax, DR_ROTATE
+        jne 93f
+        call ov_rot_end
+        jmp .Llu_refresh
+93:     mov dword ptr [rip + O + OV_DRAG], DR_NONE
         jmp .Llu_refresh
 .Llu_draw:
         call end_draw
@@ -859,7 +899,10 @@ FUNC on_dblclick
         je .Ldc_ret
 1:      test eax, eax
         jnz .Ldc_down
-        SEL_HAS_RBX .Ldc_down
+        mov rcx, rbx
+        call ov_rot_has
+        test al, al
+        jz .Ldc_down
         cmp byte ptr [rip + image_editing], 0
         jne 2f
         mov rcx, rbx
@@ -937,6 +980,8 @@ FUNC on_rbutton_up
         je .Lru_selection
         cmp eax, DR_RESIZE
         je .Lru_selection
+        cmp eax, DR_ROTATE
+        je .Lru_selection
         cmp eax, DR_BUTTON
         je .Lru_release
         cmp eax, DR_BAR
@@ -963,9 +1008,17 @@ FUNC on_rbutton_up
         call image_edit_drag_cancel
         jmp .Lru_release
 .Lru_sel_restore:
+        cmp dword ptr [rip + O + OV_DRAG], DR_ROTATE
+        je .Lru_rot_cancel
+        call ov_rot_active
+        test al, al
+        jnz .Lru_rot_cancel
         movups xmm0, xmmword ptr [rip + O + OV_SEL0]
         movups xmmword ptr [rip + O + OV_SEL], xmm0
         call sel_changed
+        jmp .Lru_release
+.Lru_rot_cancel:
+        call ov_rot_cancel
         jmp .Lru_release
 .Lru_drag:                              /* cancel the drag only */
         call act_drop
@@ -1180,6 +1233,17 @@ FUNC arrow_key
 .Lak_sel:                               /* the selection: eax, ecx, r9d, r10d = l, t, r, b */
         cmp byte ptr [rip + image_editing], 0
         jne .Lak_ret
+        mov dword ptr [rsp + 32], edx
+        mov dword ptr [rsp + 36], r8d
+        mov ecx, ebx
+        mov edx, esi
+        movzx r8d, byte ptr [rsp + 32]
+        movzx r9d, byte ptr [rsp + 36]
+        call ov_rot_arrow
+        test al, al
+        jnz .Lak_refresh
+        mov edx, dword ptr [rsp + 32]
+        mov r8d, dword ptr [rsp + 36]
         mov eax, dword ptr [rip + O + OV_SEL + RC_L]
         mov ecx, dword ptr [rip + O + OV_SEL + RC_T]
         mov r9d, dword ptr [rip + O + OV_SEL + RC_R]
@@ -1315,6 +1379,23 @@ FUNC on_key
         mov byte ptr [rip + O + OV_STYLE_PICK], 0
         jmp .Lky_refresh
 .Lky_not_sample:
+        cmp dword ptr [rip + O + OV_DRAG], DR_ROTATE
+        jne .Lky_not_rot
+        cmp ebx, W_VK_ESCAPE
+        jne 1f
+        call ov_rot_cancel
+        call ov_rot_end
+        API ReleaseCapture
+        jmp .Lky_refresh
+1:      cmp ebx, W_VK_SHIFT
+        je .Lky_rot_mod
+        cmp ebx, 0x12                   /* VK_MENU (Alt) */
+        jne .Lky_not_rot
+.Lky_rot_mod:
+        mov rcx, qword ptr [rip + O + OV_CUR]
+        call ov_rot_update
+        jmp .Lky_refresh
+.Lky_not_rot:
         cmp byte ptr [rip + O + OV_PICKER], 0
         jne .Lky_picker
         cmp ebx, W_VK_APPS
@@ -1613,6 +1694,7 @@ FUNC on_key
         jmp .Lky_ret
 1:      movups xmm0, xmmword ptr [rsp + KY_R]
         movups xmmword ptr [rip + O + OV_SEL], xmm0
+        call ov_rot_reset
         call sel_changed
 .Lky_refresh:
         add rsp, 56
@@ -1648,6 +1730,7 @@ SFUNC size_dialog
         jmp 2f
 1:      movups xmm0, xmmword ptr [rsp + 32]
         movups xmmword ptr [rip + O + OV_SEL], xmm0
+        call ov_rot_reset
         call sel_changed
         add rsp, 56
         jmp refresh
@@ -1720,6 +1803,7 @@ ENDF
 #define C_MUP 15
 #define C_FOCUS 16
 #define C_MENU 17
+#define C_KEYUP 18
 #define MSG_LIMIT 0x0216                /* the map's size: up to WM_CAPTURECHANGED; WM_DPICHANGED is above */
         .if MSG_LIMIT != W_WM_CAPTURECHANGED + 1
         .error "message map size"
@@ -1743,10 +1827,14 @@ ENDF
         .byte C_CANCEL
         .org .Lp_map + W_WM_KEYDOWN
         .byte C_KEY
+        .org .Lp_map + 0x0101           /* WM_KEYUP */
+        .byte C_KEYUP
         .org .Lp_map + W_WM_CHAR
         .byte C_CHAR
         .org .Lp_map + W_WM_SYSKEYDOWN
         .byte C_KEY
+        .org .Lp_map + 0x0105           /* WM_SYSKEYUP */
+        .byte C_KEYUP
         .org .Lp_map + W_WM_TIMER
         .byte C_TIMER
         .org .Lp_map + 0x0117           /* WM_INITMENUPOPUP */
@@ -1881,6 +1969,17 @@ HFUNC ov_proc, 16
         cmp byte ptr [rip + O + OV_PRESENT_LOST], 0
         jne .Lp_recover
         jmp .Lp_zero
+.Lp_keyup:
+        cmp dword ptr [rip + O + OV_DRAG], DR_ROTATE
+        jne .Lp_def
+        cmp r8d, W_VK_SHIFT
+        je 9f
+        cmp r8d, 0x12                   /* VK_MENU (Alt) */
+        jne .Lp_def
+9:      mov rcx, qword ptr [rip + O + OV_CUR]
+        call ov_rot_update
+        call refresh
+        jmp .Lp_zero
 .Lp_recover:
         mov ecx, dword ptr [rip + O + OV_SESSION]
         call ov_recover_gdi
@@ -1929,7 +2028,10 @@ HFUNC ov_proc, 16
         cmp dword ptr [rip + O + OV_DRAG], DR_DRAW
         jne 1f
         call end_draw
-1:      call end_grab
+1:      cmp dword ptr [rip + O + OV_DRAG], DR_ROTATE
+        jne 2f
+        call ov_rot_end
+2:      call end_grab
         mov dword ptr [rip + O + OV_DRAG], DR_NONE
         mov word ptr [rip + O + OV_LDOWN], 0    /* O.ldown = O.rubber = false */
         call refresh
@@ -1958,6 +2060,7 @@ ENDF
         .long .Lp_mup - .Lp_jt
         .long .Lp_focus - .Lp_jt
         .long .Lp_menu - .Lp_jt
+        .long .Lp_keyup - .Lp_jt
 
 /* ---- start-up ---------------------------------------------------------------------------- */
 

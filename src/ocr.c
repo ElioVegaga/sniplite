@@ -15,7 +15,8 @@
  * 1.6 times faster than batches), and a big picture from a scaled-up screen is given
  * to the detector smaller, never smaller than it would be on a 100% screen. The
  * loops of this file that touch every pixel use SSE2, which every x64 processor has. */
-#pragma GCC optimize("O2") /* the rest of the program is built for size; this file's loops are worth more */
+/* The per-pixel and detector loops below use #pragma GCC optimize("O2") with SSE2;
+ * setup and orchestration stay at the project's -Os. */
 #include "ocr.h"
 #include "ort.h"
 #include <emmintrin.h>
@@ -278,7 +279,90 @@ bool ocr_load(const WCHAR *dir, int threads)
     return good;
 }
 
+typedef struct {
+    int l, t, r, b; /* in the picture */
+    float score;
+    float cx, cy, ux, uy, ow, oh; /* slanted line (ow > 0): center, unit axis, oriented size */
+} Box;
+
+typedef struct {
+    int x0, x1, y; /* x1 inclusive */
+    int up;        /* a run of the same region nearer its first; itself for the first */
+    int l, r, b;   /* the region's box, kept in its first run (its top is that run's y) */
+    double area, sx, sy, sxx, sxy, syy; /* moments for slanted lines, kept in the first run */
+} Run;
+
+static inline double sqrt_d(double x) { return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x))); }
+
+/* Evaluate an elongated slanted region via 2x2 PCA moments. Returns:
+ *  1 = accepted slanted box written to *b
+ * -1 = slanted region rejected (score/size too low)
+ *  0 = upright/vertical region (use the axis-aligned fast path) */
+static int det_try_slanted(const Run *q, const float *p, int W, float inv, int w, int h, Box *b)
+{
+    double inva = 1.0 / q->area, mx = q->sx * inva, my = q->sy * inva;
+    double cxx = q->sxx * inva - mx * mx, cyy = q->syy * inva - my * my, cxy = q->sxy * inva - mx * my;
+    double diff = cxx - cyy, disc = sqrt_d(diff * diff + 4.0 * cxy * cxy);
+    double lam1 = 0.5 * (cxx + cyy + disc), lam2 = 0.5 * (cxx + cyy - disc);
+    double vx = diff >= 0.0 ? lam1 - cyy : cxy, vy = diff >= 0.0 ? cxy : lam1 - cxx;
+    double vlen = sqrt_d(vx * vx + vy * vy);
+    if (vlen <= 1e-6 || lam1 <= 4.0 * (lam2 > 0.25 ? lam2 : 0.25))
+        return 0;
+    float ux = (float)(vx / vlen), uy = (float)(vy / vlen);
+    if (ux < 0.0f) { ux = -ux; uy = -uy; }
+    float auy = uy < 0.0f ? -uy : uy;
+    if (auy <= 0.05f || ux <= 0.5f)
+        return 0;
+    int x0 = q->l, x1 = q->r, y0 = q->y, y1 = q->b;
+    float fmx = (float)mx, fmy = (float)my;
+    float umin = 1e9f, umax = -1e9f, vmin = 1e9f, vmax = -1e9f, osum = 0.0f;
+    int ocnt = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = y0; y <= y1; y++) {
+            const float *row = p + (size_t)y * W;
+            float dy = (float)y - fmy;
+            for (int x = x0; x <= x1; x++) {
+                float dx = (float)x - fmx;
+                float pu = dx * ux + dy * uy, pv = -dx * uy + dy * ux;
+                if (!pass) {
+                    if (row[x] <= DET_THRESH) continue;
+                    if (pu < umin) umin = pu;
+                    if (pu > umax) umax = pu;
+                    if (pv < vmin) vmin = pv;
+                    if (pv > vmax) vmax = pv;
+                } else if (pu >= umin && pu <= umax && pv >= vmin && pv <= vmax) {
+                    osum += row[x];
+                    ocnt++;
+                }
+            }
+        }
+        if (!pass && (umax - umin <= (vmax - vmin) * 1.3f || vmax - vmin < 2.0f))
+            return 0;
+    }
+    float ow = umax - umin, oh = vmax - vmin;
+    float oscore = ocnt ? osum / (float)ocnt : 0.0f;
+    float grow = ow * oh * BOX_GROW / (2.0f * (ow + oh));
+    if (oscore < BOX_THRESH || oh + 2.0f * grow < 5.0f)
+        return -1;
+    float uc = 0.5f * (umin + umax), vc = 0.5f * (vmin + vmax);
+    float cx = (fmx + uc * ux - vc * uy - DET_PAD) * inv;
+    float cy = (fmy + uc * uy + vc * ux - DET_PAD) * inv;
+    float fw = (ow + 2.0f * grow) * inv, fh = (oh + 2.0f * grow) * inv;
+    if (fw <= 3.0f || fh <= 3.0f)
+        return -1;
+    float hx = 0.5f * (fw * ux + fh * auy), hy = 0.5f * (fw * auy + fh * ux);
+    b->l = CLAMPI((int)(cx - hx + 0.5f), 0, w - 1);
+    b->t = CLAMPI((int)(cy - hy + 0.5f), 0, h - 1);
+    b->r = CLAMPI((int)(cx + hx + 0.5f), 0, w - 1);
+    b->b = CLAMPI((int)(cy + hy + 0.5f), 0, h - 1);
+    b->score = oscore;
+    b->cx = cx; b->cy = cy; b->ux = ux; b->uy = uy; b->ow = fw; b->oh = fh;
+    return 1;
+}
+
 /* ---- pixels to the numbers the networks want: a colour byte v becomes v / 127.5 - 1 ---- */
+#pragma GCC push_options
+#pragma GCC optimize("O2")
 
 /* The four pixels around a point blended with 8-bit weights (0..256 across, 0..256
  * down), all four channels at once, as four floats: blue, green, red, alpha. */
@@ -339,11 +423,6 @@ static void resize_map(int n, int sn, int *at, int *weight)
 }
 
 /* ---- finding the lines ---- */
-
-typedef struct {
-    int l, t, r, b; /* in the picture */
-    float score;
-} Box;
 
 typedef struct {
     float *t;    /* 3 planes (blue, green, red) of W x H */
@@ -430,14 +509,6 @@ static bool det_input(const uint32_t *px, int stride, int w, int h, float scale,
     return true;
 }
 
-/* A run of text pixels in one row. Runs that touch, across rows too, are one region:
- * each run points towards its region's first run, which carries the region's box. */
-typedef struct {
-    int x0, x1, y; /* x1 inclusive */
-    int up;        /* a run of the same region nearer its first; itself for the first */
-    int l, r, b;   /* the region's box, kept in its first run (its top is that run's y) */
-} Run;
-
 static int run_first(Run *run, int i)
 {
     while (run[i].up != i) {
@@ -508,6 +579,13 @@ static int det_boxes(const float *p, const DetIn *d, int w, int h, Box *out)
                     Run *q = &run[at++];
                     q->x1 = k * 64 + __builtin_ctzll(ends);
                     q->l = q->x0, q->r = q->x1, q->b = y;
+                    double a = q->x0, e = q->x1, len = e - a + 1.0, yy = y;
+                    q->area = len;
+                    q->sx = len * (a + e) * 0.5;
+                    q->sy = len * yy;
+                    q->sxx = (e * (e + 1.0) * (2.0 * e + 1.0) - (a - 1.0) * a * (2.0 * a - 1.0)) * (1.0 / 6.0);
+                    q->sxy = q->sx * yy;
+                    q->syy = len * yy * yy;
                 }
             }
             /* join with the runs of the row above that touch, corners included */
@@ -520,6 +598,12 @@ static int det_boxes(const float *p, const DetIn *d, int w, int h, Box *out)
                         run[keep].l = MINI(run[keep].l, run[gone].l);
                         run[keep].r = MAXI(run[keep].r, run[gone].r);
                         run[keep].b = MAXI(run[keep].b, run[gone].b);
+                        run[keep].area += run[gone].area;
+                        run[keep].sx += run[gone].sx;
+                        run[keep].sy += run[gone].sy;
+                        run[keep].sxx += run[gone].sxx;
+                        run[keep].sxy += run[gone].sxy;
+                        run[keep].syy += run[gone].syy;
                     }
                 }
                 run[i].x1 < run[j].x1 ? i++ : j++;
@@ -538,6 +622,11 @@ static int det_boxes(const float *p, const DetIn *d, int w, int h, Box *out)
         int bw = x1 - x0, bh = y1 - y0; /* as PaddleOCR measures: between the centres of the edge pixels */
         if (MINI(bw, bh) < 3)
             continue;
+        int sl = det_try_slanted(q, p, W, inv, w, h, &out[n]);
+        if (sl) {
+            if (sl > 0) n++;
+            continue;
+        }
         __m128 sum4 = _mm_setzero_ps();
         float sum = 0;
         for (int y = y0; y <= y1; y++) {
@@ -563,6 +652,7 @@ static int det_boxes(const float *p, const DetIn *d, int w, int h, Box *out)
         b->r = CLAMPI((int)(((float)x1 + grow - DET_PAD) * inv + 0.5f), 0, w - 1);
         b->b = CLAMPI((int)(((float)y1 + grow - DET_PAD) * inv + 0.5f), 0, h - 1);
         b->score = score;
+        b->ow = 0.0f;
         if (b->r - b->l > 3 && b->b - b->t > 3)
             n++;
     }
@@ -718,12 +808,41 @@ static bool decode(const float *p, int T, int C, Str *s, float *score)
     *score = kept ? sum / (float)kept : 0;
     return true;
 }
+#pragma GCC pop_options
+
+static void rec_fill_rot(const uint32_t *px, int stride, int img_w, int img_h, const Box *bx, float *t, int W, int rw)
+{
+    size_t plane = (size_t)W * REC_H;
+    float ux = bx->ux, uy = bx->uy, vx = -uy, vy = ux;
+    float sx_step = bx->ow / (float)rw, sy_step = bx->oh / (float)REC_H;
+    float ox = bx->cx - 0.5f * bx->ow * ux - 0.5f * bx->oh * vx;
+    float oy = bx->cy - 0.5f * bx->ow * uy - 0.5f * bx->oh * vy;
+    for (int y = 0; y < REC_H; y++) {
+        float lv = ((float)y + 0.5f) * sy_step;
+        float rx = ox + lv * vx + 0.5f * sx_step * ux;
+        float ry = oy + lv * vy + 0.5f * sx_step * uy;
+        float *b = t + (size_t)y * W, *g = b + plane, *r = g + plane;
+        for (int x = 0; x < rw; x++, rx += sx_step * ux, ry += sx_step * uy) {
+            int ix = (int)rx - ((int)rx > rx), iy = (int)ry - ((int)ry > ry);
+            int wx = (int)((rx - (float)ix) * 256.0f), wy = (int)((ry - (float)iy) * 256.0f);
+            int x0 = CLAMPI(ix, 0, img_w - 1), x1 = CLAMPI(ix + 1, 0, img_w - 1);
+            int y0 = CLAMPI(iy, 0, img_h - 1), y1 = CLAMPI(iy + 1, 0, img_h - 1);
+            const uint32_t *r0 = px + (size_t)y0 * stride, *r1 = px + (size_t)y1 * stride;
+            put3(sample(r0[x0], r0[x1], r1[x0], r1[x1], wx, wy), b + x, g + x, r + x);
+        }
+        if (rw < W) {
+            memset(b + rw, 0, (size_t)(W - rw) * sizeof(float));
+            memset(g + rw, 0, (size_t)(W - rw) * sizeof(float));
+            memset(r + rw, 0, (size_t)(W - rw) * sizeof(float));
+        }
+    }
+}
 
 /* The lines are read by several threads at once, each taking the next line off a
  * shared counter and running the recognizer for it itself. */
 typedef struct {
     const uint32_t *px;
-    int stride, nbox;
+    int stride, img_w, img_h, nbox;
     const Box *box;
     OcrLine *slot; /* one per box; .row holds the reading thread until the texts are merged */
     Scratch scratch[REC_WORKERS];
@@ -735,8 +854,8 @@ static bool read_one(Reading *j, int at, int who)
     const Box *b = &j->box[at];
     Scratch *sc = &j->scratch[who];
     int cw = b->r - b->l, ch = b->b - b->t;
-    bool turn = ch * 2 >= cw * 3;
-    float want = (float)REC_H * (turn ? (float)ch / (float)cw : (float)cw / (float)ch);
+    bool turn = b->ow <= 0.0f && ch * 2 >= cw * 3;
+    float want = (float)REC_H * (b->ow > 0.0f ? b->ow / b->oh : turn ? (float)ch / (float)cw : (float)cw / (float)ch);
     int rw = MAXI(1, (int)want + ((float)(int)want < want)), W = MAXI(REC_MIN_W, rw);
     size_t need = (size_t)W * REC_H * 3;
     if (need > sc->tcap) {
@@ -751,7 +870,10 @@ static bool read_one(Reading *j, int at, int who)
         sc->tcap = 0, sc->mapcap = 0;
         return fail(L"out of memory");
     }
-    rec_fill(j->px, j->stride, b, turn, sc->t, W, rw, sc->map);
+    if (b->ow > 0.0f)
+        rec_fill_rot(j->px, j->stride, j->img_w, j->img_h, b, sc->t, W, rw);
+    else
+        rec_fill(j->px, j->stride, b, turn, sc->t, W, rw, sc->map);
     OrtValue *res = NULL;
     float *p = NULL;
     int64_t shape[4] = {1, 3, REC_H, W}, dims[3];
@@ -788,7 +910,7 @@ static DWORD WINAPI read_thread(void *arg)
     return 0;
 }
 
-static bool read_lines(const uint32_t *px, int stride, const Box *box, int nbox, OcrOut *out)
+static bool read_lines(const uint32_t *px, int stride, int w, int h, const Box *box, int nbox, OcrOut *out)
 {
     Reading *j = mem_alloc(sizeof *j);
     out->line = mem_alloc((size_t)nbox * sizeof(OcrLine));
@@ -800,7 +922,7 @@ static bool read_lines(const uint32_t *px, int stride, const Box *box, int nbox,
         mem_free(j);
         return fail(L"out of memory");
     }
-    j->px = px, j->stride = stride, j->nbox = nbox, j->box = box;
+    j->px = px, j->stride = stride, j->img_w = w, j->img_h = h, j->nbox = nbox, j->box = box;
     HANDLE th[REC_WORKERS];
     int nth = 0, want = MINI(G.workers, nbox) - 1;
     for (; nth < want; nth++)
@@ -935,7 +1057,7 @@ static bool run_band(const uint32_t *px, int stride, int w, int h, float screen,
     out->ms_find = now_ms() - t0;
     good = nbox >= 0;
     if (nbox > 0)
-        good = read_lines(px, stride, box, nbox, out);
+        good = read_lines(px, stride, w, h, box, nbox, out);
     mem_free(box);
     if (!good)
         ocr_free(out);

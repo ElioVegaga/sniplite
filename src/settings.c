@@ -900,6 +900,8 @@ static void show_exit_mode(HWND page, const Config *cfg)
 static void page_command(HWND page, int id, int code, HWND ctl)
 {
     WCHAR path[MAX_PATH], arg[MAX_PATH + 16];
+    if (ctl && (code == CBN_SELCHANGE || code == CBN_SELENDOK || code == CBN_SELENDCANCEL || code == CBN_CLOSEUP))
+        invalidate_combo_face(ctl);
     if (id == IDC_LANG) {
         if (code == CBN_SELENDCANCEL)
             SendMessageW(ctl, CB_SETCURSEL, (WPARAM)(lang_choice() + 1), 0);

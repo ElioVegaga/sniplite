@@ -631,10 +631,16 @@ FUNC show_overlay
         movsd qword ptr [rsp + SO_T1], xmm0
         lea rcx, OV(OV_VIS)
         call compute_visual
-        movups xmm0, xmmword ptr OV(OV_VIS + VIS_BRIGHT)
+        call ov_rot_active
+        test al, al
+        jz 8f
+        call ov_rot_dc_dim
+        jmp 9f
+8:      movups xmm0, xmmword ptr OV(OV_VIS + VIS_BRIGHT)
         movups xmmword ptr [rsp + SO_VAL], xmm0
         lea rcx, [rsp + SO_VAL]
         call pr_dim
+9:
         /* Shown by ov_begin (ebx 0): Windows marks the whole new window for painting,
          * but the UI layer is still transparent from pr_end, so only the UI parts
          * need painting. Repainting all of it cost 10 to 15 ms per capture (13.8
@@ -825,6 +831,7 @@ FUNC ov_cancel
         mov dword ptr OV(OV_FBUF_CAP), 0
         call free_fonts
         call draw_release
+        call ov_rot_reset
         mov byte ptr [rip + ov_auto_copy], 0
         mov byte ptr OV(OV_ACTIVE), 0
         cmp byte ptr [rip + image_editing], 0
@@ -1152,6 +1159,7 @@ FUNC ov_begin_ex
         mov dword ptr OV(OV_PHASE), PH_SELECT
         mov word ptr OV(OV_LDOWN), 0    /* ldown, rubber */
         mov dword ptr OV(OV_DRAG), DR_NONE
+        call ov_rot_reset
         mov dword ptr OV(OV_TOOL), T_NONE
         call size_reset
         mov dword ptr OV(OV_SIZE_IDX), 1
@@ -1314,6 +1322,13 @@ FUNC output_image
         ALLOC 56
         ENDPROLOG
         mov rbx, rcx
+        call ov_rot_active
+        test al, al
+        jz .Loi_unrot
+        mov rcx, rbx
+        call ov_rot_output_image
+        jmp .Loi_ret
+.Loi_unrot:
         cmp byte ptr OV(OV_SHOT + SHOT_GAPS), 0
         je .Loi_canvas_check
         lea rcx, OV(OV_SHOT)
@@ -1842,6 +1857,7 @@ SFUNC take_sel
         mov dword ptr OV(OV_SEL + RC_B), r11d
         mov word ptr OV(OV_LDOWN), 0    /* rubber, ldown */
         mov dword ptr OV(OV_DRAG), DR_NONE
+        call ov_rot_reset
         mov byte ptr [rip + ov_auto_copy], 0
         SNAP_END
         call canvas_free
@@ -2014,7 +2030,17 @@ FUNC hit_edges
         PUSHREG rbx
         PUSHREG rsi
         PUSHREG rdi
+        ALLOC 32
         ENDPROLOG
+        mov rbx, rcx
+        call ov_rot_active
+        test al, al
+        jz .Lhe_unrot
+        mov rcx, rbx
+        call ov_rot_hit_edges
+        jmp .Lhe_ret
+.Lhe_unrot:
+        mov rcx, rbx
         mov r8, rcx
         shr r8, 32                      /* p.y */
         SPX r9d, .Lf7
@@ -2193,6 +2219,7 @@ FUNC hit_edges
         jg .Lhe_ret
         or eax, EDGE_B
 .Lhe_ret:
+        add rsp, 32
         pop rdi
         pop rsi
         pop rbx
@@ -2202,37 +2229,7 @@ ENDF
 /* HCURSOR edge_cursor(int e) */
 FUNC edge_cursor
         ENDPROLOG
-        test ecx, END_A | END_B
-        jnz .Lec_move
-        mov eax, ecx
-        and eax, EDGE_L | EDGE_T
-        cmp eax, EDGE_L | EDGE_T
-        je .Lec_nwse
-        mov eax, ecx
-        and eax, EDGE_R | EDGE_B
-        cmp eax, EDGE_R | EDGE_B
-        je .Lec_nwse
-        mov eax, ecx
-        and eax, EDGE_R | EDGE_T
-        cmp eax, EDGE_R | EDGE_T
-        je .Lec_nesw
-        mov eax, ecx
-        and eax, EDGE_L | EDGE_B
-        cmp eax, EDGE_L | EDGE_B
-        je .Lec_nesw
-        mov rax, qword ptr OV(OV_C_NS)
-        test ecx, EDGE_L | EDGE_R
-        cmovnz rax, qword ptr OV(OV_C_WE)
-        ret
-.Lec_move:
-        mov rax, qword ptr OV(OV_C_MOVE)
-        ret
-.Lec_nwse:
-        mov rax, qword ptr OV(OV_C_NWSE)
-        ret
-.Lec_nesw:
-        mov rax, qword ptr OV(OV_C_NESW)
-        ret
+        jmp ov_rot_edge_cursor
 ENDF
 
 /* int grab_target(POINT p): which annotation a press at p grabs. With no tool the one
@@ -2340,7 +2337,7 @@ ENDF
 /* HCURSOR cursor_for(POINT p) */
 HFUNC cursor_for, 48
         PUSHREG rbx
-        ALLOC 32
+        ALLOC 48
         ENDPROLOG
         mov rbx, rcx
         cmp byte ptr OV(OV_STYLE_PICK), 0
@@ -2362,6 +2359,8 @@ HFUNC cursor_for, 48
         je .Lcf_draw_cursor
         cmp eax, DR_BAR
         je .Lcf_move
+        cmp eax, DR_ROTATE
+        je .Lcf_rotate
         cmp eax, DR_BUTTON
         je .Lcf_arrow
         call tb_hit                     /* rcx = p */
@@ -2378,6 +2377,10 @@ HFUNC cursor_for, 48
         call hit_edges
         test eax, eax
         jnz .Lcf_edge
+        mov rcx, rbx
+        call ov_rot_hit
+        test al, al
+        jnz .Lcf_rotate
 .Lcf_active_tool:
         mov eax, dword ptr OV(OV_TOOL)
         cmp eax, T_TEXT
@@ -2414,16 +2417,12 @@ HFUNC cursor_for, 48
 .Lcf_ibeam:
         mov rax, qword ptr OV(OV_C_IBEAM)
 .Lcf_in:                                /* rax if p is in the selection, else the arrow */
-        mov ecx, ebx
-        shr rbx, 32
-        cmp ecx, dword ptr OV(OV_SEL + RC_L)
-        jl .Lcf_arrow
-        cmp ecx, dword ptr OV(OV_SEL + RC_R)
-        jge .Lcf_arrow
-        cmp ebx, dword ptr OV(OV_SEL + RC_T)
-        jl .Lcf_arrow
-        cmp ebx, dword ptr OV(OV_SEL + RC_B)
-        jge .Lcf_arrow
+        mov qword ptr [rsp + 32], rax
+        mov rcx, rbx
+        call ov_rot_has
+        test al, al
+        jz .Lcf_arrow
+        mov rax, qword ptr [rsp + 32]
         jmp .Lcf_ret
 .Lcf_tool:                              /* with a tool only the pick can be taken; */
         cmp dword ptr OV(OV_PICK), 0    /* typing, a press only ends the text */
@@ -2448,10 +2447,13 @@ HFUNC cursor_for, 48
 .Lcf_cross:
         mov rax, qword ptr OV(OV_C_CROSS)
         jmp .Lcf_ret
+.Lcf_rotate:
+        call ov_rot_cursor
+        jmp .Lcf_ret
 .Lcf_arrow:
         mov rax, qword ptr OV(OV_C_ARROW)
 .Lcf_ret:
-        add rsp, 32
+        add rsp, 48
         pop rbx
         ret
 .Lcf_resize:
@@ -2463,7 +2465,7 @@ HFUNC cursor_for, 48
 .Lcf_edge:
         mov ecx, eax
 .Lcf_ec:
-        add rsp, 32
+        add rsp, 48
         pop rbx
         jmp edge_cursor
 ENDF

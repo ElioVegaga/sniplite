@@ -52,6 +52,7 @@
 #define DR_AMOVE                     5
 #define DR_AGRAB                     6
 #define DR_BAR                       9
+#define DR_ROTATE                    10
 #define DR_SLIDER                    8
 #define DR_TSEL                      7 /* selecting in the text being typed */
 #define EDGE_L                       1

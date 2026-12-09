@@ -1343,6 +1343,27 @@ HFUNC place_label, 48
         mov rbx, rcx
         ST_ENSURE
         JEMPTY(rbx + VIS_BRIGHT, .Lpl_ret)
+        call ov_rot_show_arrow
+        test al, al
+        jz .Lpl_unrot
+        lea rcx, [rbx + VIS_LABEL_TEXT]
+        lea rdx, [rsp + 32]
+        lea r8, [rsp + 36]
+        call ov_rot_label_text
+        lea rax, [rbx + VIS_LABEL_TEXT]
+        mov r8, rax
+8:      cmp word ptr [r8], 0
+        je 9f
+        add r8, 2
+        jmp 8b
+9:      sub r8, rax
+        shr r8d, 1
+        call tx_check
+        mov rcx, qword ptr Ov(OV_FONT_UI)
+        lea rdx, [rbx + VIS_LABEL_TEXT]
+        call text_size
+        jmp 2f
+.Lpl_unrot:
         mov esi, dword ptr [rbx + VIS_BRIGHT + RC_R]
         sub esi, dword ptr [rbx + VIS_BRIGHT + RC_L]    /* w */
         mov edi, dword ptr [rbx + VIS_BRIGHT + RC_B]
@@ -2269,7 +2290,15 @@ FUNC compute_visual
         mov rdx, rcx
         lea r8, [rsp + CV_PB]
         call ovp_union
-        mov eax, dword ptr Ov(OV_ACT_VER)
+        cmp byte ptr Ov(OV_DC), 0
+        jne 7f
+        lea rcx, [rsp + CV_T]
+        call ov_rot_arrow_rect
+        lea rcx, [rbx + VIS_ACT]
+        mov rdx, rcx
+        lea r8, [rsp + CV_T]
+        call ovp_union
+7:      mov eax, dword ptr Ov(OV_ACT_VER)
         mov dword ptr [rbx + VIS_ACT_VER], eax
         mov eax, dword ptr Ov(OV_CANVAS_VER)
         mov dword ptr [rbx + VIS_CANVAS_VER], eax
@@ -2606,7 +2635,18 @@ HFUNC refresh, 32
         cmp byte ptr [rsp + RF_SCH], 0
         je 2f
         lea r12d, [r12 + r12 + 8]
-2:      REQ([rsp+RF_N+VIS_BRIGHT], [rbx+VIS_BRIGHT])
+2:      lea rcx, [rsp + RF_CU]
+        lea rdx, [rsp + RF_TMP]
+        mov r8d, r12d
+        call ov_rot_gdi_dirty
+        test al, al
+        jz 20f
+        lea rcx, [rsp + RF_CU]
+        call inv_rect
+        lea rcx, [rsp + RF_TMP]
+        call inv_rect
+        jmp .Lrf_label
+20:     REQ([rsp+RF_N+VIS_BRIGHT], [rbx+VIS_BRIGHT])
         jne 3f
         mov al, byte ptr [rsp + RF_N + VIS_HANDLES]
         cmp al, byte ptr [rbx + VIS_HANDLES]
@@ -2966,6 +3006,12 @@ SFUNC live_area
         mov rdx, rbx
         mov r8, rsi
         call ovp_union
+        lea rcx, [rsp + LA_T]
+        call ov_rot_arrow_rect
+        mov rcx, rsi
+        mov rdx, rsi
+        lea r8, [rsp + LA_T]
+        call ovp_union
 9:      add rsp, 120
         pop rsi
         pop rbx
@@ -3232,6 +3278,57 @@ SFUNC ovp_sync
         call sh_check
         lea rbx, Ov(OV_VIS)
         lea r12, [rip + .Lsh]
+        /* Ensure the handle surface exists before rotated or unrotated placement. */
+        xor r8d, r8d
+        cmp byte ptr [rbx + VIS_HANDLES], 0
+        je .Lsy_rot_chk
+        lea rdx, [rbx + VIS_BRIGHT]
+        JEMPTY(rdx, .Lsy_rot_chk)
+        mov eax, dword ptr [rip + .Lhs]
+        cmp eax, dword ptr [r12 + SH_HS]
+        je .Lsy_hs_ok
+        mov qword ptr [rsp + SY_R], 0
+        mov dword ptr [rsp + SY_R + RC_R], eax
+        mov dword ptr [rsp + SY_R + RC_B], eax
+        mov ecx, PR_HANDLE
+        lea rdx, [rsp + SY_R]
+        lea r8, [rsp + SY_R]
+        mov r9d, PASS_HANDLE
+        call paint_part
+        mov byte ptr [r12 + SH_HN], 0
+        mov dword ptr [r12 + SH_HS], 0
+        xor r8d, r8d
+        test eax, eax
+        jz .Lsy_rot_chk
+        mov eax, dword ptr [rip + .Lhs]
+        mov dword ptr [r12 + SH_HS], eax
+.Lsy_hs_ok:
+        mov r8d, 1
+.Lsy_rot_chk:
+        mov ecx, dword ptr [rip + .Lborder]
+        mov edx, dword ptr [rip + .Lhs]
+        call ov_rot_dc_sync
+        cmp eax, 3
+        je .Lsy_clip
+        cmp eax, 1
+        jne .Lsy_not_rot
+        mov byte ptr [rip + .Lsent], 1
+        mov byte ptr [r12 + SH_DIRTY], 1
+        mov byte ptr [r12 + SH_DIRTY + 1], 1
+        jmp .Lsy_clip
+.Lsy_not_rot:
+        cmp eax, 2
+        jne .Lsy_unrot
+        mov byte ptr [rip + .Lsent], 1
+        mov byte ptr [r12 + SH_DIRTY], 1
+        mov byte ptr [r12 + SH_DIRTY + 1], 1
+        xorps xmm0, xmm0
+        movdqu xmmword ptr [r12 + SH_FRAME], xmm0
+        movdqu xmmword ptr [r12 + SH_FRAME + 16], xmm0
+        movdqu xmmword ptr [r12 + SH_FRAME + 32], xmm0
+        movdqu xmmword ptr [r12 + SH_FRAME + 48], xmm0
+        mov byte ptr [r12 + SH_HN], 0
+.Lsy_unrot:
         /* the frame */
         lea rcx, [rsp + SY_FR]
         call frame_rects
@@ -3250,32 +3347,13 @@ SFUNC ovp_sync
         add eax, 16
         cmp eax, 64
         jb 2b
-1:      /* the handles: their surface, once per size, then their places */
+1:      /* the handles: their places */
         cmp byte ptr [rbx + VIS_HANDLES], 0
         je .Lsy_noh
         lea rdx, [rbx + VIS_BRIGHT]
         JEMPTY(rdx, .Lsy_noh)
-        mov eax, dword ptr [rip + .Lhs]
-        cmp eax, dword ptr [r12 + SH_HS]
-        je 3f
-        mov qword ptr [rsp + SY_R], 0
-        mov dword ptr [rsp + SY_R + RC_R], eax
-        mov dword ptr [rsp + SY_R + RC_B], eax
-        mov ecx, PR_HANDLE
-        lea rdx, [rsp + SY_R]
-        lea r8, [rsp + SY_R]
-        mov r9d, PASS_HANDLE
-        call paint_part
-        mov byte ptr [r12 + SH_HN], 0           /* placed and shown again below */
-        mov dword ptr [r12 + SH_HS], 0
-        test eax, eax
-        jnz 12f
-        xor ecx, ecx                            /* no picture: none shown */
-        xor edx, edx
-        call pr_handles
-        jmp .Lsy_clip
-12:     mov eax, dword ptr [rip + .Lhs]
-        mov dword ptr [r12 + SH_HS], eax
+        cmp dword ptr [r12 + SH_HS], 0
+        je .Lsy_noh
 3:      lea rcx, [rsp + SY_HP]
         call handle_pos
         cmp byte ptr [r12 + SH_HN], 8
@@ -3559,6 +3637,24 @@ SFUNC refresh_dc
         lea rdx, [rsp + RD_PD]
         call live_area
         /* the bright area: the dimming; editing, the live parts it now covers or uncovers */
+        lea rcx, [rsp + RD_X]
+        lea rdx, [rsp + RD_TMP]
+        call ov_rot_dc_dirty
+        test al, al
+        jz .Lrd_bright
+        mov byte ptr [rip + .Lsent], 1
+        cmp dword ptr Ov(OV_NANN), 0
+        jne .Lrd_rot_inv
+        cmp byte ptr Ov(OV_HAS_ACT), 0
+        jne .Lrd_rot_inv
+        cmp byte ptr Ov(OV_TE_ON), 0
+        je .Lrd_bright
+.Lrd_rot_inv:
+        lea rcx, [rsp + RD_X]
+        call inv_rect
+        lea rcx, [rsp + RD_TMP]
+        call inv_rect
+.Lrd_bright:
         REQ([rsp+RD_N+VIS_BRIGHT], [rbx+VIS_BRIGHT])
         jne 1f
         mov al, byte ptr [rsp + RD_N + VIS_HANDLES]
@@ -3566,7 +3662,10 @@ SFUNC refresh_dc
         jne 1f
         cmp byte ptr [rsp + RD_SCH], 0
         je .Lrd_live
-1:      RCOPY([rsp+RD_TMP], [rsp+RD_N+VIS_BRIGHT])
+1:      call ov_rot_active
+        test al, al
+        jnz .Lrd_live
+        RCOPY([rsp+RD_TMP], [rsp+RD_N+VIS_BRIGHT])
         mov byte ptr [rip + .Lsent], 1
         lea rcx, [rsp + RD_TMP]
         call pr_dim
@@ -3987,7 +4086,14 @@ FUNC compose_gdi
         ENDPROLOG
         mov rsi, rcx
         RCOPY([rsp+CG_B], [rdx])
-        CPU_READY
+        call ov_rot_active
+        test al, al
+        jz 0f
+        mov rcx, rsi
+        lea rdx, [rsp + CG_B]
+        call ov_rot_compose_gdi
+        jmp .Lcg_ret
+0:      CPU_READY
         RCOPY([rsp+CG_BR], Ov(OV_VIS+VIS_BRIGHT))
         xorps xmm0, xmm0
         movdqu xmmword ptr [rsp + CG_CR], xmm0
@@ -4283,7 +4389,14 @@ FUNC draw_frame
         cmp byte ptr Ov(OV_PICKER), 0  /* the picker has no selection frame */
         jne .Ldf_ret
         JEMPTY(rsi + VIS_BRIGHT, .Ldf_ret)
-        ST_ENSURE
+        call ov_rot_active
+        test al, al
+        jz 0f
+        mov rcx, rbx
+        movzx edx, byte ptr [rsi + VIS_HANDLES]
+        call ov_rot_draw_frame
+        jmp .Ldf_ret
+0:      ST_ENSURE
         mov edi, dword ptr [rip + .Lborder]
         lea rcx, [rsp + 32]
         lea rdx, [rsi + VIS_BRIGHT]
@@ -4500,6 +4613,8 @@ FUNC draw_pick
 4:      inc esi
         jmp 3b
 .Ldp_ret:
+        mov rcx, rbx
+        call ov_rot_draw_arrow
         add rsp, 184
         pop r14
         pop r13
@@ -5824,6 +5939,15 @@ SFUNC paint_rect
         lea rcx, [rsp + PB_S]
         lea rdx, [rsp + PB_TMP]
         call alpha_fix
+        cmp byte ptr Ov(OV_DC), 0
+        je 9f
+        cmp byte ptr [rip + .Lpass], PASS_UI
+        jne 9f
+        cmp dword ptr Ov(OV_PHASE), PH_EDIT
+        jne 9f
+        lea rcx, [rsp + PB_S]
+        lea rdx, [rsp + PB_B]
+        call ov_rot_mask_band
 9:      test r14d, D_FIX_ALL                    /* the label, the magnifier, the bars */
         jz 4f
         RCOPY([rsp+PB_TMP], [rsp+PB_B])

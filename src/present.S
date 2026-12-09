@@ -695,6 +695,7 @@ FUNC pr_end
         cmp esi, 8
         jb 8b
         mov byte ptr [rbx + P_HANDON], 0
+        call pr_handles_clear_xform
         xor esi, esi
 10:     movzx eax, byte ptr [rbx + P_PARTON]
         bt eax, esi
@@ -1026,6 +1027,166 @@ FUNC pr_dim
         pop r13
         pop r12
         pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
+/* Helper for pr_dim_xform / pr_frame_xform:
+ * ecx = offset of visual[4], edx = offset of 1x1 surface, r8d = offset of on-flag, r9 = float m[24]. */
+SFUNC set_4_xform
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG r12
+        PUSHREG r13
+        ALLOC 32
+        ENDPROLOG
+        lea rbx, [rip + g_pr]
+        cmp qword ptr [rbx + P_DC], 0
+        je 9f
+        mov ecx, ecx
+        lea rsi, [rbx + rcx]
+        mov edx, edx
+        mov rdi, qword ptr [rbx + rdx]
+        mov r8d, r8d
+        mov r13, r9
+        cmp byte ptr [rbx + r8], 0
+        jne 3f
+        mov byte ptr [rbx + r8], 1
+        xor r12d, r12d
+1:      mov rcx, qword ptr [rsi + r12*8]
+        test rcx, rcx
+        jz 2f
+        mov rdx, rdi
+        COM VI_SET_CONTENT
+2:      inc r12d
+        cmp r12d, 4
+        jb 1b
+3:      xor r12d, r12d
+4:      mov rcx, qword ptr [rsi + r12*8]
+        test rcx, rcx
+        jz 5f
+        mov rdx, r13
+        COM VI_SET_TRANSFORM
+5:      add r13, 24
+        inc r12d
+        cmp r12d, 4
+        jb 4b
+9:      add rsp, 32
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
+/* void pr_dim_xform(const float m[24]) */
+FUNC pr_dim_xform
+        ENDPROLOG
+        mov r9, rcx
+        mov ecx, P_DIMV
+        mov edx, P_DIMS
+        mov r8d, P_DIMON
+        jmp set_4_xform
+ENDF
+
+/* void pr_frame_xform(const float m[24]) */
+FUNC pr_frame_xform
+        ENDPROLOG
+        mov r9, rcx
+        mov ecx, P_FRAMEV
+        mov edx, P_FRAMES
+        mov r8d, P_FRAMEON
+        jmp set_4_xform
+ENDF
+
+/* void pr_handles_xform(const float m[48], int n) */
+FUNC pr_handles_xform
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG r12
+        PUSHREG r13
+        ALLOC 32
+        ENDPROLOG
+        lea rbx, [rip + g_pr]
+        cmp qword ptr [rbx + P_DC], 0
+        je 9f
+        mov rdi, rcx
+        mov r12d, edx
+        xor esi, esi
+1:      mov r13, qword ptr [rbx + rsi*8 + P_HANDV]
+        test r13, r13
+        jz 8f
+        cmp esi, r12d
+        jge 5f
+        test rdi, rdi
+        jz 5f
+        cmp qword ptr [rbx + P_PARTS + PART_HANDLE * 8], 0
+        je 5f
+        mov rcx, r13
+        xorps xmm1, xmm1
+        COM VI_SET_OFFSET_X
+        mov rcx, r13
+        xorps xmm1, xmm1
+        COM VI_SET_OFFSET_Y
+        mov rcx, r13
+        imul rax, rsi, 24
+        lea rdx, [rdi + rax]
+        COM VI_SET_TRANSFORM
+        movzx eax, byte ptr [rbx + P_HANDON]
+        bt eax, esi
+        jc 8f
+        bts eax, esi
+        mov byte ptr [rbx + P_HANDON], al
+        mov rcx, r13
+        mov rdx, qword ptr [rbx + P_PARTS + PART_HANDLE * 8]
+        COM VI_SET_CONTENT
+        jmp 8f
+5:      movzx eax, byte ptr [rbx + P_HANDON]
+        btr eax, esi
+        jnc 8f
+        mov byte ptr [rbx + P_HANDON], al
+        mov rcx, r13
+        xor edx, edx
+        COM VI_SET_CONTENT
+8:      inc esi
+        cmp esi, 8
+        jb 1b
+9:      add rsp, 32
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
+/* void pr_handles_clear_xform(void) */
+FUNC pr_handles_clear_xform
+        PUSHREG rbx
+        PUSHREG rsi
+        ALLOC 56
+        ENDPROLOG
+        lea rbx, [rip + g_pr]
+        cmp qword ptr [rbx + P_DC], 0
+        je 9f
+        mov dword ptr [rsp + 32], 0x3F800000    /* identity 3x2: {1, 0, 0, 1, 0, 0} */
+        mov qword ptr [rsp + 36], 0
+        mov dword ptr [rsp + 44], 0x3F800000
+        mov qword ptr [rsp + 48], 0
+        xor esi, esi
+1:      mov rcx, qword ptr [rbx + rsi*8 + P_HANDV]
+        test rcx, rcx
+        jz 2f
+        lea rdx, [rsp + 32]
+        COM VI_SET_TRANSFORM
+2:      inc esi
+        cmp esi, 8
+        jb 1b
+9:      add rsp, 56
         pop rsi
         pop rbx
         ret

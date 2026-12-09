@@ -616,8 +616,13 @@ static void combo_face(HWND h, HDC dc)
     COLORREF bg = style.high ? GetSysColor(COLOR_WINDOW) : style.field;
     COLORREF fg = enabled ? style.ink : style.muted;
     shape(dc, r, dip(h, 9), bg);
-    WCHAR txt[256];
-    GetWindowTextW(h, txt, COUNTOF(txt));
+    WCHAR txt[256] = {0};
+    int cur = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+    if (cur >= 0) {
+        int len = (int)SendMessageW(h, CB_GETLBTEXTLEN, (WPARAM)cur, 0);
+        if (len >= 0 && len < COUNTOF(txt))
+            SendMessageW(h, CB_GETLBTEXT, (WPARAM)cur, (LPARAM)txt);
+    }
     HGDIOBJ old = SelectObject(dc, style.body);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, fg);
@@ -665,6 +670,13 @@ static void fit_combo_cover(HWND h, HWND cover)
         SetWindowPos(cover, HWND_TOP, 0, 0, r.right, r.bottom, SWP_NOACTIVATE);
 }
 #define PREF_COMBO_COVER 1
+static void invalidate_combo_face(HWND h)
+{
+    if (!IsWindow(h))
+        return;
+    HWND cover = GetDlgItem(h, PREF_COMBO_COVER);
+    InvalidateRect(cover ? cover : h, NULL, FALSE);
+}
 static LRESULT CALLBACK pref_combo_proc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
 {
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT || (msg == WM_PRINT && (l & PRF_CLIENT))) {
@@ -681,13 +693,10 @@ static LRESULT CALLBACK pref_combo_proc(HWND h, UINT msg, WPARAM w, LPARAM l, UI
     HWND cover = IsWindow(h) ? GetDlgItem(h, PREF_COMBO_COVER) : NULL;
     if (msg == WM_SIZE && cover)
         fit_combo_cover(h, cover);
-    if (msg == CB_SETCURSEL || msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE ||
-        msg == CB_SHOWDROPDOWN || msg == WM_KEYUP || msg == WM_MOUSELEAVE || msg == WM_CAPTURECHANGED ||
-        msg == WM_LBUTTONUP || msg == WM_UPDATEUISTATE || msg == WM_SETFONT) {
-        if (cover)
-            InvalidateRect(cover, NULL, FALSE);
-        else if (IsWindow(h))
-            InvalidateRect(h, NULL, FALSE);
-    }
+    if (msg == CB_SETCURSEL || msg == CB_RESETCONTENT || msg == CB_DELETESTRING || msg == WM_COMMAND ||
+        msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE || msg == CB_SHOWDROPDOWN ||
+        msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_MOUSEWHEEL || msg == WM_MOUSELEAVE ||
+        msg == WM_CAPTURECHANGED || msg == WM_LBUTTONUP || msg == WM_UPDATEUISTATE || msg == WM_SETFONT)
+        invalidate_combo_face(h);
     return result;
 }
