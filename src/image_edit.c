@@ -84,7 +84,7 @@ bool image_edit_shot(Shot *shot)
         int m_h = m.rcWork.bottom - m.rcWork.top;
         int bt = MAXI(1, (int)(1.5f * scale + 0.5f));
         RECT pr = {0};
-        bool has_pr = E.pin && GetWindowRect(E.pin, &pr);
+        bool has_pr = E.pin && pin_bounds(E.pin, &pr);
         int pr_w = has_pr ? (int)(pr.right - pr.left) : E.work.w;
         int pr_h = has_pr ? (int)(pr.bottom - pr.top) : E.work.h;
         int pin_x, pin_y;
@@ -102,6 +102,11 @@ bool image_edit_shot(Shot *shot)
             pin_x = has_pr ? (int)pr.left + (pr_w - vw) / 2 : m.rcWork.left + (m_w - vw) / 2;
             pin_y = has_pr ? (int)pr.top + (pr_h - vh) / 2 : m.rcWork.top + (m_h - bars - vh) / 2;
         }
+        /* A zoom anchored near one edge can put the logical center far beyond the monitor. */
+        if (has_pr && pr_w > m_w)
+            pin_x = CLAMPI(pin_x, m.rcWork.left, m.rcWork.right - vw);
+        if (has_pr && pr_h > m_h)
+            pin_y = CLAMPI(pin_y, m.rcWork.top, m.rcWork.bottom - vh);
         vx = pin_x - bt;
         vy = pin_y - bt;
         w = vw + 2 * bt;
@@ -477,13 +482,8 @@ void image_edit_cancel(void)
     img_destroy(&E.work);
     memset(&E, 0, sizeof E);
     if (pin && IsWindow(pin)) {
-        if (hidden) {
+        if (hidden || dx || dy)
             pin_restore(pin, NULL, dx, dy);
-        } else if (dx || dy) {
-            RECT wr;
-            if (GetWindowRect(pin, &wr))
-                SetWindowPos(pin, NULL, wr.left + dx, wr.top + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
     }
 }
 
