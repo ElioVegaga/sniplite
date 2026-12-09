@@ -455,7 +455,7 @@ void ov_rot_label_text(WCHAR *dst, int *out_w, int *out_h)
     *out_h = h;
     int tenths = round_f(R.angle * (1800.0f / PI_F));
     if (tenths == -1800) tenths = 1800;
-    int n = wsprintfW(dst, L"%d \x00D7 %d \x00B7 %s", w, h, tenths < 0 ? L"-" : L"");
+    int n = wsprintfW(dst, L"%d \x00D7 %d  %s", w, h, tenths < 0 ? L"-" : L"");
     int at = tenths < 0 ? -tenths : tenths;
     if (at % 10 == 0)
         wsprintfW(dst + n, L"%d\x00B0", at / 10);
