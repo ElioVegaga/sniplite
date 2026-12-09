@@ -589,7 +589,8 @@ bool pin_init(HINSTANCE inst, HWND daemon)
     P.daemon = daemon;
     P.top_all = true; /* until the settings say otherwise */
     WNDCLASSW wc = {0};
-    wc.style = CS_DBLCLKS | CS_DROPSHADOW;
+    /* A separate system shadow can outlive the layered bitmap's old bounds. */
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = pin_proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, IDC_SIZEALL);
