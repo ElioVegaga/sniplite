@@ -1059,6 +1059,10 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         }
         break;
     }
+    case PREF_REMEMBER_TOOLS:
+        S.cfg.remember_tools = IsDlgButtonChecked(page, id) == BST_CHECKED;
+        apply();
+        break;
     case IDC_PIN_TOP:
         S.cfg.pin_top = IsDlgButtonChecked(page, IDC_PIN_TOP) == BST_CHECKED;
         apply();
@@ -1177,6 +1181,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
                 return;
             }
         } else if (page == S.page[PG_CAPTURE]) {
+            S.cfg.remember_tools = d.remember_tools;
+            CheckDlgButton(page, PREF_REMEMBER_TOOLS, d.remember_tools);
             S.cfg.gdi = d.gdi;
             CheckRadioButton(page, IDC_DXGI, IDC_GDI, d.gdi ? IDC_GDI : IDC_DXGI);
             S.cfg.detect = d.detect;
@@ -1718,6 +1724,7 @@ static void populate_page(int i)
         CheckDlgButton(p, IDC_OPEN_CAPTURE, S.cfg.open_capture);
         break;
     case PG_CAPTURE:
+        CheckDlgButton(p, PREF_REMEMBER_TOOLS, S.cfg.remember_tools);
         for (int k = 0; k <= DETECT_ELEMENTS; k++)
             SendDlgItemMessageW(p, IDC_DETECT, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_DETECT_CONTROLS + k]);
         SendDlgItemMessageW(p, IDC_DETECT, CB_SETCURSEL, S.cfg.detect, 0);
@@ -1775,10 +1782,6 @@ static void populate_page(int i)
     case PG_OCR:
         SendDlgItemMessageW(p, IDC_O_BAR, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
         ocr_show();
-        break;
-    case PG_ABOUT:
-        SetDlgItemTextW(p, IDC_VERSION,
-                        SNIPLITE_PORTABLE ? L"SnipLite " SNIPLITE_VERSION L" portable" : L"SnipLite " SNIPLITE_VERSION);
         break;
     }
 }

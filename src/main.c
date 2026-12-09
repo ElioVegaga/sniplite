@@ -20,6 +20,7 @@
 #include "ov_layout.inc"
 #include <dwmapi.h>
 #include <emmintrin.h>
+#include <oleacc.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
@@ -27,6 +28,7 @@
 #define WM_APP_TRAY (WM_APP + 2)
 #define WM_APP_SETTINGS_DONE (WM_APP + 3)
 #define WM_APP_ALSO_FAILED (WM_APP + 6)
+#define WM_APP_SAVE_TOOLS (WM_APP + 35)
 #define EXIT_PENDING (IPC_PENDING - IPC_BASE) /* cmd_run: the answer comes when the capture is over */
 #define WM_APP_REC_DONE (WM_APP + 7) /* wParam 1: the helper could not be started; else lParam = RecDone* */
 #define TIMER_MENU_CAPTURE 1
@@ -77,6 +79,67 @@ uint8_t ov_auto_copy;
 extern uint8_t O[];                          /* the capture's state, laid out as ov_layout.inc says */
 extern const uint32_t kPalLight[], kPalDark[]; /* the colors of the capture's bars (ov_base.S), by P_* */
 extern const uint32_t *ui_pal;
+
+void invalidate_capture_order(void);
+static const signed char group_tools[][3] = {
+    [TOOL_SHAPE] = {T_RECT, T_ELLIPSE, T_STAR}, [TOOL_STROKE] = {T_LINE, T_ARROW},
+    [TOOL_BRUSH] = {T_PEN, T_MARKER},
+};
+static signed char session_tools[COUNTOF(group_tools)];
+static unsigned dirty_tools;
+
+static int tool_group_index(int id)
+{
+    if (id > 0)
+        for (int i = 0; i < COUNTOF(group_tools); i++)
+            if (id == group_tools[i][0] || id == group_tools[i][1] || id == group_tools[i][2])
+                return i;
+    return -1;
+}
+
+static void toolbar_set_pref(int field, int value)
+{
+    if (D.cfg.toolbar[field] != value) {
+        D.cfg.toolbar[field] = value;
+        dirty_tools |= 1u << field;
+    }
+}
+
+static void toolbar_flush(void)
+{
+    if (dirty_tools && config_save_toolbar(D.cfg.toolbar, dirty_tools))
+        dirty_tools = 0;
+}
+
+void toolbar_session_begin(void)
+{
+    for (int i = 0; i < COUNTOF(group_tools); i++) {
+        int index = D.cfg.remember_tools ? D.cfg.toolbar[i] : 0;
+        session_tools[i] = group_tools[i][index];
+    }
+    *(int *)(O + OV_LINE_STYLE) = D.cfg.toolbar[TOOL_LINE_PATTERN];
+    *(int *)(O + OV_ARROW_STYLE) = D.cfg.toolbar[TOOL_ARROW_PATTERN] * 2 + D.cfg.toolbar[TOOL_ARROW_HEAD];
+    invalidate_capture_order();
+}
+
+void toolbar_remember(int id)
+{
+    int i = tool_group_index(id);
+    if (i < 0 || session_tools[i] == id)
+        return;
+    session_tools[i] = (signed char)id;
+    if (D.cfg.remember_tools)
+        toolbar_set_pref(i, id == group_tools[i][0] ? 0 : id == group_tools[i][1] ? 1 : 2);
+    invalidate_capture_order();
+}
+
+void toolbar_remember_styles(void)
+{
+    int arrow = *(const int *)(O + OV_ARROW_STYLE);
+    toolbar_set_pref(TOOL_LINE_PATTERN, *(const int *)(O + OV_LINE_STYLE));
+    toolbar_set_pref(TOOL_ARROW_HEAD, arrow & 1);
+    toolbar_set_pref(TOOL_ARROW_PATTERN, arrow >> 1);
+}
 
 /* ---- hotkeys --------------------------------------------------------------------- */
 
@@ -904,9 +967,14 @@ bool settings_open(const WCHAR *page)
 /* sniplite.ini again: the preferences window saves every change, the language too. */
 static void reload(void)
 {
+    toolbar_flush();
     lang_init(NULL);
     Config c;
     config_load(&c);
+    /* Keep unsaved choices available for a retry if the INI was temporarily locked. */
+    for (unsigned fields = dirty_tools, i = 0; fields; fields >>= 1, ++i)
+        if (fields & 1)
+            c.toolbar[i] = D.cfg.toolbar[i];
     ov_palette_load(c.palette);
     ocr_refresh(); /* the module may have been installed or removed there: its buttons and hotkeys follow */
     D.hk_recording = false;
@@ -1904,6 +1972,8 @@ static RECT capture_selection(void)
 /* ov_cancel, while the selection is still there. A long screenshot tells its own end. */
 void capture_closing(void)
 {
+    if (dirty_tools)
+        PostMessageW(D.hwnd, WM_APP_SAVE_TOOLS, 0, 0);
     editor_hotkey_blur(*(HWND *)(O + OV_HWND));
     if (K.phase == CAP_LONG && !image_editing) {
         K.r = capture_selection();
@@ -2379,6 +2449,7 @@ typedef struct { int id; RECT rect; } ToolbarItem;
 _Static_assert(sizeof(ToolbarItem) == ITEM_BYTES, "toolbar item layout");
 int tb_items(const void *visual, ToolbarItem *items);
 void on_button(int id);
+void on_mouse_move(POINT p, int repaint);
 void refresh(void);
 #include "annotation_size.inc"
 #include "mosaic.inc"
@@ -2449,28 +2520,50 @@ void picker_readout(unsigned rgb, WCHAR *first, WCHAR *second)
     wsprintfW(first, L"#%06X", rgb & 0xffffff);
     wsprintfW(second, L"RGB  %u, %u, %u", (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
 }
-extern const int kTbOrder[TB_ITEMS];
 /* Geometry, rendering and hit testing consume the same visible order. */
-int capture_order[TB_ITEMS], capture_count;
+static const signed char bar_order[] = {
+    T_RECT, T_LINE, T_PEN, T_MOSAIC, T_TEXT, T_NUMBER, T_SPOT, T_LENS,
+    -1, B_UNDO, B_REDO, -1, B_LONG, B_REC, B_OCR, B_OCRCOPY, B_PIN, B_SAVE, B_CLOSE, B_OK
+};
+_Static_assert(COUNTOF(bar_order) == TB_ITEMS, "toolbar capacity");
+signed char capture_order[TB_ITEMS];
+int capture_count;
+static int order_mode = -1;
+static bool order_dirty;
+static unsigned short capture_order_age;
 extern int ovp_scale_key;
+
+unsigned toolbar_visual_stamp(void)
+{
+    return (capture_order_age << 3) | ov_toolbar_stroke_style(session_tools[TOOL_STROKE]);
+}
+
+void invalidate_capture_order(void)
+{
+    order_dirty = true;
+}
 
 void prepare_capture_order(void)
 {
-    static int last = -1;
     bool can_record = !image_editing && !g_rec_busy;
     int mode = (ocr_there ? 1 : 0) | (image_editing ? 2 : 0) | (can_record ? 4 : 0);
-    if (mode == last)
+    if (!order_dirty && mode == order_mode)
         return;
-    last = mode;
+    order_dirty = false;
+    if (mode != order_mode) {
+        order_mode = mode;
+        ovp_scale_key = -1;
+    }
+    ++capture_order_age;
     capture_count = 0;
     for (int i = 0; i < TB_ITEMS; ++i) {
-        int id = kTbOrder[i];
-        if (((id == B_OCR || id == B_OCRCOPY) && !ocr_there) || (id == B_LONG && image_editing) ||
-            ((id == B_REC || id == B_GIF) && !can_record))
+        int id = bar_order[i];
+        if (((id == B_OCR || id == B_OCRCOPY) && !ocr_there) ||
+            (id == B_LONG && image_editing) || (id == B_REC && !can_record))
             continue;
+        if (i < 3) id = session_tools[i];
         capture_order[capture_count++] = id;
     }
-    ovp_scale_key = -1;
 }
 
 /* Both input and painting enumerate these same rectangles. The second row starts
@@ -2483,15 +2576,16 @@ int capture_bar_items(const unsigned char *v, ToolbarItem *items)
     prepare_capture_order();
     for (int i = 0; i < capture_count; i++) {
         int id = capture_order[i];
-        if (id < 0) {
-            if (i == 11 && v[VIS_BAR_ROWS] == 2) {
+        if (id == -1) {
+            if (v[VIS_BAR_ROWS] == 2 && y == bar->top + pad) {
                 x = bar->left + pad;
                 y += size;
             } else
                 x += gap;
         } else {
-            items[n++] = (ToolbarItem){id, {x, y, x + size, y + size}};
-            x += size;
+            int right = x + size;
+            items[n++] = (ToolbarItem){id, {x, y, right, y + size}};
+            x = right;
         }
     }
     return n;
@@ -2504,6 +2598,202 @@ int capture_bar_hit(int x, int y)
         if (x >= items[i].rect.left && x < items[i].rect.right && y >= items[i].rect.top && y < items[i].rect.bottom)
             return items[i].id;
     return -1;
+}
+
+/* Only a visible dropdown owns a DIB. The menu supplies capture, monitor-edge
+ * placement and keyboard navigation; the icons use the same rasterizer as the bar. */
+Img menu_cell; /* its bitmap also suppresses overlay hints during the menu's modal loop */
+static int menu_checked;
+extern const WCHAR *toolbar_override[B_LAST + 1];
+enum { STROKE_MENU_FIRST = 100, STROKE_CHOICES = 9 };
+
+static void variant_preview(const Surf *s, int id, RECT r, uint32_t ink)
+{
+    if (id >= STROKE_MENU_FIRST) {
+        ov_stroke_preview(s, id - STROKE_MENU_FIRST, &r, ink);
+        return;
+    }
+    float size = (r.bottom - r.top) * .64f;
+    d_icon(s, id == T_STAR ? IC_STAR : IC_RECT + id - T_RECT, (r.left + r.right - size) * .5f,
+           (r.top + r.bottom - size) * .5f, size, ink);
+}
+
+void toolbar_variant_button(const Surf *s, const RECT *r)
+{
+    int tool = prop_tool();
+    float size = r->bottom - r->top, x = r->right - size * .21f, y = r->top + size * .53f;
+    float arm = size * .094f;
+    float points[] = {x - arm, y - arm * .5f, x, y + arm * .5f, x + arm, y - arm * .5f};
+    uint32_t fg = ui_pal[P_ICON];
+    RECT sample = *r;
+    sample.left += (int)(size * .23f);
+    sample.right -= (int)(size * .53f);
+    if (tool == T_LINE || tool == T_ARROW) tool = STROKE_MENU_FIRST + ov_stroke_choice(tool);
+    variant_preview(s, tool, sample, fg);
+    d_polyline(s, points, 3, MAXI(1.f, arm * .48f), fg, 255, false);
+}
+
+static const WCHAR *menu_name(int id, WCHAR *name)
+{
+    if (id >= STROKE_MENU_FIRST) {
+        int i = id - STROKE_MENU_FIRST;
+        const WCHAR *pattern = g_tr[S_STROKE_SOLID + i % 3];
+        if (i < 3) return pattern;
+        wsprintfW(name, L"%s, %s", i < 6 ? T(ARROW_TAPER) : T(ARROW_EVEN), pattern);
+        return name;
+    }
+    if (id <= B_LAST && toolbar_override[id]) return toolbar_override[id];
+    return g_tr[S_TIP_TOOL1 + id - T_RECT];
+}
+
+LRESULT toolbar_menu_message(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    if (msg == WM_INITMENUPOPUP) {
+        /* Mouse-opened menus follow the pointer. A keyboard-opened menu
+         * needs an initial focus before Windows can move between columns. */
+        if (menu_cell.bmp && ov_int(OV_KEY_FOCUS)) {
+            PostMessageW(h, WM_KEYDOWN, VK_DOWN, 1);
+            for (int i = 0; i < menu_checked; ++i)
+                PostMessageW(h, WM_KEYDOWN, VK_DOWN, 1);
+        }
+        return 0;
+    }
+    if (menu_cell.bmp && l && ((MEASUREITEMSTRUCT *)l)->CtlType == ODT_MENU) {
+        if (msg == WM_MEASUREITEM) {
+            MEASUREITEMSTRUCT *m = (MEASUREITEMSTRUCT *)l;
+            /* A native menu column also includes its own horizontal margins. */
+            m->itemHeight = menu_cell.h;
+            int margin = GetSystemMetricsForDpi(SM_CXMENUCHECK, GetDpiForWindow(h)) + GetSystemMetrics(SM_CXDLGFRAME);
+            m->itemWidth = MAXI(1, menu_cell.w - margin);
+        } else {
+            DRAWITEMSTRUCT *m = (DRAWITEMSTRUCT *)l;
+            Surf s = surf_img(&menu_cell, 0, 0);
+            int checked = m->itemState & ODS_CHECKED, size = menu_cell.h, width = menu_cell.w;
+            uint32_t bg = ui_pal[checked ? P_ON : m->itemState & ODS_SELECTED ? P_HOVER : P_BG];
+            uint32_t fg = ui_pal[P_ICON];
+            d_fill(&s, (RECT){0,0,width,size}, bg);
+            variant_preview(&s, m->itemID, (RECT){size / 4, 0, width - size / 4, size}, fg);
+            /* Windows adds menu-column margins on some themes. */
+            COLORREF old = SetDCBrushColor(m->hDC, RGB(bg >> 16, bg >> 8, bg));
+            FillRect(m->hDC, &m->rcItem, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(m->hDC, old);
+            int blit = MINI(width, m->rcItem.right - m->rcItem.left);
+            BitBlt(m->hDC, (m->rcItem.left + m->rcItem.right - blit) / 2,
+                   (m->rcItem.top + m->rcItem.bottom - size) / 2, blit, size, menu_cell.dc, (width - blit) / 2, 0, SRCCOPY);
+            GdiFlush(); /* the next native item reuses these source pixels */
+        }
+        return TRUE;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static int track_variants(HWND owner, HMENU menu, RECT anchor)
+{
+    const BYTE *vis = O + OV_VIS;
+    const RECT *main_bar = (const RECT *)(vis + VIS_TB);
+    RECT bars, selection = *(RECT *)(O + OV_SEL);
+    bool above = anchor.top < main_bar->top;
+    UnionRect(&bars, main_bar, (const RECT *)(vis + VIS_PB));
+    MapWindowPoints(owner, NULL, (POINT *)&bars, 2);
+    MapWindowPoints(owner, NULL, (POINT *)&anchor, 2);
+    MapWindowPoints(owner, NULL, (POINT *)&selection, 2);
+    MONITORINFO mi = {.cbSize = sizeof mi};
+    if (!GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &mi))
+        return 0;
+    UINT dpi = GetDpiForWindow(owner);
+    int frame = 2 * GetSystemMetricsForDpi(SM_CYEDGE, dpi);
+    int count = GetMenuItemCount(menu);
+    int height = count * menu_cell.h + frame;
+    int width = menu_cell.w + frame;
+    int x = CLAMPI(anchor.left, mi.rcWork.left, MAXI(mi.rcWork.left, mi.rcWork.right - width));
+    int top = MAXI(0, bars.top - mi.rcWork.top), bottom = MAXI(0, mi.rcWork.bottom - bars.bottom);
+    int scroll = 2 * GetSystemMetricsForDpi(SM_CYVSCROLL, dpi);
+    int top_rows = top >= height ? count : MAXI(0, top-frame-scroll) / menu_cell.h;
+    int bottom_rows = bottom >= height ? count : MAXI(0, bottom-frame-scroll) / menu_cell.h;
+    if (top_rows != bottom_rows) above = top_rows > bottom_rows;
+    else if (!top_rows && top != bottom) above = top > bottom;
+    else {
+        /* If both sides expose the same number of choices, preserve the selection
+         * and its resize handles; break a tie towards the outside of the property row. */
+        InflateRect(&selection, frame, frame);
+        if (selection.right > x && selection.left < x + width) {
+            int over_top = MAXI(0, MINI(selection.bottom, bars.top) - MAXI(selection.top, bars.top-MINI(top,height)));
+            int over_bottom = MAXI(0, MINI(selection.bottom, bars.bottom+MINI(bottom,height)) - MAXI(selection.top, bars.bottom));
+            if (over_top != over_bottom) above = over_top < over_bottom;
+        }
+    }
+    int room = above ? top : bottom;
+    if (room < height) {
+        /* Windows provides the scroll arrows. Leave enough room for one visible
+         * entry even when a very short work area cannot accommodate both bars. */
+        int minimum = menu_cell.h + scroll;
+        MENUINFO limit = {.cbSize = sizeof limit, .fMask = MIM_MAXHEIGHT, .cyMax = MAXI(minimum, room - frame)};
+        SetMenuInfo(menu, &limit);
+    }
+    KillTimer(owner, TIMER_TIP);
+    *(int *)(O + OV_HOVER) = *(int *)(O + OV_TIP) = 0;
+    refresh();
+    UpdateWindow(owner);
+    return TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | (above ? TPM_BOTTOMALIGN : TPM_TOPALIGN),
+                            x, above ? bars.top : bars.bottom, owner, NULL);
+}
+
+void toolbar_popup(void)
+{
+    ToolbarItem items[BAR_ITEM_CAP];
+    int current = prop_tool(), group = tool_group_index(current), i = 0;
+    if (group < 0 || menu_cell.bmp) return;
+    int n = tb_items(O + OV_VIS, items);
+    while (i < n && items[i].id != B_VARIANTS) ++i;
+    if (i == n) return;
+    RECT r = items[i].rect;
+    bool strokes = group == TOOL_STROKE;
+    if (strokes) current = STROKE_MENU_FIRST + ov_stroke_choice(current);
+    int size = r.bottom - r.top;
+    if (!img_create(&menu_cell, r.right - r.left, size)) return;
+    HMENU menu = CreatePopupMenu();
+    int cmd = 0, session = ov_int(OV_SESSION);
+    if (menu) {
+        uint32_t bg = ui_pal[P_BG];
+        HBRUSH back = CreateSolidBrush(RGB(bg >> 16, bg >> 8, bg));
+        MENUINFO info = {.cbSize = sizeof info, .fMask = MIM_STYLE | MIM_BACKGROUND,
+                         .dwStyle = MNS_NOCHECK, .hbrBack = back};
+        SetMenuInfo(menu, &info);
+        MSAAMENUINFO names[STROKE_CHOICES];
+        WCHAR stroke_names[6][96];
+        menu_checked = 0;
+        for (int j = 0; j < (strokes ? STROKE_CHOICES : 3); ++j) {
+            int id = strokes ? STROKE_MENU_FIRST + j : group_tools[group][j];
+            if (!id) break;
+            if (id == current) menu_checked = j;
+            const WCHAR *name = menu_name(id, strokes && j >= 3 ? stroke_names[j - 3] : NULL);
+            names[j] = (MSAAMENUINFO){MSAA_MENU_SIG, lstrlenW(name), (LPWSTR)name};
+            MENUITEMINFOW item = {.cbSize = sizeof item, .fMask = MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_DATA,
+                .wID = id, .fType = MFT_OWNERDRAW,
+                .fState = id == current ? MFS_CHECKED : 0, .dwItemData = (ULONG_PTR)&names[j]};
+            InsertMenuItemW(menu, j, TRUE, &item);
+        }
+        HWND owner = *(HWND *)(O + OV_HWND);
+        cmd = track_variants(owner, menu, r);
+        DestroyMenu(menu);
+        if (back) DeleteObject(back);
+    }
+    img_destroy(&menu_cell);
+    if (!ov_active() || session != ov_int(OV_SESSION) || ov_int(OV_PHASE) != PH_EDIT) return;
+    POINT mouse;
+    HWND owner = *(HWND *)(O + OV_HWND);
+    if (GetCursorPos(&mouse) && ScreenToClient(owner, &mouse))
+        on_mouse_move(mouse, 0);
+    if (!cmd) return;
+    if (strokes) {
+        int choice = cmd - STROKE_MENU_FIRST;
+        if (!ov_stroke_choose(choice)) return;
+        cmd = choice < 3 ? T_LINE : T_ARROW;
+    } else if (!ov_shape_or_brush_choose(cmd)) return;
+    /* Property choices edit within the displayed family. Keep the edited
+     * annotation selected; a freshly finished brush stays free to draw over. */
+    *(int *)(O + OV_TOOL) = cmd;
+    toolbar_remember(cmd);
 }
 
 static bool toolbar_enabled(int id)
@@ -2632,9 +2922,20 @@ bool overlay_toolbar_key(UINT key, bool backward, bool repeated)
         toolbar_step(backward);
         return true;
     }
-    const int id = *(int *)(O + OV_KEY_FOCUS);
+    int id = *(int *)(O + OV_KEY_FOCUS);
     if (!id)
         return false;
+    if (key == VK_DOWN) {
+        int group = tool_group_index(id);
+        if (group >= 0) {
+            if (group != tool_group_index(prop_tool())) {
+                if (repeated) return true;
+                on_button(id);
+            }
+            *(int *)(O + OV_KEY_FOCUS) = id = B_VARIANTS;
+        } else if (id != B_VARIANTS)
+            return false;
+    }
     if (id == B_FINE) {
         if (key == VK_LEFT || key == VK_RIGHT || key == VK_HOME || key == VK_END) {
             int tool = size_tool();
@@ -2755,7 +3056,6 @@ int overlay_more(void)
         }
         if (!image_editing) {
             capture_menu_item(menu, B_LONG, S_TIP_LONG, 0);
-            capture_menu_item(menu, B_GIF, S_TIP_GIF, g_rec_busy ? MF_GRAYED : 0);
             capture_menu_item(menu, B_REC, S_TIP_REC, g_rec_busy ? MF_GRAYED : 0);
         }
     }
@@ -3084,7 +3384,11 @@ static LRESULT CALLBACK daemon_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         gpu_stop();
         DestroyWindow(h);
         return 0;
+    case WM_APP_SAVE_TOOLS:
+        toolbar_flush();
+        return 0;
     case WM_DESTROY:
+        toolbar_flush();
         PostQuitMessage(0);
         return 0;
     }

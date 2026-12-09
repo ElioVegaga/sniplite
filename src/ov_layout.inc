@@ -40,8 +40,9 @@
 #define T_NUMBER                     9
 #define T_SPOT                       10
 #define T_LENS                       11
-#define T_LAST                       T_LENS /* the tools are T_RECT .. T_LAST */
-#define T_COUNT                      12
+#define T_STAR                       12
+#define T_LAST                       T_STAR /* the tools are T_RECT .. T_LAST */
+#define T_COUNT                      13
 #define MORE_TOOLS                   ((1 << T_ELLIPSE) | (1 << T_LINE) | (1 << T_MARKER) | (1 << T_NUMBER) | (1 << T_SPOT) | (1 << T_LENS))
 #define DR_NONE                      0
 #define DR_MOVE                      1
@@ -79,7 +80,8 @@
 #define B_GIF                        32
 #define B_LAST                       B_GIF /* the commands are B_UNDO .. B_LAST */
 #define B_MORE                       33
-#define TB_ITEMS                     24    /* entries of kTbOrder, separators included */
+#define B_VARIANTS                   34 /* wide type selector after the size controls */
+#define TB_ITEMS                     20 /* main row entries including separators */
 #define B_SIZE                       40
 #define B_FINE                       58
 #define B_RANDOM_MOSAIC              59
@@ -89,12 +91,11 @@
 #define LENS_STEP                    (LENS_ONE / 10)
 #define LENS_DEFAULT                 (3 * LENS_ONE)
 #define LENS_NO_ROOM                 (-1)  /* a committed sample with no space for a 1x copy */
-#define BAR_ITEM_CAP                 (TB_ITEMS + 19)
+#define BAR_ITEM_CAP                 (TB_ITEMS + 20)
 #define B_COLOR                      50
 #define B_SAMPLE                     61 /* pick an annotation color from the screenshot */
 #define B_FILL                       62 /* outline, solid fill, fill with a separate stroke */
 #define B_OPACITY                    65 /* highlighter opacity */
-#define B_STROKE_STYLE               66 /* line or arrow style, according to the active tool */
 #define ACT_COPY                     0
 #define ACT_SAVE                     1
 #define ACT_PIN                      2
@@ -170,6 +171,7 @@
 #define VIS_PB                       164
 #define VIS_TIP                      180
 #define VIS_PB_RUNS                  196   /* what the property bar holds (PB_*, ov_paint.S) */
+#define VIS_GROUP_REV                198   /* grouped icons in this visual */
 #define VIS_TB_KEY                   200
 #define VIS_ACT                      208
 #define VIS_ACT_VER                  224
@@ -293,6 +295,8 @@
 #define OV_KEY_FOCUS                 2776 /* toolbar item id or zero */
 #define OV_STYLE_PICK                2780 /* byte: sampling target slot + 1, zero when idle */
 #define OV_STYLE_SKIP                2781 /* byte: consume the sampler double-click */
+#define OV_RECENT_BRUSH              2782 /* byte: most recently drawn brush is eligible for a type change */
+#define COMMIT_RECENT_BRUSH             2 /* finish a brush without selection handles */
 #define OV_FILL                      2784 /* default shape fill */
 #define OV_MARKER_ALPHA              2788 /* default highlighter opacity, zero uses 90% */
 #define OV_LINE_STYLE                2792

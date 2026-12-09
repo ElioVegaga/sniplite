@@ -34,7 +34,7 @@ void d_polyline(const Surf *s, const float *xy, int n, float w, uint32_t c, int 
 void d_ellipse(const Surf *s, float cx, float cy, float rx, float ry, float w, uint32_t c, int a);
 void d_disc(const Surf *s, float cx, float cy, float r, uint32_t c, int a);
 void d_convex(const Surf *s, const float *xy, int n, uint32_t c, int a);
-void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c, bool uniform);
+void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c, int style);
 
 /* Pixelate r on dst; block averages are read from src (may equal dst). */
 void d_mosaic(const Surf *dst, const Surf *src, RECT r, int block);
@@ -52,6 +52,7 @@ enum {
     IC_UNDO, IC_REDO, IC_PIN, IC_SAVE, IC_CLOSE, IC_OK, IC_OCR, IC_OCRCOPY, IC_LONG, IC_FRONT, IC_BACK, IC_REC, IC_GIF, IC_MORE,
     IC_RANDOM_MOSAIC, IC_SAMPLER,
     IC_PLAY, IC_PAUSE, IC_STOP, IC_TRASH, IC_CURSOR, IC_VOLUME, IC_VOLUME_OFF, IC_MIC, IC_MIC_OFF,
+    IC_STAR, IC_ARROW_UNIFORM,
 };
 /* Draw a toolbar icon into the box (x, y, size, size). */
 void d_icon(const Surf *s, int icon, float x, float y, float size, uint32_t c);

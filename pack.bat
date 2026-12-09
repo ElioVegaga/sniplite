@@ -72,7 +72,7 @@ call :sized %STAGE%\%ZIP% MODULE_BYTES || goto :fail
 call :sized %STAGE%\%RUNTIME_ZIP% RUNTIME_BYTES || goto :fail
 copy /y build\%INSTALLER% %STAGE%\%INSTALLER% >nul || goto :fail
 copy /y build\portable\sniplite.exe %STAGE%\%PORTABLE% >nul || goto :fail
-"%TAR%" -a -c -f %STAGE%\%PAYLOAD% -C build\portable sniplite.exe -C "%CD%\build" %MODULE% ocr/NOTICE.txt %LICENSES% || goto :fail
+"%TAR%" -a -c -f %STAGE%\%PAYLOAD% --options zip:compression-level=9 -C build\portable sniplite.exe -C "%CD%\build" %MODULE% ocr/NOTICE.txt %LICENSES% || goto :fail
 copy /b /y build\portable\sniplite.exe+%STAGE%\%PAYLOAD% %STAGE%\%OCR_EXE% >nul || goto :fail
 del /q %STAGE%\%PAYLOAD% || goto :fail
 

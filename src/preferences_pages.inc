@@ -269,7 +269,8 @@ static int compose_page(int which, int width, bool create)
         head(f, T(TAB_CAPTURE));
         pair(f, IDC_EXIT_ASK_LABEL, T(C_EXIT_ASK), IDC_EXIT_ASK, ROW_COMBO, NULL);
         pair(f, IDC_DETECT_LABEL, T(C_DETECT), IDC_DETECT, ROW_COMBO, NULL);
-        head(f, T(C_MODE));
+        full(f, PREF_REMEMBER_TOOLS, ROW_CHECK, T(P_REMEMBER_TOOLS), 32);
+        head_help(f, T(C_MODE), S_P_MODE_HINT);
         choices(f, IDC_DXGI, T(C_DXGI), IDC_GDI, T(C_GDI));
         break;
     case PG_PIN:
@@ -357,7 +358,9 @@ static int compose_page(int which, int width, bool create)
         break;
     }
     case PG_ABOUT:
-        full(f, IDC_VERSION, ROW_TEXT, NULL, 30);
+        full_help(f, IDC_VERSION, ROW_TEXT,
+                  SNIPLITE_PORTABLE ? L"sniplite " SNIPLITE_VERSION L" portable" : L"sniplite " SNIPLITE_VERSION,
+                  30, S_P_AUTHORS);
         full(f, IDC_TAGLINE, ROW_TEXT, T(TAGLINE), 25);
         full(f, IDC_LICENSE, ROW_TEXT, T(A_LICENSE), 25);
         full(f, IDC_PROJECT, ROW_ACTION, T(P_GITHUB), 32);

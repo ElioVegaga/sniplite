@@ -37,6 +37,7 @@ LRESULT CALLBACK editor_hotkey_focus(HWND window, UINT message, WPARAM wp, LPARA
 void editor_hotkey_blur(HWND window);
 bool binding_allowed(UINT mod, UINT vk);
 unsigned editor_binding(UINT vk, UINT mods);
+enum { TOOL_SHAPE, TOOL_STROKE, TOOL_BRUSH, TOOL_LINE_PATTERN, TOOL_ARROW_HEAD, TOOL_ARROW_PATTERN, TOOL_PREF_COUNT };
 typedef struct {
     Binding builtin[BK_COUNT];
     WCHAR rec_previous[MAX_PATH];     /* retained when recordings follow the screenshot folder */
@@ -49,6 +50,8 @@ typedef struct {
     bool exit_ask;                    /* Esc exits */
     bool exit_ask_right;              /* right-click exits */
     bool also_save;                   /* a capture that is copied or pinned goes into a file as well */
+    bool remember_tools;
+    int toolbar[TOOL_PREF_COUNT];
     bool picker_live;                 /* continuous sampling; off keeps the panel visible to remote viewers */
     bool rec_border;                  /* outline the active recording area */
     bool rec_cursor;                  /* capture the mouse cursor while recording */
@@ -83,6 +86,7 @@ bool config_disable_exit_ask(bool right_click);           /* from the confirmati
 bool config_set_last_dir(const WCHAR *dir);  /* after the save dialog closes */
 bool config_set_color_hex(bool on);          /* from the color picker */
 bool config_set_swatch(int slot, uint32_t rgb);
+bool config_save_toolbar(const int choices[TOOL_PREF_COUNT], unsigned changed);
 bool config_set_rec(int format, int fps, int countdown, bool cursor, bool click_fx, int audio);
 void config_path(WCHAR *out, int cap);
 /* The name of a file made at that time, without its ending. app: a program's file name or a window's title to put in

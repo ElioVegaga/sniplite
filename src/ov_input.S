@@ -283,6 +283,8 @@ HFUNC on_mouse_move, 32
         cmovs eax, ecx
         cmp eax, dword ptr [rip + O + OV_HOVER]
         je .Lmm_refresh
+        cmp qword ptr [rip + menu_cell + IMG_BMP], 0
+        jne .Lmm_refresh
         mov dword ptr [rip + O + OV_HOVER], eax
         mov dword ptr [rip + O + OV_TIP], 0
         mov esi, eax
@@ -522,6 +524,7 @@ FUNC on_lbutton_down
         mov dword ptr [rip + O + OV_HOVER], eax
         jmp .Lld_refresh
 .Lld_canvas:
+        mov byte ptr [rip + O + OV_RECENT_BRUSH], 0
         mov rcx, rbx
         call remember_point_tool
         mov dword ptr [rip + O + OV_TIP], 0
@@ -1350,6 +1353,8 @@ FUNC on_key
         je .Lky_toolbar
         cmp dword ptr [rip + O + OV_KEY_FOCUS], 0
         je .Lky_default
+        cmp ebx, 0x28                   /* down opens the focused tool's variants */
+        je .Lky_toolbar
         cmp dword ptr [rip + O + OV_KEY_FOCUS], B_FINE
         jne 97f
         cmp ebx, W_VK_LEFT
@@ -1714,6 +1719,7 @@ ENDF
 #define C_CANCEL 14
 #define C_MUP 15
 #define C_FOCUS 16
+#define C_MENU 17
 #define MSG_LIMIT 0x0216                /* the map's size: up to WM_CAPTURECHANGED; WM_DPICHANGED is above */
         .if MSG_LIMIT != W_WM_CAPTURECHANGED + 1
         .error "message map size"
@@ -1731,6 +1737,8 @@ ENDF
         .byte C_ERASE
         .org .Lp_map + W_WM_SETCURSOR
         .byte C_SETCURSOR
+        .org .Lp_map + 0x002b           /* WM_DRAWITEM, WM_MEASUREITEM */
+        .byte C_MENU, C_MENU
         .org .Lp_map + W_WM_DISPLAYCHANGE
         .byte C_CANCEL
         .org .Lp_map + W_WM_KEYDOWN
@@ -1741,6 +1749,8 @@ ENDF
         .byte C_KEY
         .org .Lp_map + W_WM_TIMER
         .byte C_TIMER
+        .org .Lp_map + 0x0117           /* WM_INITMENUPOPUP */
+        .byte C_MENU
         .org .Lp_map + W_WM_MOUSEMOVE
         .byte C_MOVE
         .org .Lp_map + W_WM_LBUTTONDOWN
@@ -1800,6 +1810,9 @@ HFUNC ov_proc, 16
         add rsp, 56
 .Lp_inactive:
         jmp qword ptr [rip + __imp_DefWindowProcW]
+.Lp_menu:
+        add rsp, 56
+        jmp toolbar_menu_message
 .Lp_mouseleave:
         call image_edit_on_leave
         jmp .Lp_zero
@@ -1894,6 +1907,8 @@ HFUNC ov_proc, 16
         mov edx, TIMER_TIP              /* the tooltip of the button under the cursor */
         API KillTimer
         mov eax, dword ptr [rip + O + OV_HOVER]
+        test eax, eax                   /* includes a stale timer delivered during a dropdown */
+        jz .Lp_zero
         mov dword ptr [rip + O + OV_TIP], eax
         call refresh
         jmp .Lp_zero
@@ -1942,6 +1957,7 @@ ENDF
         .long .Lp_cancel - .Lp_jt
         .long .Lp_mup - .Lp_jt
         .long .Lp_focus - .Lp_jt
+        .long .Lp_menu - .Lp_jt
 
 /* ---- start-up ---------------------------------------------------------------------------- */
 

@@ -1160,7 +1160,7 @@ FUNC ov_begin_ex
         mov byte ptr OV(OV_STYLE_SKIP), 0
         mov dword ptr OV(OV_FILL), 0
         mov dword ptr OV(OV_MARKER_ALPHA), 0
-        mov qword ptr OV(OV_LINE_STYLE), 0 /* solid line and tapered arrow */
+        call toolbar_session_begin
         mov qword ptr OV(OV_HOVER), 0   /* hover, tip */
         mov dword ptr OV(OV_KEY_FOCUS), 0
         mov dword ptr OV(OV_LEVEL), 0
@@ -1996,6 +1996,7 @@ FUNC set_tool
         ALLOC 32
         ENDPROLOG
         mov ebx, ecx
+        call toolbar_remember
         mov ecx, 1
         call text_end
         call pick_clear
@@ -2282,7 +2283,10 @@ FUNC grab_target
         mov eax, dword ptr [rcx + AN_TOOL]
         lea edx, [rax - T_RECT]
         cmp edx, T_ELLIPSE - T_RECT
-        ja .Lgt_solid
+        jbe .Lgt_shape
+        cmp eax, T_STAR
+        jne .Lgt_solid
+.Lgt_shape:
         cmp dword ptr [rcx + AN_FILL], 0
         je 1f
         /* With a drawing tool active, keep the interior available for drawing over it. */
@@ -2293,6 +2297,12 @@ FUNC grab_target
         movups xmmword ptr [rcx], xmm0
         movups xmmword ptr [rcx + 16], xmm1
         movups xmmword ptr [rcx + 32], xmm2
+        cmp eax, T_STAR
+        jne 3f
+        cmp dword ptr [rcx + AN_FILL], 1 /* a solid star fills its entire drag bounds */
+        jne 3f
+        mov dword ptr [rcx + AN_SIZE], 0
+3:
         mov dword ptr [rcx + AN_FILL], 0
         jmp 1f
 .Lgt_solid:
@@ -2635,7 +2645,7 @@ FUNC end_draw
         je .Led_seg
         cmp eax, T_ARROW
         je .Led_seg
-        xor edx, edx                    /* pens, text, numbers: kept, not picked */
+        mov edx, COMMIT_RECENT_BRUSH    /* pen and marker: next stroke remains freehand */
         jmp .Led_commit
 .Led_seg:                               /* |dx| + |dy| >= 3 */
         mov eax, r8d
@@ -3039,6 +3049,11 @@ FUNC on_button
         ALLOC 32
         ENDPROLOG
         mov ebx, ecx
+        cmp ebx, B_VARIANTS
+        jne 90f
+        call toolbar_popup
+        jmp .Lob_refresh
+90:
         cmp ebx, B_MORE
         jne .Lob_text
         call overlay_more

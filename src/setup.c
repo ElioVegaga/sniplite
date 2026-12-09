@@ -305,7 +305,7 @@ static bool register_uninstaller(const WCHAR *instance)
          set_string(key, L"Publisher", L"MrTangLuyao") &&
          RegSetValueExW(key, L"NoModify", 0, REG_DWORD, (BYTE *)&one, sizeof one) == ERROR_SUCCESS &&
          RegSetValueExW(key, L"NoRepair", 0, REG_DWORD, (BYTE *)&one, sizeof one) == ERROR_SUCCESS &&
-         set_string(key, L"DisplayName", L"SnipLite");
+         set_string(key, L"DisplayName", L"sniplite");
     RegCloseKey(key);
     if (!ok && disposition == REG_CREATED_NEW_KEY)
         RegDeleteKeyExW(HKEY_CURRENT_USER, SNIPLITE_INSTALL_KEY, KEY_WOW64_64KEY, 0);
@@ -570,24 +570,24 @@ static void warn_install(HWND owner)
     if (!I.warnings)
         return;
     static const WCHAR *const links[LG_COUNT] = {
-        L"SnipLite 已安装，但部分快捷方式无法更新。",
-        L"SnipLite 已安裝，但部分捷徑無法更新。",
-        L"SnipLite was installed, but some shortcuts could not be updated.",
-        L"SnipLite はインストールされましたが、一部のショートカットを更新できませんでした。",
-        L"SnipLite를 설치했지만 일부 바로 가기를 업데이트하지 못했습니다.",
-        L"SnipLite a été installé, mais certains raccourcis n’ont pas pu être mis à jour.",
-        L"SnipLite wurde installiert, aber einige Verknüpfungen konnten nicht aktualisiert werden.",
-        L"SnipLite se instaló, pero no se pudieron actualizar algunos accesos directos.",
+        L"sniplite 已安装，但部分快捷方式无法更新。",
+        L"sniplite 已安裝，但部分捷徑無法更新。",
+        L"sniplite was installed, but some shortcuts could not be updated.",
+        L"sniplite はインストールされましたが、一部のショートカットを更新できませんでした。",
+        L"sniplite를 설치했지만 일부 바로 가기를 업데이트하지 못했습니다.",
+        L"sniplite a été installé, mais certains raccourcis n’ont pas pu être mis à jour.",
+        L"sniplite wurde installiert, aber einige Verknüpfungen konnten nicht aktualisiert werden.",
+        L"sniplite se instaló, pero no se pudieron actualizar algunos accesos directos.",
     };
     static const WCHAR *const start[LG_COUNT] = {
-        L"请从安装目录手动启动 SnipLite。",
-        L"請從安裝目錄手動啟動 SnipLite。",
-        L"Start SnipLite manually from the installation folder.",
-        L"インストール先のフォルダーから SnipLite を手動で起動してください。",
-        L"설치 폴더에서 SnipLite를 직접 실행하세요.",
-        L"Lancez SnipLite manuellement depuis le dossier d’installation.",
-        L"Starten Sie SnipLite manuell aus dem Installationsordner.",
-        L"Inicia SnipLite manualmente desde la carpeta de instalación.",
+        L"请从安装目录手动启动 sniplite。",
+        L"請從安裝目錄手動啟動 sniplite。",
+        L"Start sniplite manually from the installation folder.",
+        L"インストール先のフォルダーから sniplite を手動で起動してください。",
+        L"설치 폴더에서 sniplite를 직접 실행하세요.",
+        L"Lancez sniplite manuellement depuis le dossier d’installation.",
+        L"Starten Sie sniplite manuell aus dem Installationsordner.",
+        L"Inicia sniplite manualmente desde la carpeta de instalación.",
     };
     int lang = lang_choice();
     if (lang == LG_AUTO)

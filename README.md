@@ -75,6 +75,8 @@ The standard portable is `sniplite_<version>_portable_x64.exe`. For offline text
 | **Wheel** | Capturing: pick a bigger or smaller window; on a pin: zoom |
 | **Double-click** | Close a pin |
 
+Click a tool on the main toolbar to draw with it. Its second toolbar lets you switch between shapes or pens. For lines and arrows, click the line preview between the width and color controls. Choose a straight line, tapered arrow or uniform arrow in a solid, dashed or dotted style. Settings → Capture lets you choose whether each group remembers its tool.
+
 The three dots select preset sizes. Drag the slider to their right or use the wheel for a custom pixel size. In the image editor, use Ctrl + wheel over the image.
 
 A click on the size label above a selection opens the same box: the position and size in pixels, as `sniplite capture --rect` takes them, and presets such as 1920 × 1080.
@@ -126,7 +128,7 @@ Click the pencil on the long screenshot bar to edit the stitched image. Use the 
 
 **How do I record the screen?**
 
-In Settings → Recording, choose MP4 (H.264), WMV (WMV9), or GIF for the main record button (`Ctrl+Shift+R`), or click the GIF button (`Ctrl+Shift+G`) on the toolbar directly to record an animated GIF regardless of the default format. The choice applies to the next recording.
+Choose MP4 (H.264), WMV (WMV9), or GIF on the recording bar, or set your default in Settings → Recording. Ctrl+Shift+G opens the bar directly in GIF mode.
 
 Select an area and press Ctrl+Shift+R (or Ctrl+Shift+G for GIF): a hollow frame lets you adjust the region and the recording bar gives quick toggles for format (MP4 / WMV / GIF), frame rate, audio source for MP4 (Off / System / Mic / Both), mouse cursor, click highlights, and a 3-second countdown. Press Enter or click Start to begin (click the countdown badge or press Enter to skip it). While recording, the draggable bar shows elapsed time, format, and live file size, with one-click toggles for cursor, mute, pause (`Ctrl+Shift+P`), discard, or stop. Settings → Recording has a separate **Recording save location** (leave it empty to use the default save location); the folder is created when it is gone. Recording prefers DXGI Desktop Duplication (falling back to GDI if unavailable) with Media Foundation (H.264/AAC MP4 or WMV9) or incremental dirty-rect WIC animated GIF output, needs Windows 10 or 11 and covers one monitor at a time; content protected by the hardware (some players, DRM video) shows as black. All recording UI overlays are excluded from the capture.
 
@@ -152,7 +154,7 @@ Tick "Capture on opening, quit when done" on the General page of Settings. Then 
 
 **What does it leave on my computer?**
 
-SnipLite installs for the current user. The installed edition appears in the Windows Settings app list. Preferences are stored in `sniplite.ini`. Delete this file to restore the defaults.
+sniplite installs for the current user. The installed edition appears in the Windows Settings app list. Preferences are stored in `sniplite.ini`. Delete this file to restore the defaults.
 
 **How do I change the language?**
 
@@ -164,7 +166,7 @@ Once a day sniplite asks GitHub whether there is a newer version. If there is, a
 
 **How do I uninstall it?**
 
-Choose Uninstall sniplite from the Start menu, or uninstall SnipLite from Windows Settings. This removes the program, its shortcuts and its settings file in the installation folder. Other files you placed there are kept.
+Choose Uninstall sniplite from the Start menu, or uninstall sniplite from Windows Settings. This removes the program, its shortcuts and its settings file in the installation folder. Other files you placed there are kept.
 
 **Is there a command line?**
 

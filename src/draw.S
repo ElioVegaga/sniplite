@@ -3423,8 +3423,8 @@ FUNC d_convex
         ret
 ENDF
 
-/* ---- void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c, bool uniform)
- * rcx = s, xmm1 = x0, xmm2 = y0, xmm3 = x1, then y1, w, c, uniform on the stack.
+/* ---- void d_arrow(const Surf *s, float x0, float y0, float x1, float y1, float w, uint32_t c, int style)
+ * rcx = s, xmm1 = x0, xmm2 = y0, xmm3 = x1, then y1, w, c, style on the stack.
  * A tapered or constant-width shaft unioned with a triangular head. */
 
 #define AR_N 0x198
@@ -3527,7 +3527,7 @@ FUNC d_arrow
         mulss xmm8, dword ptr [rip + .Lv_half]
         movaps xmm14, xmm13
         maxss xmm14, xmm8                       /* t1 */
-        cmp byte ptr [rsp + AR_ARG(64)], 0      /* uniform shaft */
+        test byte ptr [rsp + AR_ARG(64)], 1     /* low bit selects a uniform shaft */
         je 2f
         movaps xmm8, xmm11                      /* keep a visible head on short, thick arrows */
         mulss xmm8, dword ptr [rip + .Lv_half]
@@ -3578,6 +3578,15 @@ FUNC d_arrow
         movaps xmm15, xmm10
         subss xmm15, xmm11
         movss dword ptr [rsp + AR_ALL + 44], xmm15
+        mov r8d, dword ptr [rsp + AR_ARG(64)]
+        shr r8d, 1
+        jz .Lar_solid
+        mov rcx, rbx
+        lea rdx, [rsp + AR_ALL]
+        mov r9d, dword ptr [rsp + AR_ARG(56)]
+        call ov_patterned_arrow
+        jmp .Lar_done
+.Lar_solid:
         /* edges of both parts */
         lea rcx, [rsp + AR_ALL]
         mov edx, 3
@@ -3910,6 +3919,7 @@ ENDF
         .quad .Lic_random_mosaic, .Lic_sampler
         .quad .Lic_play, .Lic_pause, .Lic_stop, .Lic_trash, .Lic_cursor, .Lic_volume, .Lic_volume_off
         .quad .Lic_mic, .Lic_mic_off
+        .quad .Lic_star, .Lic_arrow_uniform
 .Lic_table_end:
         .balign 4
 #include "draw_icons.inc"

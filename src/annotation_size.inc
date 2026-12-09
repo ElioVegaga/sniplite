@@ -29,7 +29,7 @@ static int size_tool(void)
 
 static bool has_pixel_size(int tool)
 {
-    return tool >= T_RECT && tool <= T_NUMBER;
+    return (tool >= T_RECT && tool <= T_NUMBER) || tool == T_STAR;
 }
 
 static BYTE *size_target(void);

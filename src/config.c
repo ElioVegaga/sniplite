@@ -192,6 +192,7 @@ void config_defaults(Config *c)
     c->tray = true;
     c->pin_top = true;
     c->pin_text = true;
+    c->remember_tools = true;
     c->auto_update = true;
     c->exit_ask = true;
     c->color_hex = true;
@@ -281,6 +282,11 @@ static const WCHAR *const kRecordingFormats[REC_FORMAT_COUNT] = {L"mp4", L"wmv",
 static const WCHAR *const kRecordingQuality[REC_QUALITY_COUNT] = {L"auto", L"small", L"high", L"custom"};
 static const WCHAR *const kRecordingAudio[REC_AUD_COUNT] = {L"off", L"system", L"mic", L"both"};
 static const WCHAR *kCapture[] = {L"dxgi", L"gdi"};
+static const WCHAR *const shape_names[] = {L"rectangle", L"ellipse", L"star"};
+static const WCHAR *const stroke_names[] = {L"line", L"arrow"};
+static const WCHAR *const brush_names[] = {L"pen", L"marker"};
+static const WCHAR *const line_patterns[] = {L"solid", L"dashed", L"dotted"};
+static const WCHAR *const arrow_heads[] = {L"tapered", L"uniform"};
 #define WIDEN_(value) L##value
 #define WIDEN(value) WIDEN_(value)
 #define FLAG(field) {WIDEN(#field), offsetof(Config, field), KEY_BOOL, 0, NULL}
@@ -318,6 +324,17 @@ static const ConfigKey kSettings[] = {
     DIR(rec_dir),
     DIR(rec_previous),
     DIR(last_dir),
+    FLAG(remember_tools),
+};
+/* A tool selection only edits its own key, including when another process
+ * is saving Preferences. Absent entries use the first item of each group. */
+static const ConfigKey tool_keys[TOOL_PREF_COUNT] = {
+    [TOOL_SHAPE] = CHOICE(toolbar[TOOL_SHAPE], "tool_shape", shape_names),
+    [TOOL_STROKE] = CHOICE(toolbar[TOOL_STROKE], "tool_stroke", stroke_names),
+    [TOOL_BRUSH] = CHOICE(toolbar[TOOL_BRUSH], "tool_brush", brush_names),
+    [TOOL_LINE_PATTERN] = CHOICE(toolbar[TOOL_LINE_PATTERN], "tool_line_pattern", line_patterns),
+    [TOOL_ARROW_HEAD] = CHOICE(toolbar[TOOL_ARROW_HEAD], "tool_arrow_head", arrow_heads),
+    [TOOL_ARROW_PATTERN] = CHOICE(toolbar[TOOL_ARROW_PATTERN], "tool_arrow_pattern", line_patterns),
 };
 _Static_assert(COUNTOF(kSettings) <= 32, "setting presence bitset");
 #undef FLAG
@@ -432,9 +449,20 @@ bool config_load(Config *c)
     IniCursor cursor = ini_section(&ini);
     IniEntry entry, quick = {0};
     unsigned seen_keys = 0, seen_settings = 0;
-    unsigned seen_builtin = 0, seen_swatches = 0;
+    unsigned seen_builtin = 0, seen_swatches = 0, seen_tools = 0;
     bool save_dir_found = false;
     while (ini_next(&cursor, &entry)) {
+        if (entry.key_length > 5 && entry.key[4] == L'_' &&
+            CompareStringOrdinal(entry.key, 5, L"tool_", 5, TRUE) == CSTR_EQUAL) {
+            for (int i = 0; i < TOOL_PREF_COUNT; i++) {
+                if (!(seen_tools & (1u << i)) && ini_key_is(&entry, tool_keys[i].name)) {
+                    read_setting(c, &tool_keys[i], &entry);
+                    seen_tools |= 1u << i;
+                    break;
+                }
+            }
+            continue;
+        }
         if (entry.key_length == COUNTOF(L"swatch_1") - 1) {
             unsigned slot = (unsigned)(entry.key[entry.key_length - 1] - L'1');
             if (slot < COUNTOF(swatch_keys) && ini_key_is(&entry, swatch_keys[slot])) {
@@ -584,6 +612,16 @@ static bool save_one(const WCHAR *key, const WCHAR *value)
 {
     IniEdit edit = {key, value};
     return save_edits(&edit, 1, false);
+}
+
+bool config_save_toolbar(const int choices[TOOL_PREF_COUNT], unsigned changed)
+{
+    IniEdit edits[TOOL_PREF_COUNT];
+    int n = 0;
+    for (int i = 0; i < TOOL_PREF_COUNT; i++)
+        if (changed & (1u << i))
+            edits[n++] = (IniEdit){tool_keys[i].name, setting_text(&tool_keys[i], &choices[i])};
+    return save_edits(edits, n, false);
 }
 
 bool config_set_pin_top(bool on) { return save_one(L"pin_top", on ? L"1" : L"0"); }

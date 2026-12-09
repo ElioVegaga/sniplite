@@ -729,23 +729,6 @@ X(H_FULLSCREEN,
 X(H_APPS,
   "让出快捷键的程序:", "讓出快速鍵的程式:", "Leave the hotkeys to:", "ホットキーを譲るアプリ:", "단축키를 양보할 앱:",
   "Laisser les raccourcis à :", "Tastenkürzel überlassen:", "Ceder los atajos a:")
-X(H_APPS_BTN, "管理", "管理", "Manage", "管理", "관리", "Gérer", "Verwalten", "Gestionar")
-/* the window that lists them, and the one that takes them as text */
-X(APPS_TITLE,
-  "让出快捷键的程序", "讓出快速鍵的程式", "Apps the hotkeys are left to", "ホットキーを譲るアプリ",
-  "단축키를 양보할 앱", "Applis auxquelles laisser les raccourcis", "Apps, denen die Tastenkürzel überlassen werden",
-  "Apps a las que ceder los atajos")
-X(APPS_NEW, "新建(&N)", "新增(&N)", "&New", "新規(&N)", "새로 만들기(&N)", "&Nouveau", "&Neu", "&Nuevo")
-X(APPS_EDIT, "编辑(&E)", "編輯(&E)", "&Edit", "編集(&E)", "편집(&E)", "&Modifier", "&Bearbeiten", "&Editar")
-X(APPS_BROWSE, "浏览(&B)…", "瀏覽(&B)…", "&Browse…", "参照(&B)…", "찾아보기(&B)…", "Pa&rcourir…", "Durc&hsuchen…",
-  "E&xaminar…")
-X(APPS_DELETE, "删除(&D)", "刪除(&D)", "&Delete", "削除(&D)", "삭제(&D)", "&Supprimer", "&Löschen", "E&liminar")
-X(APPS_TEXT, "编辑文本(&T)…", "編輯文字(&T)…", "Edit &text…", "テキストを編集(&T)…", "텍스트 편집(&T)…",
-  "Modifier le &texte…", "&Text bearbeiten…", "Editar &texto…")
-X(APPS_TEXT_LABEL,
-  "程序的文件名，用 | 隔开:", "程式的檔案名稱，以 | 隔開:", "File names of the apps, with | between them:",
-  "アプリのファイル名（| で区切る）:", "앱 파일 이름 (|로 구분):", "Noms de fichier des applis, séparés par | :",
-  "Dateinamen der Apps, getrennt durch |:", "Nombres de archivo de las apps, separados por |:")
 X(APPS_FILTER, "程序 (*.exe)", "程式 (*.exe)", "Programs (*.exe)", "プログラム (*.exe)", "프로그램 (*.exe)",
   "Programmes (*.exe)", "Programme (*.exe)", "Programas (*.exe)")
 X(H_BUILTIN, "内置快捷键", "內建快速鍵", "Shortcuts", "ショートカット", "단축키 목록", "Aide-mémoire",
@@ -970,6 +953,7 @@ X(TIP_TOOL9, "序号  Ctrl+9", "序號  Ctrl+9", "Number  Ctrl+9", "番号  Ctrl
   "Nummer  Ctrl+9", "Número  Ctrl+9")
 X(TIP_TOOL10, "聚光灯", "聚光燈", "Spotlight", "スポットライト", "스포트라이트", "Projecteur", "Spotlight", "Foco")
 X(TIP_TOOL11, "放大镜", "放大鏡", "Magnifier", "拡大鏡", "돋보기", "Loupe", "Lupe", "Lupa")
+X(TIP_TOOL12, "五角星", "五角星", "Star", "星形", "별", "Étoile", "Stern", "Estrella")
 X(TIP_UNDO, "撤销  Ctrl+Z", "復原  Ctrl+Z", "Undo  Ctrl+Z", "元に戻す  Ctrl+Z", "실행 취소  Ctrl+Z",
   "Annuler  Ctrl+Z", "Rückgängig  Ctrl+Z", "Deshacer  Ctrl+Z")
 X(TIP_REDO, "重做  Ctrl+Y", "重做  Ctrl+Y", "Redo  Ctrl+Y", "やり直し  Ctrl+Y", "다시 실행  Ctrl+Y",
@@ -1021,6 +1005,7 @@ X(SHAPE_OUTLINE, "空心", "空心", "Outline", "枠線", "윤곽선", "Contour"
 X(SHAPE_FILL, "实心填充", "實心填滿", "Solid fill", "塗りつぶし", "단색 채우기", "Remplissage uni", "Vollfüllung", "Relleno sólido")
 X(SHAPE_BORDERED, "描边填充（选择描边颜色）", "外框填滿（選擇外框色彩）", "Fill with border (choose border color)", "枠線付き塗りつぶし（枠線の色を選択）", "테두리와 채우기 (테두리 색 선택)", "Remplissage avec contour (choisir sa couleur)", "Füllung mit Rand (Randfarbe wählen)", "Relleno con borde (elegir color del borde)")
 X(MARKER_OPACITY, "荧光笔不透明度", "螢光筆不透明度", "Highlighter opacity", "蛍光ペンの不透明度", "형광펜 불투명도", "Opacité du surligneur", "Deckkraft des Textmarkers", "Opacidad del resaltador")
+X(TOOL_OPTIONS, "选择工具", "選擇工具", "Choose tool", "ツールを選択", "도구 선택", "Choisir un outil", "Werkzeug wählen", "Elegir herramienta")
 X(ARROW_TAPER, "渐细箭头", "漸細箭頭", "Tapered arrow", "先細りの矢印", "꼬리가 가늘어지는 화살표", "Flèche effilée", "Pfeil mit verjüngtem Schaft", "Flecha de grosor variable")
 X(ARROW_EVEN, "等宽箭头", "等寬箭頭", "Uniform-width arrow", "軸が等幅の矢印", "일정한 굵기의 화살표", "Flèche à tige uniforme", "Pfeil mit gleichmäßigem Schaft", "Flecha de grosor uniforme")
 X(STROKE_SOLID, "实线", "實線", "Solid line", "実線", "실선", "Trait continu", "Durchgezogene Linie", "Línea continua")

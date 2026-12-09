@@ -128,7 +128,7 @@ Ein Klick auf den Stift in der Leiste öffnet die zusammengesetzte Aufnahme zur 
 
 **Wie nehme ich den Bildschirm auf?**
 
-Unter Einstellungen → Bildschirmaufnahme stehen MP4 (H.264), WMV (WMV9) und GIF für die normale Aufnahmeschaltfläche (Ctrl+Shift+R) zur Wahl; über die Schaltfläche GIF (oder Ctrl+Shift+G) lässt sich direkt ein animiertes GIF aufnehmen. Die Auswahl gilt für die nächste Aufnahme.
+Wählen Sie auf der Aufnahmeleiste MP4 (H.264), WMV (WMV9) oder GIF. Das Standardformat finden Sie unter Einstellungen → Bildschirmaufnahme. Ctrl+Shift+G öffnet den GIF-Modus direkt.
 
 Bereich auswählen und Ctrl+Shift+R (oder Ctrl+Shift+G für GIF) drücken: Ein anpassbarer Rahmen und eine Aufnahmeleiste erscheinen, über die sich Format (MP4 / WMV / GIF), Bildrate, MP4-Audio (Aus / System / Mikro / Beide), Mauszeiger, Klick-Hervorhebung und ein 3-Sekunden-Countdown umschalten lassen. Eingabe oder Klick auf Start beginnt die Aufnahme (der Countdown lässt sich per Klick überspringen). Während der Aufnahme zeigt die verschiebbare Leiste Laufzeit, Format und Dateigröße samt Tasten für Cursor, Stummschalten, Pause (`Ctrl+Shift+P`), Verwerfen und Stopp. Unter **Einstellungen → Bildschirmaufnahme → Speicherort für Aufnahmen** können Sie einen eigenen Ordner festlegen. Die Aufnahme nutzt DXGI Desktop Duplication (mit GDI-Fallback) sowie Media Foundation (H.264/AAC MP4 oder WMV9) bzw. inkrementelle WIC-GIF-Kodierung unter Windows 10/11; DRM-geschützte Inhalte bleiben schwarz. Alle Aufnahmeleisten und Rahmen sind aus der Aufnahme ausgeschlossen.
 

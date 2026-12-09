@@ -128,7 +128,7 @@ Cliquez sur le crayon de la barre de capture défilante pour retoucher l'image a
 
 **Comment enregistrer l'écran ?**
 
-Dans les préférences d’enregistrement, choisissez MP4 (H.264), WMV (WMV9) ou GIF pour le bouton d’enregistrement principal (Ctrl+Shift+R), ou utilisez directement le bouton GIF (Ctrl+Shift+G) de la barre d’outils pour enregistrer un GIF animé. Le choix s’applique au prochain enregistrement.
+Choisissez MP4 (H.264), WMV (WMV9) ou GIF dans la barre d’enregistrement. Le format par défaut se règle dans les préférences d’enregistrement. Ctrl+Shift+G ouvre directement le mode GIF.
 
 Sélectionnez une zone et appuyez sur Ctrl+Shift+R (ou Ctrl+Shift+G pour GIF) : un cadre redimensionnable et une barre de réglages rapides s'affichent pour choisir le format (MP4 / WMV / GIF), les FPS, l'audio MP4 (Muet / Système / Micro / Les deux), le curseur, le surlignage des clics et un compte à rebours de 3 s. Appuyez sur Entrée ou cliquez sur Démarrer (le compte à rebours est cliquable pour passer). Pendant l'enregistrement, la barre déplaçable affiche la durée, le format et la taille en direct, avec des boutons pour basculer le curseur, couper le son, suspendre (`Ctrl+Shift+P`), supprimer ou arrêter. Dans **Préférences → Enregistrement → Dossier des enregistrements**, vous pouvez choisir un dossier distinct. L'enregistrement privilégie DXGI Desktop Duplication (avec repli GDI) et Media Foundation (H.264/AAC MP4 ou WMV9) ou un encodeur GIF WIC incrémental, requiert Windows 10/11 et couvre un écran à la fois ; les contenus protégés (DRM) apparaissent en noir. L'interface d'enregistrement n'apparaît jamais dans la capture.
 

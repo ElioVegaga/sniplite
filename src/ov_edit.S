@@ -581,6 +581,7 @@ FUNC annos_reset
         dec esi
         jnz .Lar_free
 .Lar_list:
+        mov byte ptr OV(OV_RECENT_BRUSH), 0
         mov dword ptr OV(OV_NANN), 0
         xor ecx, ecx
         call ops_truncate
@@ -602,6 +603,7 @@ ENDF
 /* void pick_clear(void): deselect, drawing the annotation back into the canvas */
 FUNC pick_clear
         ENDPROLOG
+        mov byte ptr OV(OV_RECENT_BRUSH), 0
         mov eax, dword ptr OV(OV_PICK)
         test eax, eax
         js .Lpc_ret
@@ -634,6 +636,7 @@ ENDF
 FUNC undo
         ALLOC 40
         ENDPROLOG
+        mov byte ptr OV(OV_RECENT_BRUSH), 0
         cmp byte ptr OV(OV_TE_ON), 0
         jne .Lun_ret
         cmp dword ptr OV(OV_DRAG), DR_NONE
@@ -661,6 +664,7 @@ ENDF
 FUNC redo
         ALLOC 40
         ENDPROLOG
+        mov byte ptr OV(OV_RECENT_BRUSH), 0
         cmp byte ptr OV(OV_TE_ON), 0
         jne .Lre_ret
         cmp dword ptr OV(OV_DRAG), DR_NONE
@@ -685,7 +689,7 @@ FUNC redo
         ret
 ENDF
 
-/* void commit_anno(Anno *a, bool pick): shapes stay picked after drawing */
+/* void commit_anno(Anno *a, int mode): pick a shape, or remember a brush for its type menu */
 FUNC commit_anno
         PUSHREG rbx
         PUSHREG rsi
@@ -708,12 +712,16 @@ FUNC commit_anno
         mov edx, edi
         xor r8d, r8d
         call op_push
+        cmp esi, COMMIT_RECENT_BRUSH
+        je .Lca_brush
         test esi, esi
         jz .Lca_top
         mov dword ptr OV(OV_PICK), edi
         inc dword ptr OV(OV_ACT_VER)
         call canvas_cover_pick
         jmp .Lca_ret
+.Lca_brush:
+        mov byte ptr OV(OV_RECENT_BRUSH), 1
 .Lca_top:
         add rsp, 32
         pop rdi
@@ -885,10 +893,12 @@ FUNC ove_hit
         ja .Lh_outline
         cmp dword ptr [rbx + AN_FILL], 0
         je .Lh_outline
+.Lh_shape:
         mov rcx, rbx
         mov rdx, qword ptr [rsi + CX_PX]
         mov r8d, dword ptr [rsi + CX_S4]
         call ov_style_hit
+        movzx eax, al
         jmp .Lh_ret
 .Lh_outline:
         mov rdi, qword ptr [rbx + AN_PT]        /* p0 */
@@ -1205,6 +1215,7 @@ ENDF
         .long .Lh_number - .Lh_tab
         .long .Lh_spot - .Lh_tab
         .long .Lh_lens - .Lh_tab
+        .long .Lh_shape - .Lh_tab
 
 /* bool anno_hit(const Anno *a, POINT p): is p on the visible part of a? Outlines
  * (rectangle, ellipse) only count near the stroke, a spotlight near its edge. */

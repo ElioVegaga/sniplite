@@ -13,6 +13,7 @@ extern uint32_t kColors[8];
 extern const uint32_t *ui_pal;
 extern bool anno_copy(OvAnno *dst, const OvAnno *src);
 extern bool op_push(int kind, int index, OvAnno *old);
+extern void canvas_rebuild(void);
 extern int prop_tool(void);
 extern int prop_color_idx(void);
 extern void pick_style(int size_idx, int color_idx);
@@ -73,21 +74,22 @@ HCURSOR marker_cursor(void)
     return next;
 }
 
-static OvAnno *picked(void)
+static OvAnno *annotation(int index)
 {
-    int index = get_int(OV_PICK);
     OvAnno *ann;
     memcpy(&ann, O + OV_ANN, sizeof ann);
     return index >= 0 && index < get_int(OV_NANN) ? ann + index : NULL;
 }
 
-static bool is_shape(const OvAnno *a) { return a && (a->tool == T_RECT || a->tool == T_ELLIPSE); }
+static OvAnno *picked(void) { return annotation(get_int(OV_PICK)); }
+
+static bool shape_tool(int tool) { return tool == T_RECT || tool == T_ELLIPSE || tool == T_STAR; }
+static bool is_shape(const OvAnno *a) { return a && shape_tool(a->tool); }
 
 /* The two low bits select the fill style. A bordered fill stores its own
  * 24-bit stroke color above them, so copying an annotation copies both inks. */
 enum { FILL_SOLID = 1, FILL_BORDERED = 2, FILL_MASK = 3 };
 enum { LINE_SOLID, LINE_DASHED, LINE_DOTTED };
-enum { ARROW_TAPERED, ARROW_UNIFORM };
 
 static int stroke_style(int tool)
 {
@@ -169,28 +171,69 @@ void ov_style_edit_swatch(int slot)
         apply_swatch(slot, color);
 }
 
-/* Shapes and markers each own this annotation word. Changes use the same
- * before-image as edits to their primary color and width. */
-static void apply_style_word(int offset, int value)
+/* Type and style are one user edit. The points, layer, ink and width stay put. */
+static bool edit_variant(OvAnno *a, int index, int tool, int value)
 {
-    OvAnno *a = picked();
-    if (a && a->num != value) {
-        OvAnno old = {0};
-        if (!anno_copy(&old, a) || !op_push(OP_EDIT, get_int(OV_PICK), &old)) return;
-        a->num = value;
-        put_int(OV_ACT_VER, get_int(OV_ACT_VER) + 1);
-    }
+    if (a->tool == tool && a->num == value) return true;
+    OvAnno old = {0};
+    if (!anno_copy(&old, a) || !op_push(OP_EDIT, index, &old)) return false;
+    a->tool = tool;
+    a->num = value;
+    put_int(OV_ACT_VER, get_int(OV_ACT_VER) + 1);
+    if (index != get_int(OV_PICK)) canvas_rebuild();
+    return true;
+}
+
+static bool apply_style_word(OvAnno *a, int offset, int value)
+{
+    if (a && !edit_variant(a, get_int(OV_PICK), a->tool, value)) return false;
     put_int(offset, value);
+    return true;
+}
+
+bool ov_shape_or_brush_choose(int tool)
+{
+    int index = get_int(OV_PICK);
+    if (index < 0 && O[OV_RECENT_BRUSH]) index = get_int(OV_NANN) - 1;
+    OvAnno *a = annotation(index);
+    if (!a) return true;
+    if (shape_tool(tool) && is_shape(a)) return edit_variant(a, index, tool, a->fill);
+    if ((tool == T_PEN || tool == T_MARKER) && (a->tool == T_PEN || a->tool == T_MARKER) && a->tool != tool) {
+        /* Pen ignores alpha. Retain the marker's actual opacity for a round trip. */
+        int alpha = a->num ? a->num : tool == T_MARKER ? get_int(OV_MARKER_ALPHA) : 230;
+        return edit_variant(a, index, tool, alpha);
+    }
+    return true;
+}
+
+/* Arrow style packs the head in bit 0 and the shared stroke pattern above it. */
+int ov_toolbar_stroke_style(int tool)
+{
+    int style = stroke_style(tool);
+    return tool == T_ARROW ? style : style * 2;
+}
+
+int ov_stroke_choice(int tool)
+{
+    int style = stroke_style(tool);
+    return tool == T_LINE ? style : 3 + (style & 1) * 3 + (style >> 1);
+}
+
+bool ov_stroke_choose(int choice)
+{
+    if ((unsigned)choice >= 9) return false;
+    bool arrow = choice >= 3;
+    int style = arrow ? (choice % 3) * 2 + (choice >= 6) : choice;
+    OvAnno *a = picked();
+    if (a && (a->tool == T_LINE || a->tool == T_ARROW) &&
+        !edit_variant(a, get_int(OV_PICK), arrow ? T_ARROW : T_LINE, style)) return false;
+    put_int(arrow ? OV_ARROW_STYLE : OV_LINE_STYLE, style);
+    toolbar_remember_styles();
+    return true;
 }
 
 bool ov_style_command(int id)
 {
-    if (id >= B_STROKE_STYLE && id <= B_STROKE_STYLE + LINE_DOTTED) {
-        int tool = prop_tool(), style = id - B_STROKE_STYLE;
-        if (tool == T_LINE || (tool == T_ARROW && style <= ARROW_UNIFORM))
-            apply_style_word(tool == T_LINE ? OV_LINE_STYLE : OV_ARROW_STYLE, style);
-        return true;
-    }
     if (id == B_SAMPLE) {
         int slot = prop_color_idx();
         if (slot < 0)
@@ -202,7 +245,7 @@ bool ov_style_command(int id)
         return true;
     }
     if (id >= B_FILL && id <= B_FILL + FILL_BORDERED) {
-        if (prop_tool() != T_RECT && prop_tool() != T_ELLIPSE) return true;
+        if (!shape_tool(prop_tool())) return true;
         int fill = id - B_FILL;
         if (fill == FILL_BORDERED) {
             unsigned previous = (unsigned)fill_style();
@@ -210,7 +253,7 @@ bool ov_style_command(int id)
             if (!choose_color(&stroke)) return true;
             fill |= (int)(stroke << 2);
         }
-        apply_style_word(OV_FILL, fill);
+        apply_style_word(picked(), OV_FILL, fill);
         return true;
     }
     if (id == B_OPACITY && prop_tool() == T_MARKER) {
@@ -218,8 +261,8 @@ bool ov_style_command(int id)
         int old = a ? a->num : get_int(OV_MARKER_ALPHA);
         int session = get_int(OV_SESSION);
         int alpha = marker_opacity_menu(old ? old : 230);
-        if (alpha && O[OV_ACTIVE] && get_int(OV_SESSION) == session)
-            apply_style_word(OV_MARKER_ALPHA, alpha == 230 ? 0 : alpha);
+        if (alpha && O[OV_ACTIVE] && get_int(OV_SESSION) == session && prop_tool() == T_MARKER)
+            apply_style_word(picked(), OV_MARKER_ALPHA, alpha == 230 ? 0 : alpha);
         return true;
     }
     return false;
@@ -246,13 +289,11 @@ uint16_t ov_style_key(void)
 {
     int tool = prop_tool();
     int style = tool == T_LINE || tool == T_ARROW ? stroke_style(tool) : fill_style();
-    return (uint16_t)((color_revision << 3) | (O[OV_STYLE_PICK] ? 4 : 0) | (style & 3));
+    return (uint16_t)((color_revision << 4) | (O[OV_STYLE_PICK] ? 8 : 0) | (style & 7));
 }
 
 bool ov_style_active(int id)
 {
-    if (id >= B_STROKE_STYLE && id <= B_STROKE_STYLE + LINE_DOTTED)
-        return stroke_style(prop_tool()) == id - B_STROKE_STYLE;
     if (id >= B_FILL && id <= B_FILL + FILL_BORDERED) return (fill_style() & FILL_MASK) == id - B_FILL;
     return id == B_SAMPLE && O[OV_STYLE_PICK];
 }
@@ -270,28 +311,24 @@ const WCHAR *ov_style_tip(int id)
     case B_FILL + FILL_SOLID: return T(SHAPE_FILL);
     case B_FILL + FILL_BORDERED: return T(SHAPE_BORDERED);
     case B_OPACITY: return T(MARKER_OPACITY);
-    case B_STROKE_STYLE: return prop_tool() == T_ARROW ? T(ARROW_TAPER) : T(STROKE_SOLID);
-    case B_STROKE_STYLE + 1: return prop_tool() == T_ARROW ? T(ARROW_EVEN) : T(STROKE_DASH);
-    case B_STROKE_STYLE + 2: return T(STROKE_DOT);
     default: return L"";
     }
 }
 
 /* Fit a whole number of intervals between the endpoints. Reversing a line
  * gives the same pattern. Drawing a clipped tile keeps the original phase. */
-void ov_styled_line(const Surf *s, float x0, float y0, float x1, float y1, float width, uint32_t ink, int style)
+static void patterned_line(const Surf *s, float x0, float y0, float x1, float y1, float w0, float w1, uint32_t ink, int style)
 {
-    if (style == LINE_SOLID) {
-        d_line(s, x0, y0, x1, y1, width, ink, 255);
-        return;
-    }
     if (x0 > x1 || (x0 == x1 && y0 > y1)) {
-        float x = x0, y = y0;
+        float x = x0, y = y0, w = w0;
         x0 = x1;
         y0 = y1;
+        w0 = w1;
         x1 = x;
         y1 = y;
+        w1 = w;
     }
+    float width = MAXI(w0, w1);
     float dx = x1 - x0, dy = y1 - y0;
     float length = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(dx * dx + dy * dy)));
     bool dotted = style == LINE_DOTTED;
@@ -312,35 +349,76 @@ void ov_styled_line(const Surf *s, float x0, float y0, float x1, float y1, float
     float margin = half_dash + width * .5f + 1.f;
     int first = MAXI(0, floor_int((MINI(left, right) + MINI(top, bottom) - margin) / step));
     int last = MINI(intervals, floor_int((MAXI(left, right) + MAXI(top, bottom) + margin) / step) + 1);
+    float width_step = (w1 - w0) / intervals;
     for (int i = first; i <= last; ++i) {
         float center = i * step;
+        float pen = w0 + width_step * i;
         if (dotted) {
-            d_disc(s, x0 + ux * center, y0 + uy * center, width * .5f, ink, 255);
+            d_disc(s, x0 + ux * center, y0 + uy * center, pen * .5f, ink, 255);
         } else {
             float a = MAXI(0.f, center - half_dash), b = MINI(length, center + half_dash);
-            d_line(s, x0 + ux * a, y0 + uy * a, x0 + ux * b, y0 + uy * b, width, ink, 255);
+            d_line(s, x0 + ux * a, y0 + uy * a, x0 + ux * b, y0 + uy * b, pen, ink, 255);
         }
     }
 }
 
+void ov_styled_line(const Surf *s, float x0, float y0, float x1, float y1, float width, uint32_t ink, int style)
+{
+    if (!style) d_line(s, x0, y0, x1, y1, width, ink, 255);
+    else patterned_line(s, x0, y0, x1, y1, width, width, ink, style);
+}
+
+/* d_arrow supplies its ordinary triangular head and four shaft corners.
+ * Reuse the same shaft endpoints and taper for dashes and dots. */
+void ov_patterned_arrow(const Surf *s, const float p[14], int pattern, uint32_t ink)
+{
+    float ax = p[6] - p[12], ay = p[7] - p[13], bx = p[8] - p[10], by = p[9] - p[11];
+    float w0 = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(ax*ax + ay*ay)));
+    float w1 = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(bx*bx + by*by)));
+    patterned_line(s, (p[6]+p[12])*.5f, (p[7]+p[13])*.5f, (p[8]+p[10])*.5f, (p[9]+p[11])*.5f, w0, w1, ink, pattern);
+    d_convex(s, p, 3, ink, 255);
+}
+
+/* At icon size a screenshot-sized arrowhead would hide most of the shaft.
+ * Keep the toolbar's 20-unit silhouette and use the drawing tool's stroke. */
+void ov_toolbar_stroke_icon(const Surf *s, int variant, float x, float y, float size, uint32_t ink)
+{
+    float u = size * .05f;
+    bool arrow = (variant & 8) != 0;
+    float end = arrow ? 12.f : 17.f;
+    float width = MAXI(1.f, u * 1.7f);
+    float tail = arrow && !(variant & 1) ? width * .55f : width;
+    patterned_line(s, x + 3*u, y + 17*u, x + end*u, y + (20-end)*u, tail, width, ink, (variant & 7) >> 1);
+    if (arrow) {
+        float head[] = {x + 17*u, y + 3*u, x + 9*u, y + 5*u, x + 15*u, y + 11*u};
+        d_convex(s, head, 3, ink, 255);
+    }
+}
+
+/* The field and its menu show the same horizontal sample as a real annotation.
+ * The caller reserves room for the dropdown arrow and the selection marker. */
+void ov_stroke_preview(const Surf *s, int choice, const RECT *r, uint32_t ink)
+{
+    float height = (float)(r->bottom - r->top);
+    float pen = MAXI(1.f, height * .10f);
+    float x0 = r->left + pen*.5f, x1 = r->right - pen*.5f;
+    if (x1 <= x0 || height <= 0) return;
+    float y = (r->top + r->bottom)*.5f;
+    Surf clipped = *s;
+    clipped.clip = rect_isect(s->clip, *r);
+    if (choice < 3)
+        ov_styled_line(&clipped, x0, y, x1, y, pen, ink, choice);
+    else
+        d_arrow(&clipped, x0, y, x1, y, pen, ink, (choice % 3) * 2 + (choice >= 6));
+}
+
 bool ov_style_button(const Surf *s, int id, const RECT *button)
 {
-    if (id < B_SAMPLE || id > B_STROKE_STYLE + LINE_DOTTED) return false;
+    if (id < B_SAMPLE || id > B_OPACITY) return false;
     RECT r = *button;
     int pad = MAXI(3, (r.right - r.left) / 4);
     r = rect_inflate(r, -pad);
     uint32_t color = ui_pal[ov_style_active(id) ? P_ICON_ON : P_ICON];
-    if (id >= B_STROKE_STYLE) {
-        int style = id - B_STROKE_STYLE;
-        float y = (button->top + button->bottom) * .5f;
-        float inset = MAXI(2.f, (button->right - button->left) * .14f);
-        float x0 = button->left + inset, x1 = button->right - inset;
-        if (prop_tool() == T_ARROW)
-            d_arrow(s, x0, y, x1, y, MAXI(2.f, (x1 - x0) * .15f), color, style == ARROW_UNIFORM);
-        else
-            ov_styled_line(s, x0, y, x1, y, MAXI(1.f, (x1 - x0) * .075f), color, style);
-        return true;
-    }
     if (id == B_OPACITY) {
         float radius = (r.right-r.left)*.33f;
         float y = (r.top+r.bottom)*.5f;
@@ -357,7 +435,15 @@ bool ov_style_button(const Surf *s, int id, const RECT *button)
         d_icon(s, IC_SAMPLER, x, y, side, color);
         return true;
     }
-    if (prop_tool() == T_ELLIPSE) {
+    if (prop_tool() == T_STAR) {
+        POINT ends[] = {{r.left, r.top}, {r.right - 1, r.bottom - 1}};
+        OvAnno preview = {.tool = T_STAR, .pt = ends, .npt = 2, .size = 2, .color = color, .fill = id - B_FILL};
+        if (preview.fill == FILL_BORDERED) {
+            preview.fill |= (int)(color << 2);
+            preview.color = ui_pal[P_BG];
+        }
+        ov_style_star(&preview, s);
+    } else if (prop_tool() == T_ELLIPSE) {
         if (id != B_FILL) {
             POINT pt[2] = {{r.left, r.top}, {r.right - 1, r.bottom - 1}};
             OvAnno a = {.tool = T_ELLIPSE, .color = color, .pt = pt, .npt = 2, .fill = FILL_SOLID};
@@ -432,17 +518,75 @@ void ov_style_ellipse(const OvAnno *a, const Surf *s)
     fill_ellipse(s, r, a->color);
 }
 
-bool ov_style_hit(const OvAnno *a, POINT p, int margin)
+typedef struct { float x, y; } StarPoint;
+
+static float star_points(const OvAnno *a, StarPoint p[11])
+{
+    /* Quantized vertices of a regular pentagram, normalized to its bounds.
+     * Sixteen bits keep its arms collinear even on large virtual desktops. */
+    static const uint16_t grid[10][2] = {
+        {32767, 0}, {40502, 25032}, {65534, 25032}, {45283, 40502}, {53018, 65534},
+        {32767, 50064}, {12516, 65534}, {20251, 40502}, {0, 25032}, {25032, 25032}
+    };
+    RECT r = rect_corners(a->pt[0], a->pt[a->npt-1]);
+    float w = (float)(r.right-r.left), h = (float)(r.bottom-r.top);
+    float pen = (a->fill & FILL_MASK) == FILL_SOLID ? 0.f : MINI((float)a->size, MINI(w, h));
+    float sx = (w - pen) / 65534.f, sy = (h - pen) / 65534.f;
+    for (int i = 0; i < 10; i++) {
+        p[i].x = r.left + pen*.5f + grid[i][0]*sx;
+        p[i].y = r.top + pen*.5f + grid[i][1]*sy;
+    }
+    p[10] = p[0];
+    return pen;
+}
+
+void ov_style_star(const OvAnno *a, const Surf *s)
+{
+    if (a->npt < 2) return;
+    StarPoint p[11];
+    float pen = star_points(a, p);
+    int fill = a->fill & FILL_MASK;
+    if (fill) {
+        /* Extend each tip to the two opposite notches. The five triangles
+         * overlap inside the star and leave no seams between the arms. */
+        for (int i = 0; i < 10; i += 2) {
+            StarPoint arm[] = {p[i], p[(i+3)%10], p[(i+7)%10]};
+            d_convex(s, (const float *)arm, 3, a->color, 255);
+        }
+    }
+    if (pen > 0.f)
+        d_polyline(s, (const float *)p, 11, pen, fill ? (uint32_t)a->fill >> 2 : a->color, 255, false);
+}
+
+bool ov_style_hit(const OvAnno *a, POINT pos, int margin)
 {
     if (!is_shape(a) || a->npt < 2) return false;
-    RECT r = rect_corners(a->pt[0], a->pt[a->npt - 1]);
+    RECT r = rect_corners(a->pt[0], a->pt[a->npt-1]);
     RECT outer = rect_inflate(r, margin);
-    if (!rect_has(&outer, p.x, p.y)) return false;
+    if (!rect_has(&outer, pos.x, pos.y)) return false;
     if (a->tool == T_RECT) return true;
-    float rx = (r.right - r.left)*.5f + margin, ry = (r.bottom - r.top)*.5f + margin;
-    float dx = (p.x + .5f - (r.left + r.right)*.5f) / rx;
-    float dy = (p.y + .5f - (r.top + r.bottom)*.5f) / ry;
-    return dx*dx + dy*dy <= 1.f;
+    if (a->tool == T_ELLIPSE) {
+        float rx = (r.right - r.left)*.5f + margin, ry = (r.bottom - r.top)*.5f + margin;
+        float dx = (pos.x + .5f - (r.left + r.right)*.5f) / rx;
+        float dy = (pos.y + .5f - (r.top + r.bottom)*.5f) / ry;
+        return dx*dx + dy*dy <= 1.f;
+    }
+    StarPoint p[11];
+    float reach = star_points(a, p)*.5f + margin;
+    float x = pos.x + .5f, y = pos.y + .5f;
+    bool inside = false;
+    for (int i = 0; i < 10; i++) {
+        float dx = p[i+1].x - p[i].x, dy = p[i+1].y - p[i].y;
+        float px = x - p[i].x, py = y - p[i].y;
+        if ((p[i].y > y) != (p[i+1].y > y) && px < dx * py / dy)
+            inside = !inside;
+        float d2 = dx*dx + dy*dy;
+        float t = d2 > 0 ? CLAMPI((px*dx + py*dy)/d2, 0.f, 1.f) : 0.f;
+        px -= t*dx;
+        py -= t*dy;
+        if (px*px + py*py <= reach*reach) return true;
+    }
+    return inside && (a->fill & FILL_MASK);
 }
 
 /* A lens stores the two corners the user sampled. Derive its display rectangle

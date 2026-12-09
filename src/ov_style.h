@@ -21,6 +21,13 @@ _Static_assert(offsetof(OvAnno, lens_x) == AN_NTEXT, "lens position");
 _Static_assert(offsetof(OvAnno, fill) == AN_FILL, "annotation fill");
 
 void ov_style_begin(OvAnno *a);
+int ov_toolbar_stroke_style(int tool);
+void ov_toolbar_stroke_icon(const Surf *s, int variant, float x, float y, float size, uint32_t ink);
+int ov_stroke_choice(int tool);
+bool ov_shape_or_brush_choose(int tool);
+bool ov_stroke_choose(int choice);
+void ov_stroke_preview(const Surf *s, int choice, const RECT *r, uint32_t ink);
+void toolbar_remember_styles(void);
 bool ov_style_command(int id);
 void ov_style_sample(POINT p);
 void ov_style_edit_swatch(int slot);
@@ -31,6 +38,7 @@ void ov_styled_line(const Surf *s, float x0, float y0, float x1, float y1, float
 const WCHAR *ov_style_tip(int id);
 void ov_style_bordered_rect(const OvAnno *a, const Surf *s, RECT r);
 void ov_style_ellipse(const OvAnno *a, const Surf *s);
+void ov_style_star(const OvAnno *a, const Surf *s);
 bool ov_lens_cache_changed(void);
 int ov_lens_limit(const OvAnno *a);
 void ov_lens_move(OvAnno *a, const OvAnno *origin, POINT down, POINT current);

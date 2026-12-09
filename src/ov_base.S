@@ -93,13 +93,6 @@ O:      .space OV_BYTES
 .Lf_1_05:       .long 0x3F866666        /* 1.05f */
 .Lf_1_25:       .long 0x3FA00000        /* 1.25f */
 
-        .globl kTbOrder
-kTbOrder:       .long T_RECT, T_ELLIPSE, T_LINE, T_ARROW, T_PEN, T_MARKER, T_MOSAIC, T_TEXT, T_NUMBER, T_SPOT, T_LENS
-                .long -1, B_UNDO, B_REDO, -1, B_LONG, B_GIF, B_REC, B_OCR, B_OCRCOPY, B_PIN, B_SAVE, B_CLOSE, B_OK
-.Ltb_end:
-        .if .Ltb_end - kTbOrder - 4 * TB_ITEMS
-        .error "TB_ITEMS is not the number of entries of kTbOrder"
-        .endif
 /* the bars' colors, by P_* (ov_layout.inc) */
         .globl kPalLight
 kPalLight:      .long 0xF7F7F7, 0xBDBDBD, 0xD0D0D0, 0xCCE4F7, 0xE5E5E5, 0xD4D4D4, 0x333333, 0x005FB8, 0xB4B4B4, 0x107C10
@@ -718,6 +711,8 @@ ENDF
 FUNC tool_px
         ENDPROLOG
         xor r8d, r8d
+        cmp ecx, T_STAR
+        je 1f
         cmp ecx, T_SPOT
         jb 1f
         mov eax, LENS_DEFAULT
@@ -1745,6 +1740,8 @@ FUNC anno_render
         je .Lar_rect
         cmp ecx, T_ELLIPSE
         je .Lar_ellipse
+        cmp ecx, T_STAR
+        je .Lar_star
         cmp ecx, T_MOSAIC
         je .Lar_box
         cmp ecx, T_LENS
@@ -1807,6 +1804,11 @@ FUNC anno_render
         mov r8, r12
         mov r9d, eax
         call ov_lens_draw
+        jmp .Lar_ret
+.Lar_star:
+        mov rcx, rbx
+        mov rdx, rsi
+        call ov_style_star
         jmp .Lar_ret
 .Lar_rect:
         CORNERS eax, edx, r8d, r9d, r11, r13, ecx

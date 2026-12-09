@@ -128,7 +128,7 @@ Haz clic en el lápiz de la barra de captura larga para editar la imagen unida. 
 
 **¿Cómo grabo la pantalla?**
 
-En los ajustes de grabación se puede elegir MP4 (H.264), WMV (WMV9) o GIF para el botón principal de grabación (Ctrl+Shift+R), o usar directamente el botón GIF (Ctrl+Shift+G) de la barra para grabar un GIF animado. El cambio se aplica a la próxima grabación.
+Elige MP4 (H.264), WMV (WMV9) o GIF en la barra de grabación. Puedes cambiar el formato predeterminado en los ajustes de grabación. Ctrl+Shift+G abre directamente el modo GIF.
 
 Selecciona una zona y pulsa Ctrl+Shift+R (o Ctrl+Shift+G para GIF): aparece un marco ajustable y una barra rápida para cambiar formato (MP4 / WMV / GIF), FPS, audio MP4 (Sin audio / Sistema / Micro / Ambos), cursor, resaltado de clics y cuenta atrás de 3 s. Pulsa Intro o Iniciar para empezar (haz clic en la cuenta atrás para saltarla). Durante la grabación, la barra movible muestra el tiempo, el formato y el tamaño del archivo en directo, con botones para cursor, silencio, pausa (`Ctrl+Shift+P`), descartar o detener. En **Ajustes → Grabación → Carpeta de grabaciones** puedes elegir otra carpeta. La grabación usa DXGI Desktop Duplication (con respaldo GDI) y Media Foundation (MP4 H.264/AAC o WMV9) o codificación GIF incremental con WIC, requiere Windows 10 u 11 y cubre un monitor a la vez; el contenido DRM sale en negro. Los controles y el marco de grabación quedan excluidos de la captura.
 

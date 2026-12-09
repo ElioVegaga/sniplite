@@ -545,7 +545,6 @@ static void notice_show(const WCHAR *line, const WCHAR *more, int stay_ms)
             return;
         int round = 2; /* DWMWCP_ROUND, Windows 11; ignored before */
         DwmSetWindowAttribute(N.hwnd, 33, &round, sizeof round);
-        SetWindowDisplayAffinity(N.hwnd, 0x11); /* WDA_EXCLUDEFROMCAPTURE: never in the next screenshot */
     }
     float s = dpi_scale_at(N.at);
     HDC dc = GetDC(N.hwnd);
@@ -575,6 +574,8 @@ static void notice_show(const WCHAR *line, const WCHAR *more, int stay_ms)
     N.alpha = 235;
     KillTimer(N.hwnd, TIMER_FADE);
     SetLayeredWindowAttributes(N.hwnd, 0, (BYTE)N.alpha, LWA_ALPHA);
+    /* Server 2022 needs an initialized layered surface before it can exclude it. */
+    SetWindowDisplayAffinity(N.hwnd, 0x11);
     SetWindowPos(N.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(N.hwnd, NULL, TRUE);
     UpdateWindow(N.hwnd);
