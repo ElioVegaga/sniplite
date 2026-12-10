@@ -900,8 +900,13 @@ static void show_exit_mode(HWND page, const Config *cfg)
 static void page_command(HWND page, int id, int code, HWND ctl)
 {
     WCHAR path[MAX_PATH], arg[MAX_PATH + 16];
-    if (ctl && (code == CBN_SELCHANGE || code == CBN_SELENDOK || code == CBN_SELENDCANCEL || code == CBN_CLOSEUP))
-        invalidate_combo_face(ctl);
+    if (ctl) {
+        if (code == CBN_SELENDOK)
+            sync_combo_face(ctl, true);
+        else if (code == CBN_CLOSEUP || code == CBN_SELENDCANCEL ||
+                 (code == CBN_SELCHANGE && !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0)))
+            sync_combo_face(ctl, false);
+    }
     if (id == IDC_LANG) {
         if (code == CBN_SELENDCANCEL)
             SendMessageW(ctl, CB_SETCURSEL, (WPARAM)(lang_choice() + 1), 0);
@@ -910,7 +915,7 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         return;
     }
     if (id == IDC_EXIT_ASK) {
-        if (code == CBN_SELCHANGE) {
+        if (code == CBN_SELENDOK || (code == CBN_SELCHANGE && !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0))) {
             int mode = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
             if (mode >= CONFIRM_ALWAYS && mode <= CONFIRM_OFF) {
                 S.cfg.exit_ask = mode == CONFIRM_ALWAYS || mode == CONFIRM_ESC;
@@ -930,9 +935,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
                                              : NULL;
     if (choice) { /* a list of a setting's values, in their order */
         int i = (int)SendMessageW(ctl, CB_GETCURSEL, 0, 0);
-        bool record = id == PREF_FPS || id == PREF_QUALITY || id == PREF_REC_FORMAT;
-        bool changed = code == CBN_SELCHANGE && (!record || !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0));
-        if ((changed || (record && code == CBN_SELENDOK)) && i >= 0) {
+        bool committed = code == CBN_SELENDOK || (code == CBN_SELCHANGE && !SendMessageW(ctl, CB_GETDROPPEDSTATE, 0, 0));
+        if (committed && i >= 0) {
             if (id == PREF_FPS && i >= rec_fps_count(S.cfg.rec_format))
                 return;
             int next = id == PREF_FPS ? rec_frame_rates[i] : i;
@@ -1061,6 +1065,10 @@ static void page_command(HWND page, int id, int code, HWND ctl)
         }
         break;
     }
+    case PREF_ROTATE:
+        S.cfg.rotate = IsDlgButtonChecked(page, id) == BST_CHECKED;
+        apply();
+        break;
     case PREF_REMEMBER_TOOLS:
         S.cfg.remember_tools = IsDlgButtonChecked(page, id) == BST_CHECKED;
         apply();
@@ -1183,6 +1191,8 @@ static void page_command(HWND page, int id, int code, HWND ctl)
                 return;
             }
         } else if (page == S.page[PG_CAPTURE]) {
+            S.cfg.rotate = d.rotate;
+            CheckDlgButton(page, PREF_ROTATE, d.rotate);
             S.cfg.remember_tools = d.remember_tools;
             CheckDlgButton(page, PREF_REMEMBER_TOOLS, d.remember_tools);
             S.cfg.gdi = d.gdi;
@@ -1726,6 +1736,7 @@ static void populate_page(int i)
         CheckDlgButton(p, IDC_OPEN_CAPTURE, S.cfg.open_capture);
         break;
     case PG_CAPTURE:
+        CheckDlgButton(p, PREF_ROTATE, S.cfg.rotate);
         CheckDlgButton(p, PREF_REMEMBER_TOOLS, S.cfg.remember_tools);
         for (int k = 0; k <= DETECT_ELEMENTS; k++)
             SendDlgItemMessageW(p, IDC_DETECT, CB_ADDSTRING, 0, (LPARAM)g_tr[S_C_DETECT_CONTROLS + k]);

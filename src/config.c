@@ -192,6 +192,7 @@ void config_defaults(Config *c)
     c->tray = true;
     c->pin_top = true;
     c->pin_text = true;
+    c->rotate = true;
     c->remember_tools = true;
     c->auto_update = true;
     c->exit_ask = true;
@@ -324,6 +325,7 @@ static const ConfigKey kSettings[] = {
     DIR(rec_dir),
     DIR(rec_previous),
     DIR(last_dir),
+    FLAG(rotate),
     FLAG(remember_tools),
 };
 /* A tool selection only edits its own key, including when another process
@@ -336,7 +338,7 @@ static const ConfigKey tool_keys[TOOL_PREF_COUNT] = {
     [TOOL_ARROW_HEAD] = CHOICE(toolbar[TOOL_ARROW_HEAD], "tool_arrow_head", arrow_heads),
     [TOOL_ARROW_PATTERN] = CHOICE(toolbar[TOOL_ARROW_PATTERN], "tool_arrow_pattern", line_patterns),
 };
-_Static_assert(COUNTOF(kSettings) <= 32, "setting presence bitset");
+_Static_assert(COUNTOF(kSettings) <= 64, "setting presence bitset");
 #undef FLAG
 #undef CHOICE
 #undef DIR
@@ -448,7 +450,8 @@ bool config_load(Config *c)
         return false;
     IniCursor cursor = ini_section(&ini);
     IniEntry entry, quick = {0};
-    unsigned seen_keys = 0, seen_settings = 0;
+    unsigned seen_keys = 0;
+    uint64_t seen_settings = 0;
     unsigned seen_builtin = 0, seen_swatches = 0, seen_tools = 0;
     bool save_dir_found = false;
     while (ini_next(&cursor, &entry)) {
@@ -498,7 +501,7 @@ bool config_load(Config *c)
             break;
         }
         for (int i = 0; i < COUNTOF(kSettings); i++) {
-            unsigned bit = 1u << i;
+            uint64_t bit = 1ULL << i;
             const ConfigKey *key = kSettings + i;
             if ((seen_settings & bit) || !ini_key_is(&entry, key->name))
                 continue;

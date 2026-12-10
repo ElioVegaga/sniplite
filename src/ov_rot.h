@@ -4,6 +4,8 @@
 #include "draw.h"
 #include "shot.h"
 
+extern uint8_t ov_rotate_on;
+
 void ov_rot_reset(void);
 bool ov_rot_active(void);
 bool ov_rot_show_arrow(void);
@@ -25,6 +27,9 @@ bool ov_rot_resize(POINT p);
 bool ov_rot_arrow(int dx, int dy, bool ctrl, bool shift);
 
 void ov_rot_label_text(WCHAR *dst, int *out_w, int *out_h);
+void ov_rot_place_label(RECT *out, int w, int h, const RECT *mon);
+void ov_rot_draw_label(const Surf *s, const WCHAR *text);
+bool ov_rot_label_has(POINT p);
 void ov_rot_arrow_rect(RECT *out);
 void ov_rot_draw_arrow(const Surf *s);
 void ov_rot_compose_gdi(const Surf *s, const RECT *B);

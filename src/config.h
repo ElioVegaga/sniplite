@@ -50,6 +50,7 @@ typedef struct {
     bool exit_ask;                    /* Esc exits */
     bool exit_ask_right;              /* right-click exits */
     bool also_save;                   /* a capture that is copied or pinned goes into a file as well */
+    bool rotate;                      /* allow rotating the capture selection */
     bool remember_tools;
     int toolbar[TOOL_PREF_COUNT];
     bool picker_live;                 /* continuous sampling; off keeps the panel visible to remote viewers */

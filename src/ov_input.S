@@ -595,16 +595,10 @@ FUNC on_lbutton_down
         test al, al
         jnz .Lld_tool                   /* the badge never takes clicks inside the picture */
 .Lld_badge_bounds:
-        cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_L]
-        jl .Lld_rot_chk
-        cmp ebx, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_R]
-        jge .Lld_rot_chk
-        mov rax, rbx
-        shr rax, 32
-        cmp eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_T]
-        jl .Lld_rot_chk
-        cmp eax, dword ptr [rip + O + OV_VIS + VIS_LABEL + RC_B]
-        jge .Lld_rot_chk
+        mov rcx, rbx
+        call ov_rot_label_has
+        test al, al
+        jz .Lld_rot_chk
         add rsp, LD_FRAME
         pop rbx
         jmp size_dialog

@@ -1403,6 +1403,16 @@ HFUNC place_label, 48
         mov edx, dword ptr [rbx + VIS_BRIGHT + RC_L]
         mov r8d, dword ptr [rbx + VIS_BRIGHT + RC_T]
         call mon_rect_at
+        call ov_rot_active
+        test al, al
+        jz .Lpl_axis
+        lea rcx, [rbx + VIS_LABEL]
+        mov edx, esi
+        mov r8d, edi
+        lea r9, [rsp + 32]
+        call ov_rot_place_label
+        jmp .Lpl_ret
+.Lpl_axis:
         mov eax, dword ptr [rbx + VIS_BRIGHT + RC_L]    /* x */
         mov edx, dword ptr [rbx + VIS_BRIGHT + RC_T]
         mov ecx, edx
@@ -4739,7 +4749,14 @@ FUNC draw_label
         call touches
         test eax, eax
         jz 1f
-        RCOPY([rsp+32], [rsi+VIS_LABEL])
+        call ov_rot_active
+        test al, al
+        jz 0f
+        mov rcx, rbx
+        lea rdx, [rsi + VIS_LABEL_TEXT]
+        call ov_rot_draw_label
+        jmp 1f
+0:      RCOPY([rsp+32], [rsi+VIS_LABEL])
         mov rcx, rbx
         lea rdx, [rsp + 32]
         xor r8d, r8d

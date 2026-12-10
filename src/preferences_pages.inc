@@ -269,6 +269,7 @@ static int compose_page(int which, int width, bool create)
         head(f, T(TAB_CAPTURE));
         pair(f, IDC_EXIT_ASK_LABEL, T(C_EXIT_ASK), IDC_EXIT_ASK, ROW_COMBO, NULL);
         pair(f, IDC_DETECT_LABEL, T(C_DETECT), IDC_DETECT, ROW_COMBO, NULL);
+        full(f, PREF_ROTATE, ROW_CHECK, T(P_ROTATE), 32);
         full(f, PREF_REMEMBER_TOOLS, ROW_CHECK, T(P_REMEMBER_TOOLS), 32);
         head_help(f, T(C_MODE), S_P_MODE_HINT);
         choices(f, IDC_DXGI, T(C_DXGI), IDC_GDI, T(C_GDI));

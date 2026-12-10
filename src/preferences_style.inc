@@ -22,6 +22,7 @@ enum {
     PREF_RATE,
     PREF_RATE_APPLY,
     PREF_REC_BORDER,
+    PREF_ROTATE,
     PREF_REMEMBER_TOOLS,
     PREF_BIND = 3200,
     PREF_HELP = 6000
@@ -607,6 +608,18 @@ static void combo_row(HWND h, HDC dc, RECT r, int index, UINT state)
     DrawTextW(dc, txt, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dc, old);
 }
+#define PREF_COMBO_COVER 1
+static void sync_combo_face(HWND h, bool force_read)
+{
+    if (!IsWindow(h))
+        return;
+    HWND cover = GetDlgItem(h, PREF_COMBO_COVER);
+    if (cover && (force_read || !SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0))) {
+        int cur = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+        SetWindowLongPtrW(cover, GWLP_USERDATA, (LONG_PTR)(cur + 1));
+    }
+    InvalidateRect(cover ? cover : h, NULL, FALSE);
+}
 static void combo_face(HWND h, HDC dc)
 {
     RECT r;
@@ -617,7 +630,16 @@ static void combo_face(HWND h, HDC dc)
     COLORREF fg = enabled ? style.ink : style.muted;
     shape(dc, r, dip(h, 9), bg);
     WCHAR txt[256] = {0};
-    int cur = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+    HWND cover = GetDlgItem(h, PREF_COMBO_COVER);
+    int cur = -1;
+    if (cover && SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0)) {
+        LONG_PTR saved = GetWindowLongPtrW(cover, GWLP_USERDATA);
+        cur = saved > 0 ? (int)(saved - 1) : (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+    } else {
+        cur = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+        if (cover)
+            SetWindowLongPtrW(cover, GWLP_USERDATA, (LONG_PTR)(cur + 1));
+    }
     if (cur >= 0) {
         int len = (int)SendMessageW(h, CB_GETLBTEXTLEN, (WPARAM)cur, 0);
         if (len >= 0 && len < COUNTOF(txt))
@@ -669,14 +691,6 @@ static void fit_combo_cover(HWND h, HWND cover)
     if (GetClientRect(h, &r))
         SetWindowPos(cover, HWND_TOP, 0, 0, r.right, r.bottom, SWP_NOACTIVATE);
 }
-#define PREF_COMBO_COVER 1
-static void invalidate_combo_face(HWND h)
-{
-    if (!IsWindow(h))
-        return;
-    HWND cover = GetDlgItem(h, PREF_COMBO_COVER);
-    InvalidateRect(cover ? cover : h, NULL, FALSE);
-}
 static LRESULT CALLBACK pref_combo_proc(HWND h, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data)
 {
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT || (msg == WM_PRINT && (l & PRF_CLIENT))) {
@@ -693,10 +707,13 @@ static LRESULT CALLBACK pref_combo_proc(HWND h, UINT msg, WPARAM w, LPARAM l, UI
     HWND cover = IsWindow(h) ? GetDlgItem(h, PREF_COMBO_COVER) : NULL;
     if (msg == WM_SIZE && cover)
         fit_combo_cover(h, cover);
-    if (msg == CB_SETCURSEL || msg == CB_RESETCONTENT || msg == CB_DELETESTRING || msg == WM_COMMAND ||
-        msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE || msg == CB_SHOWDROPDOWN ||
-        msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR || msg == WM_MOUSEWHEEL || msg == WM_MOUSELEAVE ||
-        msg == WM_CAPTURECHANGED || msg == WM_LBUTTONUP || msg == WM_UPDATEUISTATE || msg == WM_SETFONT)
-        invalidate_combo_face(h);
+    if (msg == CB_SETCURSEL || msg == CB_RESETCONTENT || msg == CB_DELETESTRING)
+        sync_combo_face(h, true);
+    else if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE || msg == CB_SHOWDROPDOWN ||
+             msg == WM_UPDATEUISTATE || msg == WM_SETFONT ||
+             ((msg == WM_COMMAND || msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR ||
+               msg == WM_MOUSEWHEEL || msg == WM_MOUSELEAVE || msg == WM_CAPTURECHANGED || msg == WM_LBUTTONUP) &&
+              !SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0)))
+        sync_combo_face(h, false);
     return result;
 }

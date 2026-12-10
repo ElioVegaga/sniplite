@@ -11,6 +11,7 @@
 #include "lang.h"
 #include "ocr.h"
 #include "overlay.h"
+#include "ov_rot.h"
 #include "pin.h"
 #include "rec.h"
 #include "settings.h"
@@ -803,6 +804,7 @@ static void apply_config(const Config *in)
         c = &one;
     }
     O[OV_DETECT] = (uint8_t)c->detect;
+    ov_rotate_on = c->rotate ? 1 : 0;
     picker_live = c->picker_live;
     update_toolbar_labels(c);
     O[OV_HEX] = c->color_hex ? 1 : 0;

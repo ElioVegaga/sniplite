@@ -61,11 +61,15 @@ typedef struct {
     uint8_t was;
 } DirtyState;
 
+uint8_t ov_rotate_on = 1;
+
 static struct {
     float cx, cy, w, h, angle;
     float ux, uy, vx, vy;
     float cx0, cy0, w0, h0, angle0;
     float ptr0;
+    float lab_x, lab_y;
+    int lab_w, lab_h;
     uint32_t ver, sync_ver;
     int sync_gen;
     DirtyState dirty[2];
@@ -226,12 +230,23 @@ int ov_rot_hit_edges(POINT p)
     return e;
 }
 
+bool ov_rot_label_has(POINT p)
+{
+    if (!ov_rot_active()) {
+        RECT lab = ov_rect(OV_VIS + VIS_LABEL);
+        return rect_has(&lab, p.x, p.y);
+    }
+    if (R.lab_w <= 0 || R.lab_h <= 0)
+        return false;
+    float lx, ly;
+    to_local((float)p.x + 0.5f, (float)p.y + 0.5f, &lx, &ly);
+    return lx >= R.lab_x && lx <= R.lab_x + (float)R.lab_w &&
+           ly >= R.lab_y && ly <= R.lab_y + (float)R.lab_h;
+}
+
 bool ov_rot_hit(POINT p)
 {
-    if (ov_i32(OV_PHASE) != PH_EDIT || ov_rot_has(p))
-        return false;
-    RECT lab = ov_rect(OV_VIS + VIS_LABEL);
-    if (rect_has(&lab, p.x, p.y))
+    if (!ov_rotate_on || ov_i32(OV_PHASE) != PH_EDIT || ov_rot_has(p) || ov_rot_label_has(p))
         return false;
     if (ov_i32(OV_TOOL) == T_NONE)
         return true;
@@ -461,6 +476,117 @@ void ov_rot_label_text(WCHAR *dst, int *out_w, int *out_h)
         wsprintfW(dst + n, L"%d\x00B0", at / 10);
     else
         wsprintfW(dst + n, L"%d.%d\x00B0", at / 10, at % 10);
+}
+
+static void lab_bounds(float lx0, float ly0, float w, float h, RECT *aabb)
+{
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (int k = 0; k < 4; k++) {
+        float lx = lx0 + ((k & 1) ? w : 0.0f);
+        float ly = ly0 + ((k & 2) ? h : 0.0f);
+        float wx = R.cx + lx * R.ux + ly * R.vx;
+        float wy = R.cy + lx * R.uy + ly * R.vy;
+        if (wx < x0) x0 = wx;
+        if (wx > x1) x1 = wx;
+        if (wy < y0) y0 = wy;
+        if (wy > y1) y1 = wy;
+    }
+    aabb->left = floor_f(x0) - 1;
+    aabb->top = floor_f(y0) - 1;
+    aabb->right = ceil_f(x1) + 1;
+    aabb->bottom = ceil_f(y1) + 1;
+}
+
+void ov_rot_place_label(RECT *out, int w, int h, const RECT *mon)
+{
+    float hw = R.w * 0.5f, hh = R.h * 0.5f, gap = (float)S(4.0f);
+    float lx0 = -hw, ly0 = -hh - gap - (float)h;
+    RECT bb;
+    lab_bounds(lx0, ly0, (float)w, (float)h, &bb);
+    if (bb.left < mon->left || bb.top < mon->top || bb.right > mon->right || bb.bottom > mon->bottom) {
+        /* If hugging outside the top edge clips the monitor, tuck inside the top-left corner. */
+        float ilx = -hw + gap, ily = -hh + gap;
+        RECT ibb;
+        lab_bounds(ilx, ily, (float)w, (float)h, &ibb);
+        if (ibb.left >= mon->left && ibb.top >= mon->top && ibb.right <= mon->right && ibb.bottom <= mon->bottom) {
+            lx0 = ilx; ly0 = ily; bb = ibb;
+        }
+    }
+    R.lab_x = lx0; R.lab_y = ly0;
+    R.lab_w = w; R.lab_h = h;
+    int vw = ov_i32(OV_SHOT + SHOT_VW), vh = ov_i32(OV_SHOT + SHOT_VH);
+    RECT cl = {CLAMPI(bb.left, 0, vw), CLAMPI(bb.top, 0, vh),
+               CLAMPI(bb.right, 0, vw), CLAMPI(bb.bottom, 0, vh)};
+    *out = (cl.right > cl.left && cl.bottom > cl.top) ? cl : (RECT){0, 0, 0, 0};
+}
+
+void ov_rot_draw_label(const Surf *s, const WCHAR *text)
+{
+    int w = R.lab_w, h = R.lab_h;
+    if (w <= 0 || h <= 0)
+        return;
+    RECT cl = rect_isect(ov_rect(OV_VIS + VIS_LABEL), s->clip);
+    if (rect_empty(&cl))
+        return;
+    static Img lim;
+    static WCHAR ltxt[80];
+    static HFONT lfont;
+    HFONT font;
+    memcpy(&font, O + OV_FONT_UI, 8);
+    if (!lim.px || lim.w != w || lim.h != h || lfont != font || lstrcmpW(ltxt, text) != 0) {
+        if (lim.w != w || lim.h != h) {
+            img_destroy(&lim);
+            if (!img_create(&lim, w, h))
+                return;
+        }
+        memset(lim.px, 0, (size_t)w * h * 4);
+        HGDIOBJ old = SelectObject(lim.dc, font);
+        SetBkMode(lim.dc, TRANSPARENT);
+        SetTextColor(lim.dc, RGB(255, 255, 255));
+        RECT tr = {0, 0, w, h};
+        DrawTextW(lim.dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(lim.dc, old);
+        GdiFlush();
+        /* Collapse ClearType RGB subpixels to monochrome coverage to prevent color fringing when rotated. */
+        int n = w * h;
+        for (int i = 0; i < n; i++) {
+            uint32_t p = lim.px[i];
+            lim.px[i] = (((p >> 16) & 255u) * 77u + ((p >> 8) & 255u) * 150u + (p & 255u) * 29u) >> 8;
+        }
+        lstrcpynW(ltxt, text, COUNTOF(ltxt));
+        lfont = font;
+    }
+    float fw = (float)w, fh = (float)h;
+    int mw = w - 1, mh = h - 1;
+    for (int y = cl.top; y < cl.bottom; y++) {
+        uint32_t *row = surf_at(s, cl.left, y);
+        float dy = (float)y + 0.5f - R.cy;
+        for (int x = cl.left; x < cl.right; x++, row++) {
+            float dx = (float)x + 0.5f - R.cx;
+            float fx = dx * R.ux + dy * R.uy - R.lab_x;
+            float fy = dx * R.vx + dy * R.vy - R.lab_y;
+            float dx_e = fx < fw - fx ? fx : fw - fx;
+            float dy_e = fy < fh - fy ? fy : fh - fy;
+            float edge = clamp_f(dx_e + 0.5f, 0.0f, 1.0f) * clamp_f(dy_e + 0.5f, 0.0f, 1.0f);
+            if (edge <= 1e-3f)
+                continue;
+            float sx = fx - 0.5f, sy = fy - 0.5f;
+            int ix = floor_f(sx), iy = floor_f(sy);
+            float tx = sx - (float)ix, ty = sy - (float)iy;
+            int x0 = ix < 0 ? 0 : ix > mw ? mw : ix, x1 = ix + 1 < 0 ? 0 : ix + 1 > mw ? mw : ix + 1;
+            int y0 = iy < 0 ? 0 : iy > mh ? mh : iy, y1 = iy + 1 < 0 ? 0 : iy + 1 > mh ? mh : iy + 1;
+            const uint32_t *r0 = lim.px + (size_t)y0 * w, *r1 = lim.px + (size_t)y1 * w;
+            float lum = ((float)r0[x0] * (1.0f - tx) + (float)r0[x1] * tx) * (1.0f - ty) +
+                        ((float)r1[x0] * (1.0f - tx) + (float)r1[x1] * tx) * ty;
+            int a = round_f((185.0f + (70.0f / 255.0f) * lum) * edge);
+            int c = round_f(lum * edge);
+            if (c > a) c = a;
+            uint32_t dp = *row, uinv = (uint32_t)(255 - a), uc = (uint32_t)c;
+            uint32_t rb = ((((dp & 0x00FF00FFu) * uinv + 0x00800080u) >> 8) & 0x00FF00FFu) + (uc | (uc << 16));
+            uint32_t ag = ((((dp >> 8) & 0x00FF00FFu) * uinv + 0x00800080u) >> 8) & 0x00FF00FFu;
+            *row = rb | ((ag + (uc | ((uint32_t)a << 16))) << 8);
+        }
+    }
 }
 
 /* ---- Up-arrow orientation indicator ---------------------------------------------------- */
