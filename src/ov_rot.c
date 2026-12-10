@@ -12,8 +12,18 @@ extern void pr_dim_xform(const float m[24]);
 extern void pr_frame_xform(const float m[24]);
 extern void pr_handles_xform(const float m[48], int n);
 extern void pr_handles_clear_xform(void);
+extern void pr_arrow_xform(const float m[6]);
+extern void pr_label_xform(const float m[6], int clip_w, int clip_h);
+extern void pr_image_clip(const float parent[6], const float child[6], const float clip[4]);
+extern bool pr_part_begin(int k, const RECT *r, const RECT *sub);
+extern void pr_ui_rows(const RECT *part, const uint32_t *px, int stride);
+extern void pr_ui_end(void);
 extern void pr_dim(RECT bright);
+extern void inv_rect(const RECT *r);
 extern int pr_gen;
+
+#define PR_LABEL 1
+#define PR_ARROW 7
 
 #define PI_F 3.14159265358979323846f
 #define HALF_PI_F (PI_F * 0.5f)
@@ -62,6 +72,10 @@ typedef struct {
 } DirtyState;
 
 uint8_t ov_rotate_on = 1;
+uint8_t ov_rot_cache_static;
+uint8_t ov_rot_cache_oriented;
+
+static Img gdi_lim;
 
 static struct {
     float cx, cy, w, h, angle;
@@ -70,11 +84,22 @@ static struct {
     float ptr0;
     float lab_x, lab_y;
     int lab_w, lab_h;
-    uint32_t ver, sync_ver;
-    int sync_gen;
+    uint32_t ver, sync_ver, cache_ver;
+    int sync_gen, cache_gen;
     DirtyState dirty[2];
     uint8_t valid;
-    uint8_t was_rot_sync;
+    uint8_t was_rot_sync, sync_handles;
+    int sync_bt, sync_hs;
+    /* GPU arrow sprite cache (PART_ARROW) */
+    float arrow_m[6];
+    int arrow_r_key, arrow_side, arrow_gen;
+    uint8_t arrow_on, arrow_rot, arrow_ok;
+    /* GPU rotated badge cache (PART_LABEL) */
+    float lab_m[6];
+    WCHAR lab_txt[80];
+    HFONT lab_font;
+    int lab_dw, lab_dh, lab_cap_w, lab_gen;
+    uint8_t lab_on, lab_ok;
 } R;
 
 /* Exact unit axes at multiples of 90 deg avoid rounding drift and keep 90/180/270 lossless. */
@@ -142,7 +167,9 @@ void ov_rot_aabb(RECT *out)
 static void bump_ver(void)
 {
     R.ver++;
-    ov_set_i32(OV_ACT_VER, ov_i32(OV_ACT_VER) + 1);
+    /* In DC mode the up-arrow lives on PART_ARROW, never P_TOP; only GDI needs OV_ACT_VER. */
+    if (!O[OV_DC])
+        ov_set_i32(OV_ACT_VER, ov_i32(OV_ACT_VER) + 1);
 }
 
 static void commit_rot(void)
@@ -157,19 +184,29 @@ static void commit_rot(void)
     } else {
         ov_rot_aabb(&r);
     }
-    ov_set_rect(OV_SEL, r);
+    RECT old = ov_rect(OV_SEL);
     bump_ver();
-    sel_changed();
+    if (!rect_eq(&old, &r)) {
+        ov_set_rect(OV_SEL, r);
+        sel_changed();
+    }
 }
 
 void ov_rot_reset(void)
 {
+    img_destroy(&gdi_lim);
     R.angle = 0.0f;
     R.ux = 1.0f; R.uy = 0.0f;
     R.vx = 0.0f; R.vy = 1.0f;
     R.valid = (uint8_t)(ov_i32(OV_PHASE) == PH_EDIT);
     if (R.valid)
         sync_from_sel();
+    R.was_rot_sync = 0;
+    R.arrow_on = R.arrow_ok = 0;
+    R.lab_on = R.lab_ok = 0;
+    R.lab_cap_w = 0;
+    ov_rot_cache_static = 0;
+    ov_rot_cache_oriented = 0;
     R.ver++;
 }
 
@@ -353,11 +390,11 @@ void ov_rot_begin(POINT p)
     bump_ver();
 }
 
-void ov_rot_update(POINT p)
+bool ov_rot_update(POINT p)
 {
     float dx = (float)p.x - R.cx0, dy = (float)p.y - R.cy0;
     if (dx * dx + dy * dy < 4.0f)
-        return;
+        return false;
     float raw = norm_angle(R.angle0 + (atan2_f(dy, dx) - R.ptr0));
     float a = raw;
     if (GetKeyState(VK_SHIFT) < 0) {
@@ -369,11 +406,17 @@ void ov_rot_update(POINT p)
         if (abs_f(raw - near90) <= SNAP_90_RAD)
             a = norm_angle(near90);
     }
+    int q = exact_quadrant(a);
+    if (q >= 0)
+        a = q == 3 ? -HALF_PI_F : (float)q * HALF_PI_F;
+    if (a == R.angle)
+        return false;
     R.cx = R.cx0; R.cy = R.cy0;
     R.w = R.w0; R.h = R.h0;
     R.angle = a;
     update_axes();
     commit_rot();
+    return true;
 }
 
 void ov_rot_end(void)
@@ -429,10 +472,13 @@ bool ov_rot_resize(POINT p)
     if (b - t < 1.0f) b = t + 1.0f;
     float ml = (l + r) * 0.5f, mt = (t + b) * 0.5f;
     float vw = (float)ov_i32(OV_SHOT + SHOT_VW), vh = (float)ov_i32(OV_SHOT + SHOT_VH);
-    R.cx = clamp_f(R.cx0 + ml * R.ux + mt * R.vx, 0.0f, vw);
-    R.cy = clamp_f(R.cy0 + ml * R.uy + mt * R.vy, 0.0f, vh);
-    R.w = r - l; R.h = b - t;
-    commit_rot();
+    float ncx = clamp_f(R.cx0 + ml * R.ux + mt * R.vx, 0.0f, vw);
+    float ncy = clamp_f(R.cy0 + ml * R.uy + mt * R.vy, 0.0f, vh);
+    float nw = r - l, nh = b - t;
+    if (ncx != R.cx || ncy != R.cy || nw != R.w || nh != R.h) {
+        R.cx = ncx; R.cy = ncy; R.w = nw; R.h = nh;
+        commit_rot();
+    }
     return true;
 }
 
@@ -520,6 +566,18 @@ void ov_rot_place_label(RECT *out, int w, int h, const RECT *mon)
     *out = (cl.right > cl.left && cl.bottom > cl.top) ? cl : (RECT){0, 0, 0, 0};
 }
 
+static bool label_row_clip(float offset, float slope, float size, float *lo, float *hi)
+{
+    if (abs_f(slope) < 1e-6f)
+        return offset >= -0.5f && offset <= size + 0.5f;
+    float a = (-0.5f - offset) / slope, b = (size + 0.5f - offset) / slope;
+    float mn = a < b ? a : b, mx = a < b ? b : a;
+    if (mn > *lo) *lo = mn;
+    if (mx < *hi) *hi = mx;
+    return *lo <= *hi;
+}
+
+/* GDI fallback rotated label renderer (DC mode uses GPU-rotated PART_LABEL). */
 void ov_rot_draw_label(const Surf *s, const WCHAR *text)
 {
     int w = R.lab_w, h = R.lab_h;
@@ -528,40 +586,49 @@ void ov_rot_draw_label(const Surf *s, const WCHAR *text)
     RECT cl = rect_isect(ov_rect(OV_VIS + VIS_LABEL), s->clip);
     if (rect_empty(&cl))
         return;
-    static Img lim;
     static WCHAR ltxt[80];
     static HFONT lfont;
+    static int ltw;
     HFONT font;
     memcpy(&font, O + OV_FONT_UI, 8);
-    if (!lim.px || lim.w != w || lim.h != h || lfont != font || lstrcmpW(ltxt, text) != 0) {
-        if (lim.w != w || lim.h != h) {
-            img_destroy(&lim);
-            if (!img_create(&lim, w, h))
-                return;
-        }
-        memset(lim.px, 0, (size_t)w * h * 4);
-        HGDIOBJ old = SelectObject(lim.dc, font);
-        SetBkMode(lim.dc, TRANSPARENT);
-        SetTextColor(lim.dc, RGB(255, 255, 255));
+    if (!gdi_lim.px || gdi_lim.w < w || gdi_lim.h != h) {
+        img_destroy(&gdi_lim);
+        if (!img_create(&gdi_lim, w, h))
+            return;
+        ltw = 0;
+    }
+    if (ltw != w || lfont != font || lstrcmpW(ltxt, text) != 0) {
+        memset(gdi_lim.px, 0, (size_t)gdi_lim.w * h * 4);
+        HGDIOBJ old = SelectObject(gdi_lim.dc, font);
+        SetBkMode(gdi_lim.dc, TRANSPARENT);
+        SetTextColor(gdi_lim.dc, RGB(255, 255, 255));
         RECT tr = {0, 0, w, h};
-        DrawTextW(lim.dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        SelectObject(lim.dc, old);
+        DrawTextW(gdi_lim.dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(gdi_lim.dc, old);
         GdiFlush();
-        /* Collapse ClearType RGB subpixels to monochrome coverage to prevent color fringing when rotated. */
-        int n = w * h;
+        int n = gdi_lim.w * h;
         for (int i = 0; i < n; i++) {
-            uint32_t p = lim.px[i];
-            lim.px[i] = (((p >> 16) & 255u) * 77u + ((p >> 8) & 255u) * 150u + (p & 255u) * 29u) >> 8;
+            uint32_t p = gdi_lim.px[i];
+            gdi_lim.px[i] = (((p >> 16) & 255u) * 77u + ((p >> 8) & 255u) * 150u + (p & 255u) * 29u) >> 8;
         }
         lstrcpynW(ltxt, text, COUNTOF(ltxt));
         lfont = font;
+        ltw = w;
     }
     float fw = (float)w, fh = (float)h;
     int mw = w - 1, mh = h - 1;
     for (int y = cl.top; y < cl.bottom; y++) {
-        uint32_t *row = surf_at(s, cl.left, y);
         float dy = (float)y + 0.5f - R.cy;
-        for (int x = cl.left; x < cl.right; x++, row++) {
+        float lo = (float)cl.left + 0.5f - R.cx, hi = (float)cl.right - 0.5f - R.cx;
+        if (!label_row_clip(dy * R.uy - R.lab_x, R.ux, fw, &lo, &hi) ||
+            !label_row_clip(dy * R.vy - R.lab_y, R.vx, fh, &lo, &hi))
+            continue;
+        int left = MAXI(cl.left, floor_f(R.cx + lo - 0.5f));
+        int right = MINI(cl.right, ceil_f(R.cx + hi + 0.5f));
+        if (left >= right)
+            continue;
+        uint32_t *row = surf_at(s, left, y);
+        for (int x = left; x < right; x++, row++) {
             float dx = (float)x + 0.5f - R.cx;
             float fx = dx * R.ux + dy * R.uy - R.lab_x;
             float fy = dx * R.vx + dy * R.vy - R.lab_y;
@@ -575,7 +642,7 @@ void ov_rot_draw_label(const Surf *s, const WCHAR *text)
             float tx = sx - (float)ix, ty = sy - (float)iy;
             int x0 = ix < 0 ? 0 : ix > mw ? mw : ix, x1 = ix + 1 < 0 ? 0 : ix + 1 > mw ? mw : ix + 1;
             int y0 = iy < 0 ? 0 : iy > mh ? mh : iy, y1 = iy + 1 < 0 ? 0 : iy + 1 > mh ? mh : iy + 1;
-            const uint32_t *r0 = lim.px + (size_t)y0 * w, *r1 = lim.px + (size_t)y1 * w;
+            const uint32_t *r0 = gdi_lim.px + (size_t)y0 * gdi_lim.w, *r1 = gdi_lim.px + (size_t)y1 * gdi_lim.w;
             float lum = ((float)r0[x0] * (1.0f - tx) + (float)r0[x1] * tx) * (1.0f - ty) +
                         ((float)r1[x0] * (1.0f - tx) + (float)r1[x1] * tx) * ty;
             int a = round_f((185.0f + (70.0f / 255.0f) * lum) * edge);
@@ -591,12 +658,10 @@ void ov_rot_draw_label(const Surf *s, const WCHAR *text)
 
 /* ---- Up-arrow orientation indicator ---------------------------------------------------- */
 
-static bool arrow_box(RECT *out, float *acx, float *acy, float *r_bg)
+static bool arrow_params(float *acx, float *acy, float *r_bg, bool *rotating_out)
 {
-    if (!ov_rot_show_arrow()) {
-        *out = (RECT){0, 0, 0, 0};
+    if (!ov_rot_show_arrow())
         return false;
-    }
     bool rotating = ov_i32(OV_DRAG) == DR_ROTATE;
     float m = R.w < R.h ? R.w : R.h;
     float r = rotating ? clamp_f(m * 0.24f, (float)S(10.0f), (float)S(24.0f))
@@ -604,7 +669,20 @@ static bool arrow_box(RECT *out, float *acx, float *acy, float *r_bg)
     r = clamp_f(r, 4.0f, m * 0.45f);
     float off = rotating ? 0.0f : R.h * 0.5f - r - (float)S(6.0f);
     if (off < 0.0f) off = 0.0f;
-    float cx = R.cx - off * R.vx, cy = R.cy - off * R.vy;
+    *acx = R.cx - off * R.vx;
+    *acy = R.cy - off * R.vy;
+    *r_bg = r;
+    if (rotating_out) *rotating_out = rotating;
+    return true;
+}
+
+static bool arrow_box(RECT *out, float *acx, float *acy, float *r_bg)
+{
+    float cx, cy, r;
+    if (!arrow_params(&cx, &cy, &r, NULL)) {
+        *out = (RECT){0, 0, 0, 0};
+        return false;
+    }
     int pad = ceil_f(r) + 3;
     int vw = ov_i32(OV_SHOT + SHOT_VW), vh = ov_i32(OV_SHOT + SHOT_VH);
     RECT rr = {CLAMPI(floor_f(cx) - pad, 0, vw), CLAMPI(floor_f(cy) - pad, 0, vh),
@@ -616,6 +694,31 @@ static bool arrow_box(RECT *out, float *acx, float *acy, float *r_bg)
     *out = rr;
     if (acx) { *acx = cx; *acy = cy; *r_bg = r; }
     return true;
+}
+
+static uint32_t arrow_pixel(float lx, float ly, float r, float inv_r, float bg_a, float fg_a)
+{
+    float rad = sqrt_f(lx * lx + ly * ly);
+    if (rad > r + 1.5f)
+        return 0;
+    float a0 = clamp_f(r + 0.5f - rad, 0.0f, 1.0f) * bg_a;
+    float u = abs_f(lx) * inv_r;
+    float v = ly * inv_r;
+    float dh = u - (v + 0.48f) * 0.92f;
+    float d0 = -0.48f - v; if (d0 > dh) dh = d0;
+    if (v - 0.02f > dh) dh = v - 0.02f;
+    float ds = u - 0.15f;
+    if (-v > ds) ds = -v;
+    if (v - 0.46f > ds) ds = v - 0.46f;
+    float a1 = clamp_f(0.5f - (dh < ds ? dh : ds) * r, 0.0f, 1.0f) * fg_a;
+    if (rad > r - 1.4f && rad < r + 0.4f) a1 = clamp_f(a1 + 0.25f, 0.0f, 1.0f);
+    float oa = a1 + a0 * (1.0f - a1);
+    if (oa <= 1e-3f)
+        return 0;
+    int a = round_f(oa * 255.0f);
+    int c = round_f(a1 * 255.0f + a0 * (1.0f - a1) * 24.0f);
+    if (c > a) c = a;
+    return ((uint32_t)a << 24) | ((uint32_t)c << 16) | ((uint32_t)c << 8) | (uint32_t)c;
 }
 
 void ov_rot_arrow_rect(RECT *out) { arrow_box(out, NULL, NULL, NULL); }
@@ -636,29 +739,12 @@ void ov_rot_draw_arrow(const Surf *s)
         float dy = (float)y + 0.5f - acy;
         for (int x = cl.left; x < cl.right; x++, row++) {
             float dx = (float)x + 0.5f - acx;
-            float rad = sqrt_f(dx * dx + dy * dy);
-            if (rad > r + 1.5f) continue;
-            float a0 = clamp_f(r + 0.5f - rad, 0.0f, 1.0f) * bg_a;
-            /* Filled crisp up-arrow in normalized local coords (pointing toward local -Y = output UP). */
-            float u = abs_f(dx * R.ux + dy * R.uy) * inv_r;
-            float v = (dx * R.vx + dy * R.vy) * inv_r;
-            float dh = u - (v + 0.48f) * 0.92f;
-            float d0 = -0.48f - v; if (d0 > dh) dh = d0;
-            if (v - 0.02f > dh) dh = v - 0.02f;
-            float ds = u - 0.15f;
-            if (-v > ds) ds = -v;
-            if (v - 0.46f > ds) ds = v - 0.46f;
-            float a1 = clamp_f(0.5f - (dh < ds ? dh : ds) * r, 0.0f, 1.0f) * fg_a;
-            if (rad > r - 1.4f && rad < r + 0.4f) a1 = clamp_f(a1 + 0.25f, 0.0f, 1.0f);
-            float oa = a1 + a0 * (1.0f - a1);
-            if (oa <= 1e-3f) continue;
-            int a = round_f(oa * 255.0f), inv = 255 - a;
-            int c = round_f(a1 * 255.0f + a0 * (1.0f - a1) * 24.0f);
-            if (c > a) c = a;
-            uint32_t dp = *row, uinv = (uint32_t)inv, uc = (uint32_t)c;
+            uint32_t sp = arrow_pixel(dx * R.ux + dy * R.uy, dx * R.vx + dy * R.vy, r, inv_r, bg_a, fg_a);
+            if (!sp) continue;
+            uint32_t a = sp >> 24, uc = sp & 255u, uinv = 255u - a, dp = *row;
             uint32_t rb = ((((dp & 0x00FF00FFu) * uinv + 0x00800080u) >> 8) & 0x00FF00FFu) + (uc | (uc << 16));
             uint32_t ag = ((((dp >> 8) & 0x00FF00FFu) * uinv + 0x00800080u) >> 8) & 0x00FF00FFu;
-            *row = rb | ((ag + (uc | ((uint32_t)a << 16))) << 8);
+            *row = rb | ((ag + (uc | (a << 16))) << 8);
         }
     }
 }
@@ -731,10 +817,10 @@ void ov_rot_compose_gdi(const Surf *s, const RECT *B)
     }
 }
 
-/* Clip PASS_UI annotations cleanly to the rotated rectangle. */
+/* Clip PASS_UI annotations cleanly to the rotated rectangle when CPU-masked. */
 void ov_rot_mask_band(const Surf *s, const RECT *B)
 {
-    if (!ov_rot_active())
+    if (ov_rot_cache_static || !ov_rot_active())
         return;
     int w = B->right - B->left;
     for (int y = B->top; y < B->bottom; y++) {
@@ -788,7 +874,7 @@ void ov_rot_draw_frame(const Surf *s, bool handles)
     }
 }
 
-/* ---- DirectComposition GPU-accelerated rotated dim / frame / handles ------------------- */
+/* ---- DirectComposition GPU-accelerated dim / frame / handles / arrow / label / clip ---- */
 
 static void mat_local_rect(float m[6], float x0, float y0, float w, float h)
 {
@@ -809,10 +895,200 @@ static void fill_4_bars(float m[24], float t)
 
 void ov_rot_dc_dim(void)
 {
-    float big = (float)(ov_i32(OV_SHOT + SHOT_VW) + ov_i32(OV_SHOT + SHOT_VH)) + R.w + R.h + 1024.0f;
+    /* Bound the four shadow strips to the desktop's projection in selection space. */
+    float sx = 0.5f * (float)ov_i32(OV_SHOT + SHOT_VW);
+    float sy = 0.5f * (float)ov_i32(OV_SHOT + SHOT_VH);
+    float dx = sx - R.cx, dy = sy - R.cy;
+    float u = dx * R.ux + dy * R.uy, v = dx * R.vx + dy * R.vy;
+    float du = sx * abs_f(R.ux) + sy * abs_f(R.uy) + 1.0f;
+    float dv = sx * abs_f(R.vx) + sy * abs_f(R.vy) + 1.0f;
+    float l = u - du, r = u + du, t = v - dv, b = v + dv;
+    float x0 = clamp_f(-0.5f * R.w, l, r), x1 = clamp_f(0.5f * R.w, l, r);
+    float y0 = clamp_f(-0.5f * R.h, t, b), y1 = clamp_f(0.5f * R.h, t, b);
     float m[24];
-    fill_4_bars(m, big);
+    mat_local_rect(m +  0, l,  t,  r - l,  y0 - t);
+    mat_local_rect(m +  6, l,  y1, r - l,  b - y1);
+    mat_local_rect(m + 12, l,  y0, x0 - l, y1 - y0);
+    mat_local_rect(m + 18, x1, y0, r - x1, y1 - y0);
     pr_dim_xform(m);
+}
+
+/* Upload the upright arrow sprite once per (radius, drag-state) using OV_BAND, then GPU-transform. */
+static bool dc_sync_arrow(void)
+{
+    float acx, acy, r;
+    bool rotating;
+    if (!arrow_params(&acx, &acy, &r, &rotating)) {
+        if (!R.arrow_on)
+            return false;
+        pr_arrow_xform(NULL);
+        R.arrow_on = 0;
+        return true;
+    }
+    int r_key = round_f(r * 2.0f);
+    uint8_t rot_flag = (uint8_t)rotating;
+    bool uploaded = false;
+    if (!R.arrow_ok || R.arrow_gen != pr_gen || R.arrow_r_key != r_key || R.arrow_rot != rot_flag) {
+        const Img *band = (const Img *)(O + OV_BAND);
+        int side = ceil_f(r) * 2 + 4;
+        if (!band->px || side <= 0 || side > band->w)
+            return false;
+        RECT full = {0, 0, side, side};
+        if (!pr_part_begin(PR_ARROW, &full, &full))
+            return false;
+        float half = (float)side * 0.5f;
+        float bg_a = rotating ? 0.65f : 0.53f, fg_a = rotating ? 0.96f : 0.88f, inv_r = 1.0f / r;
+        for (int y0 = 0; y0 < side; y0 += band->h) {
+            int y1 = MINI(side, y0 + band->h);
+            for (int y = y0; y < y1; y++) {
+                uint32_t *dst = band->px + (size_t)(y - y0) * side;
+                float ly = (float)y + 0.5f - half;
+                for (int x = 0; x < side; x++)
+                    dst[x] = arrow_pixel((float)x + 0.5f - half, ly, r, inv_r, bg_a, fg_a);
+            }
+            RECT strip = {0, y0, side, y1};
+            pr_ui_rows(&strip, band->px, side);
+        }
+        pr_ui_end();
+        R.arrow_ok = 1;
+        R.arrow_gen = pr_gen;
+        R.arrow_r_key = r_key;
+        R.arrow_rot = rot_flag;
+        R.arrow_side = side;
+        uploaded = true;
+    }
+    float half = (float)R.arrow_side * 0.5f;
+    float m[6] = {
+        R.ux, R.uy, R.vx, R.vy,
+        acx - half * R.ux - half * R.vx,
+        acy - half * R.uy - half * R.vy
+    };
+    if (!uploaded && R.arrow_on && memcmp(m, R.arrow_m, sizeof m) == 0)
+        return false;
+    pr_arrow_xform(m);
+    memcpy(R.arrow_m, m, sizeof m);
+    R.arrow_on = 1;
+    return true;
+}
+
+/* Render the horizontal size/angle badge only when its text changes, then GPU-rotate PART_LABEL. */
+static bool dc_sync_label(void)
+{
+    RECT vis_lab = ov_rect(OV_VIS + VIS_LABEL);
+    int w = R.lab_w, h = R.lab_h;
+    if (rect_empty(&vis_lab) || w <= 0 || h <= 0) {
+        if (!R.lab_on)
+            return false;
+        pr_label_xform(NULL, -1, 0);
+        R.lab_on = 0;
+        return true;
+    }
+    const WCHAR *text = (const WCHAR *)(O + OV_VIS + VIS_LABEL_TEXT);
+    HFONT font;
+    memcpy(&font, O + OV_FONT_UI, 8);
+    int pw = w + 2, ph = h + 2;
+    bool need_draw = !R.lab_ok || R.lab_gen != pr_gen || R.lab_dw != w || R.lab_dh != h ||
+                     R.lab_font != font || lstrcmpW(R.lab_txt, text) != 0;
+    if (need_draw) {
+        bool new_surf = !R.lab_ok || R.lab_gen != pr_gen || R.lab_dh != h ||
+                        R.lab_cap_w < pw || R.lab_cap_w > pw + 128;
+        int cap_w = new_surf ? ((pw + 31) & ~31) : R.lab_cap_w;
+        int upload_w = new_surf ? cap_w : pw;
+        const Img *band = (const Img *)(O + OV_BAND);
+        Img tmp = {0};
+        const Img *dst = band;
+        if (!band->px || !band->dc || upload_w > band->w || ph > band->h) {
+            if (!img_create(&tmp, upload_w, ph))
+                return false;
+            dst = &tmp;
+        }
+        /* Clear upload_w x ph (full surface on first BeginDraw, plus 1px transparent AA border). */
+        for (int y = 0; y < ph; y++)
+            memset(dst->px + (size_t)y * dst->w, 0, (size_t)upload_w * 4);
+        SetViewportOrgEx(dst->dc, 0, 0, NULL);
+        HGDIOBJ old = SelectObject(dst->dc, font);
+        SetBkMode(dst->dc, TRANSPARENT);
+        SetTextColor(dst->dc, RGB(255, 255, 255));
+        RECT tr = {1, 1, 1 + w, 1 + h};
+        DrawTextW(dst->dc, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dst->dc, old);
+        GdiFlush();
+        for (int y = 1; y <= h; y++) {
+            uint32_t *row = dst->px + (size_t)y * dst->w;
+            for (int x = 1; x <= w; x++) {
+                uint32_t p = row[x];
+                uint32_t lum = (((p >> 16) & 255u) * 77u + ((p >> 8) & 255u) * 150u + (p & 255u) * 29u) >> 8;
+                uint32_t a = 185u + ((70u * lum + 128u) >> 8);
+                uint32_t c = lum > a ? a : lum;
+                row[x] = (a << 24) | (c << 16) | (c << 8) | c;
+            }
+        }
+        RECT cap_rc = {0, 0, cap_w, ph};
+        RECT draw_rc = {0, 0, upload_w, ph};
+        bool ok = pr_part_begin(PR_LABEL, &cap_rc, &draw_rc);
+        if (ok) {
+            pr_ui_rows(&draw_rc, dst->px, dst->w);
+            pr_ui_end();
+            R.lab_ok = 1;
+            R.lab_gen = pr_gen;
+            R.lab_dw = w;
+            R.lab_dh = h;
+            R.lab_cap_w = cap_w;
+            R.lab_font = font;
+            lstrcpynW(R.lab_txt, text, COUNTOF(R.lab_txt));
+        }
+        if (tmp.px)
+            img_destroy(&tmp);
+        if (!ok)
+            return false;
+    }
+    float m[6];
+    mat_local_rect(m, R.lab_x - 1.0f, R.lab_y - 1.0f, 1.0f, 1.0f);
+    if (!need_draw && R.lab_on && memcmp(m, R.lab_m, sizeof m) == 0)
+        return false;
+    pr_label_xform(m, pw, ph);
+    memcpy(R.lab_m, m, sizeof m);
+    R.lab_on = 1;
+    return true;
+}
+
+void ov_rot_update_cache(void)
+{
+    bool picture = ov_i32(OV_PHASE) == PH_EDIT && O[OV_PIXELS] && O[OV_CANVAS_OK] &&
+                   !O[OV_HAS_ACT] && !O[OV_TE_ON];
+    bool ready = picture && ov_i32(OV_NANN) > 0 && ov_i32(OV_PICK) < 0;
+    bool angled = ready && ov_rot_active();
+    bool changed = ready != (ov_rot_cache_static != 0);
+    bool new_capture = R.cache_gen != pr_gen;
+    if ((changed && (angled || ov_rot_cache_oriented)) || (new_capture && angled)) {
+        RECT dirty = rect_union(ov_rect(OV_VIS + VIS_CRECT), ov_rect(OV_CRECT));
+        inv_rect(&dirty);
+    }
+    ov_rot_cache_static = (uint8_t)ready;
+    if (angled && (!ov_rot_cache_oriented || R.cache_ver != R.ver || new_capture)) {
+        float matrix[6] = {R.ux, R.uy, R.vx, R.vy, R.cx, R.cy};
+        float inverse[6] = {R.ux, R.vx, R.uy, R.vy,
+                            -R.cx * R.ux - R.cy * R.uy, -R.cx * R.vx - R.cy * R.vy};
+        float clip[4] = {-R.w * 0.5f, -R.h * 0.5f, R.w * 0.5f, R.h * 0.5f};
+        pr_image_clip(matrix, inverse, clip);
+    } else if (!angled && ov_rot_cache_oriented) {
+        static const float identity[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        RECT r = ov_rect(OV_SEL);
+        float clip[4] = {(float)r.left, (float)r.top, (float)r.right, (float)r.bottom};
+        pr_image_clip(identity, identity, clip);
+    }
+    ov_rot_cache_oriented = (uint8_t)angled;
+    R.cache_ver = R.ver;
+    R.cache_gen = pr_gen;
+}
+
+void ov_rot_clip_annotation_damage(RECT *old_r, RECT *new_r, const RECT *live)
+{
+    RECT dirty = rect_union(ov_rect(OV_VIS + VIS_CRECT), *live);
+    if (O[OV_CANVAS_OK])
+        dirty = rect_union(dirty, ov_rect(OV_CRECT));
+    *old_r = rect_isect(*old_r, dirty);
+    *new_r = rect_isect(*new_r, dirty);
 }
 
 int ov_rot_dc_sync(int border_t, int hs, bool handles)
@@ -820,16 +1096,27 @@ int ov_rot_dc_sync(int border_t, int hs, bool handles)
     if (R.sync_gen != pr_gen) {
         R.sync_gen = pr_gen;
         R.was_rot_sync = 0;
+        R.arrow_on = R.arrow_ok = 0;
+        R.lab_on = R.lab_ok = 0;
+        R.lab_cap_w = 0;
     }
+    int sent = dc_sync_arrow() ? 4 : 0;
     if (!ov_rot_active()) {
-        if (!R.was_rot_sync) return 0;
+        if (!R.was_rot_sync)
+            return sent;
         R.was_rot_sync = 0;
+        R.lab_on = R.lab_ok = 0;
+        R.lab_cap_w = 0;
         pr_handles_clear_xform();
+        pr_label_xform(NULL, 0, 0);
         pr_dim(ov_rect(OV_VIS + VIS_BRIGHT));
-        return 2;
+        return 2 | 4;
     }
-    if (R.was_rot_sync && R.sync_ver == R.ver)
-        return 3;
+    if (dc_sync_label())
+        sent = 4;
+    if (R.was_rot_sync && R.sync_ver == R.ver &&
+        R.sync_handles == (uint8_t)handles && R.sync_bt == border_t && R.sync_hs == hs)
+        return 3 | sent;
     ov_rot_dc_dim();
     float fm[24];
     fill_4_bars(fm, (float)border_t);
@@ -851,7 +1138,10 @@ int ov_rot_dc_sync(int border_t, int hs, bool handles)
     }
     R.was_rot_sync = 1;
     R.sync_ver = R.ver;
-    return 1;
+    R.sync_handles = (uint8_t)handles;
+    R.sync_bt = border_t;
+    R.sync_hs = hs;
+    return 1 | 4;
 }
 
 static bool rot_dirty(int idx, RECT *old_r, RECT *new_r, int ring)
@@ -862,12 +1152,15 @@ static bool rot_dirty(int idx, RECT *old_r, RECT *new_r, int ring)
         return false;
     if (d->ver == R.ver && active == (d->was != 0))
         return false;
-    RECT cur = {0, 0, 0, 0};
-    if (active) {
+    RECT cur = ov_rect(OV_SEL);
+    if (active)
         ov_rot_aabb(&cur);
-        if (ring) cur = rect_inflate(cur, ring);
-    }
     *old_r = d->aabb;
+    if (!d->was) {
+        *old_r = ov_rect(OV_VIS + VIS_BRIGHT);
+        if (ring) *old_r = rect_inflate(*old_r, ring);
+    }
+    if (ring) cur = rect_inflate(cur, ring);
     *new_r = cur;
     d->aabb = cur;
     d->ver = R.ver;
@@ -905,41 +1198,76 @@ static bool rot_sample_shot(const Shot *sh, bool with_canvas, uint32_t *dst, int
     int sw = pad.right - pad.left, shh = pad.bottom - pad.top;
     if (sw <= 0 || shh <= 0 || dw <= 0 || dh <= 0)
         return false;
-    uint32_t *src = mem_alloc((size_t)sw * shh * 4);
-    if (!src)
-        return false;
-    shot_copy(sh, pad, src, sw);
-    if (with_canvas) {
-        RECT crect = ov_rect(OV_CRECT), I = rect_isect(pad, crect);
+    const Img *cv = (const Img *)(O + OV_CANVAS);
+    RECT crect = ov_rect(OV_CRECT);
+    RECT I = with_canvas ? rect_isect(pad, crect) : (RECT){0};
+    int stride = sw;
+    const uint32_t *src = NULL;
+    uint32_t *scratch = NULL;
+    if (rect_eq(&I, &pad)) {
+        stride = cv->w;
+        src = cv->px + (size_t)(pad.top - crect.top) * stride + (pad.left - crect.left);
+    } else if (rect_empty(&I)) {
+        for (int i = sh->ntile - 1; i >= 0; --i) {
+            const Tile *t = &sh->tile[i];
+            RECT part = rect_isect(pad, t->rc);
+            if (!t->bits || rect_empty(&part)) continue;
+            if (rect_eq(&part, &pad) && !(t->pitch & 3)) {
+                stride = t->pitch / 4;
+                src = tile_row(t, pad.left, pad.top);
+            }
+            break;
+        }
+    }
+    if (!src) {
+        scratch = mem_alloc((size_t)sw * shh * 4);
+        if (!scratch)
+            return false;
+        shot_copy(sh, pad, scratch, sw);
         if (!rect_empty(&I)) {
-            const Img *cv = (const Img *)(O + OV_CANVAS);
             size_t bytes = (size_t)(I.right - I.left) * 4;
             for (int y = I.top; y < I.bottom; y++)
-                memcpy(src + (size_t)(y - pad.top) * sw + (I.left - pad.left),
+                memcpy(scratch + (size_t)(y - pad.top) * sw + (I.left - pad.left),
                        cv->px + (size_t)(y - crect.top) * cv->w + (I.left - crect.left), bytes);
         }
+        src = scratch;
     }
     float hw = (float)dw * 0.5f, hh = (float)dh * 0.5f;
     float base_x = R.cx - hw * R.ux - hh * R.vx + 0.5f * (R.ux + R.vx) - 0.5f - (float)pad.left;
     float base_y = R.cy - hw * R.uy - hh * R.vy + 0.5f * (R.uy + R.vy) - 0.5f - (float)pad.top;
-    if (exact_quadrant(R.angle) >= 0) {
-        base_x = (float)round_f(base_x);
-        base_y = (float)round_f(base_y);
-    }
     int mw = sw - 1, mh = shh - 1;
+    if (exact_quadrant(R.angle) >= 0) {
+        int x0 = round_f(base_x), y0 = round_f(base_y);
+        int ux = (int)R.ux, uy = (int)R.uy, vx = (int)R.vx, vy = (int)R.vy;
+        for (int y = 0; y < dh; y++) {
+            uint32_t *out = dst + (size_t)y * dw;
+            int sx = x0 + y * vx, sy = y0 + y * vy;
+            if (!uy) {
+                const uint32_t *row = src + (size_t)clamp0(sy, mh) * stride;
+                for (int x = 0; x < dw; x++, sx += ux)
+                    out[x] = row[clamp0(sx, mw)] | 0xFF000000u;
+            } else {
+                int col = clamp0(sx, mw);
+                for (int x = 0; x < dw; x++, sy += uy)
+                    out[x] = src[(size_t)clamp0(sy, mh) * stride + col] | 0xFF000000u;
+            }
+        }
+        mem_free(scratch);
+        return true;
+    }
     for (int y = 0; y < dh; y++) {
         uint32_t *out = dst + (size_t)y * dw;
         float sx = base_x + (float)y * R.vx, sy = base_y + (float)y * R.vy;
         for (int x = 0; x < dw; x++, sx += R.ux, sy += R.uy) {
             int ix = floor_f(sx), iy = floor_f(sy);
             int x0 = clamp0(ix, mw), x1 = clamp0(ix + 1, mw);
-            const uint32_t *r0 = src + (size_t)clamp0(iy, mh) * sw;
-            const uint32_t *r1 = src + (size_t)clamp0(iy + 1, mh) * sw;
+            const uint32_t *r0 = src + (size_t)clamp0(iy, mh) * stride;
+            const uint32_t *r1 = src + (size_t)clamp0(iy + 1, mh) * stride;
             out[x] = bilerp_px(r0[x0], r0[x1], r1[x0], r1[x1],
                                (int)((sx - (float)ix) * 256.0f), (int)((sy - (float)iy) * 256.0f));
         }
     }
-    mem_free(src);
+    mem_free(scratch);
     return true;
 }
 

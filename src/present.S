@@ -34,7 +34,8 @@
 #define PART_LABEL 1                    /* PART_LABEL..PART_TIP: the panels, with a visual each */
 #define PART_TIP 5
 #define PART_HANDLE 6                   /* the surface the eight handles share */
-#define PART_N 7
+#define PART_ARROW 7                    /* the rotated orientation up-arrow visual & surface */
+#define PART_N 8
 
 /* ---- vtable slots ------------------------------------------------------------------- */
 #define V_QueryInterface 0
@@ -82,19 +83,25 @@
 #define P_DIMON 408                     /* the dim visuals show their content */
 #define P_FRAMEON 409                   /* the frame visuals show the accent pixel */
 #define P_HANDON 410                    /* bit i: handle visual i shows the handle surface */
-#define P_PARTON 411                    /* bit k: panel visual k shows its surface */
+#define P_PARTON 411                    /* bit k: panel/arrow visual k shows its surface */
 #define P_FAILED 412                    /* a failed composition must be rebuilt before reuse */
+#define P_HAND_XFORM 413                /* handle offsets have been zeroed for transform mode */
+#define P_LABEL_XFORM 414               /* PART_LABEL visual has rotated transform & clip active */
+#define P_IMG_XFORM 415                 /* P_UIV / P_IMG_VIS has rotated clip transform active */
 #define P_FRAMEV 416                    /* visual[4] */
 #define P_FRAMES 448                    /* the 1x1 accent surface */
 #define P_HANDV 456                     /* visual[8] */
 #define P_TOPV 520
 #define P_TOP 528                       /* virtual surface: the top layer */
-#define P_PARTV 536                     /* visual[PART_N], the panels' */
-#define P_PARTS 592                     /* surface[PART_N], the panels' and the handles' */
-#define P_PARTW 648                     /* int[PART_N]: their sizes */
-#define P_PARTH 676
-#define P_CUR 704                       /* the surface being drawn */
-#define P_BYTES 712
+#define P_IMG_VIS 536                   /* child of P_UIV holding P_UI for GPU rotated clip */
+#define P_PARTV 544                     /* visual[PART_N]: panels (1..5) and arrow (7) */
+#define P_PARTS 608                     /* surface[PART_N]: panels, handles (6) and arrow (7) */
+#define P_PARTW 672                     /* int[PART_N]: their sizes */
+#define P_PARTH 704
+#define P_LAB_CW 736                    /* cached clip size for PART_LABEL */
+#define P_LAB_CH 740
+#define P_CUR 744                       /* the surface being drawn */
+#define P_BYTES 752
 
         .section .bss$present,"bw"
         .balign 16
@@ -107,6 +114,8 @@ pr_gen: .space 4
         .balign 4
 dim_px: .long K_DIM_PIXEL
 frame_px: .long K_FRAME_PIXEL
+id_mat: .long 0x3F800000, 0, 0, 0x3F800000, 0, 0
+big_clip: .long 0, 0, 0x47000000, 0x47000000    /* {0, 0, 32768, 32768} */
         GUIDDEF iid_dxgi_device, 0x54ec77fa, 0x1377, 0x44e6, 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c
         GUIDDEF iid_dcomp_device, 0xC37EA93A, 0xE7AA, 0x450D, 0xB1, 0x6F, 0x97, 0x46, 0xCB, 0x04, 0x07, 0xF3
         GUIDDEF iid_texture2d_p, 0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c
@@ -182,13 +191,13 @@ SFUNC release_all
         xor eax, eax
         mov qword ptr [rbx + P_HWND], rax
         mov qword ptr [rbx + P_UIW], rax        /* uiw, uih */
-        mov dword ptr [rbx + P_DIMON], eax     /* dimon, frameon, handon, parton */
-        mov byte ptr [rbx + P_FAILED], al
-        xorps xmm0, xmm0                        /* partw[], parth[] */
+        mov qword ptr [rbx + P_DIMON], rax      /* dimon..img_xform (8 bytes) */
+        xorps xmm0, xmm0                        /* partw[8], parth[8], lab_cw, lab_ch */
         movups xmmword ptr [rbx + P_PARTW], xmm0
         movups xmmword ptr [rbx + P_PARTW + 16], xmm0
         movups xmmword ptr [rbx + P_PARTW + 32], xmm0
-        mov qword ptr [rbx + P_PARTW + 48], rax
+        movups xmmword ptr [rbx + P_PARTW + 48], xmm0
+        mov qword ptr [rbx + P_LAB_CW], rax
         mov qword ptr [rbx + P_CUR], rax
         add rsp, 40
         pop rsi
@@ -494,6 +503,18 @@ FUNC pr_setup
         test rax, rax
         jz .Lps_fail
         mov qword ptr [rbx + P_UIV], rax
+        mov rcx, qword ptr [rbx + P_DC]
+        lea rdx, [rbx + P_IMG_VIS]
+        COM DC_CREATE_VISUAL
+        test eax, eax
+        js .Lps_fail
+        mov rcx, qword ptr [rbx + P_UIV]
+        mov rdx, qword ptr [rbx + P_IMG_VIS]
+        xor r8d, r8d
+        xor r9d, r9d
+        COM VI_ADD_VISUAL
+        test eax, eax
+        js .Lps_fail
         /* the frame: one opaque accent pixel, stretched over four rectangles */
         lea rcx, [rip + frame_px]
         call pixel_surface
@@ -520,6 +541,10 @@ FUNC pr_setup
         test rax, rax
         jz .Lps_fail
         mov qword ptr [rbx + P_TOPV], rax
+        call new_visual
+        test rax, rax
+        jz .Lps_fail
+        mov qword ptr [rbx + P_PARTV + PART_ARROW * 8], rax
         mov esi, PART_LABEL
 5:      call new_visual
         test rax, rax
@@ -588,7 +613,7 @@ FUNC pr_begin
         test eax, eax
         js .Lpb_failed
 .Lpb_content:
-        mov rcx, qword ptr [rip + g_pr + P_UIV]
+        mov rcx, qword ptr [rip + g_pr + P_IMG_VIS]
         mov rdx, qword ptr [rip + g_pr + P_UI]
         COM VI_SET_CONTENT
         test eax, eax
@@ -621,7 +646,7 @@ FUNC pr_pick_begin
         call pr_begin
         test al, al
         jz .Lppb_ret
-        mov rcx, qword ptr [rip + g_pr + P_UIV]
+        mov rcx, qword ptr [rip + g_pr + P_IMG_VIS]
         xor edx, edx
         COM VI_SET_CONTENT
         test eax, eax
@@ -707,6 +732,27 @@ FUNC pr_end
         cmp esi, PART_N
         jb 10b
         mov byte ptr [rbx + P_PARTON], 0
+        xor ecx, ecx
+        xor edx, edx
+        xor r8d, r8d
+        call pr_label_xform
+        cmp byte ptr [rbx + P_IMG_XFORM], 0
+        je 15f
+        mov byte ptr [rbx + P_IMG_XFORM], 0
+        mov rcx, qword ptr [rbx + P_UIV]
+        lea rdx, [rip + id_mat]
+        COM VI_SET_TRANSFORM
+        mov rcx, qword ptr [rbx + P_IMG_VIS]
+        lea rdx, [rip + id_mat]
+        COM VI_SET_TRANSFORM
+15:     lea rcx, [rbx + P_PARTS + PART_LABEL * 8]
+        call rel
+        mov dword ptr [rbx + P_PARTW + PART_LABEL * 4], 0
+        mov dword ptr [rbx + P_PARTH + PART_LABEL * 4], 0
+        lea rcx, [rbx + P_PARTS + PART_ARROW * 8]
+        call rel
+        mov dword ptr [rbx + P_PARTW + PART_ARROW * 4], 0
+        mov dword ptr [rbx + P_PARTH + PART_ARROW * 4], 0
         mov rcx, qword ptr [rbx + P_UI]
         test rcx, rcx                   /* keep the surfaces, drop their pixels */
         jz 12f
@@ -1126,13 +1172,15 @@ FUNC pr_handles_xform
         jz 5f
         cmp qword ptr [rbx + P_PARTS + PART_HANDLE * 8], 0
         je 5f
+        cmp byte ptr [rbx + P_HAND_XFORM], 0
+        jne 2f
         mov rcx, r13
         xorps xmm1, xmm1
         COM VI_SET_OFFSET_X
         mov rcx, r13
         xorps xmm1, xmm1
         COM VI_SET_OFFSET_Y
-        mov rcx, r13
+2:      mov rcx, r13
         imul rax, rsi, 24
         lea rdx, [rdi + rax]
         COM VI_SET_TRANSFORM
@@ -1155,6 +1203,11 @@ FUNC pr_handles_xform
 8:      inc esi
         cmp esi, 8
         jb 1b
+        cmp r12d, 8
+        jne 9f
+        cmp qword ptr [rbx + P_PARTS + PART_HANDLE * 8], 0
+        je 9f
+        mov byte ptr [rbx + P_HAND_XFORM], 1
 9:      add rsp, 32
         pop r13
         pop r12
@@ -1168,25 +1221,219 @@ ENDF
 FUNC pr_handles_clear_xform
         PUSHREG rbx
         PUSHREG rsi
-        ALLOC 56
+        ALLOC 40
         ENDPROLOG
         lea rbx, [rip + g_pr]
         cmp qword ptr [rbx + P_DC], 0
         je 9f
-        mov dword ptr [rsp + 32], 0x3F800000    /* identity 3x2: {1, 0, 0, 1, 0, 0} */
-        mov qword ptr [rsp + 36], 0
-        mov dword ptr [rsp + 44], 0x3F800000
-        mov qword ptr [rsp + 48], 0
+        cmp byte ptr [rbx + P_HAND_XFORM], 0
+        je 9f
+        mov byte ptr [rbx + P_HAND_XFORM], 0
         xor esi, esi
 1:      mov rcx, qword ptr [rbx + rsi*8 + P_HANDV]
         test rcx, rcx
         jz 2f
-        lea rdx, [rsp + 32]
+        lea rdx, [rip + id_mat]
         COM VI_SET_TRANSFORM
 2:      inc esi
         cmp esi, 8
         jb 1b
-9:      add rsp, 56
+9:      add rsp, 40
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
+/* void pr_arrow_xform(const float m[6]): position/rotate PART_ARROW, or hide when m == NULL */
+FUNC pr_arrow_xform
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        ALLOC 32
+        ENDPROLOG
+        lea rbx, [rip + g_pr]
+        cmp qword ptr [rbx + P_DC], 0
+        je 9f
+        mov rdi, qword ptr [rbx + P_PARTV + PART_ARROW * 8]
+        test rdi, rdi
+        jz 9f
+        mov rsi, rcx
+        test rsi, rsi
+        jz 5f
+        cmp qword ptr [rbx + P_PARTS + PART_ARROW * 8], 0
+        je 5f
+        mov rcx, rdi
+        mov rdx, rsi
+        COM VI_SET_TRANSFORM
+        test eax, eax
+        js 8f
+        movzx eax, byte ptr [rbx + P_PARTON]
+        bt eax, PART_ARROW
+        jc 9f
+        bts eax, PART_ARROW
+        mov byte ptr [rbx + P_PARTON], al
+        mov rcx, rdi
+        mov rdx, qword ptr [rbx + P_PARTS + PART_ARROW * 8]
+        COM VI_SET_CONTENT
+        test eax, eax
+        jns 9f
+8:      mov byte ptr [rbx + P_FAILED], 1
+        jmp 9f
+5:      movzx eax, byte ptr [rbx + P_PARTON]
+        bt eax, PART_ARROW
+        jnc 9f
+        btr eax, PART_ARROW
+        mov byte ptr [rbx + P_PARTON], al
+        mov rcx, rdi
+        xor edx, edx
+        COM VI_SET_CONTENT
+        test eax, eax
+        js 8b
+9:      add rsp, 32
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
+/* void pr_label_xform(const float m[6], int clip_w, int clip_h):
+ * GPU-rotated size/angle badge on PART_LABEL. m == NULL clears transform/clip (and hides if clip_w < 0). */
+FUNC pr_label_xform
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG r12
+        PUSHREG r13
+        ALLOC 48                        /* [rsp + 32]: D2D_RECT_F */
+        ENDPROLOG
+        lea rbx, [rip + g_pr]
+        cmp qword ptr [rbx + P_DC], 0
+        je 9f
+        mov rdi, qword ptr [rbx + P_PARTV + PART_LABEL * 8]
+        test rdi, rdi
+        jz 9f
+        mov rsi, rcx                    /* m */
+        mov r12d, edx                   /* clip_w */
+        mov r13d, r8d                   /* clip_h */
+        test rsi, rsi
+        jz 5f
+        cmp qword ptr [rbx + P_PARTS + PART_LABEL * 8], 0
+        je 5f
+        cmp byte ptr [rbx + P_LABEL_XFORM], 0
+        jne 1f
+        mov rcx, rdi
+        xorps xmm1, xmm1
+        COM VI_SET_OFFSET_X
+        test eax, eax
+        js 8f
+        mov rcx, rdi
+        xorps xmm1, xmm1
+        COM VI_SET_OFFSET_Y
+        test eax, eax
+        js 8f
+        mov byte ptr [rbx + P_LABEL_XFORM], 1
+1:      mov rcx, rdi
+        mov rdx, rsi
+        COM VI_SET_TRANSFORM
+        test eax, eax
+        js 8f
+        cmp dword ptr [rbx + P_LAB_CW], r12d
+        jne 2f
+        cmp dword ptr [rbx + P_LAB_CH], r13d
+        je 3f
+2:      mov dword ptr [rbx + P_LAB_CW], r12d
+        mov dword ptr [rbx + P_LAB_CH], r13d
+        mov qword ptr [rsp + 32], 0
+        cvtsi2ss xmm0, r12d
+        movss dword ptr [rsp + 40], xmm0
+        cvtsi2ss xmm0, r13d
+        movss dword ptr [rsp + 44], xmm0
+        mov rcx, rdi
+        lea rdx, [rsp + 32]
+        COM VI_SET_CLIP
+        test eax, eax
+        js 8f
+3:      movzx eax, byte ptr [rbx + P_PARTON]
+        bt eax, PART_LABEL
+        jc 9f
+        bts eax, PART_LABEL
+        mov byte ptr [rbx + P_PARTON], al
+        mov rcx, rdi
+        mov rdx, qword ptr [rbx + P_PARTS + PART_LABEL * 8]
+        COM VI_SET_CONTENT
+        test eax, eax
+        jns 9f
+8:      mov byte ptr [rbx + P_FAILED], 1
+        jmp 9f
+5:      cmp byte ptr [rbx + P_LABEL_XFORM], 0
+        je 6f
+        mov byte ptr [rbx + P_LABEL_XFORM], 0
+        mov qword ptr [rbx + P_LAB_CW], 0
+        mov rcx, rdi
+        lea rdx, [rip + id_mat]
+        COM VI_SET_TRANSFORM
+        mov rcx, rdi
+        lea rdx, [rip + big_clip]
+        COM VI_SET_CLIP
+6:      test r12d, r12d
+        jns 9f
+        movzx eax, byte ptr [rbx + P_PARTON]
+        bt eax, PART_LABEL
+        jnc 9f
+        btr eax, PART_LABEL
+        mov byte ptr [rbx + P_PARTON], al
+        mov rcx, rdi
+        xor edx, edx
+        COM VI_SET_CONTENT
+9:      add rsp, 48
+        pop r13
+        pop r12
+        pop rdi
+        pop rsi
+        pop rbx
+        ret
+ENDF
+
+/* void pr_image_clip(const float parent[6], const float child[6], const float clip[4]):
+ * Clip P_UI in rotated selection coordinates on the GPU without touching its pixels. */
+FUNC pr_image_clip
+        PUSHREG rbx
+        PUSHREG rsi
+        PUSHREG rdi
+        PUSHREG r12
+        ALLOC 40
+        ENDPROLOG
+        lea rbx, [rip + g_pr]
+        cmp qword ptr [rbx + P_DC], 0
+        je 9f
+        mov rsi, rcx
+        mov rdi, rdx
+        mov r12, r8
+        mov rcx, qword ptr [rbx + P_UIV]
+        test rcx, rcx
+        jz 9f
+        mov rdx, rsi
+        COM VI_SET_TRANSFORM
+        test eax, eax
+        js 8f
+        mov rcx, qword ptr [rbx + P_UIV]
+        mov rdx, r12
+        COM VI_SET_CLIP
+        test eax, eax
+        js 8f
+        mov rcx, qword ptr [rbx + P_IMG_VIS]
+        test rcx, rcx
+        jz 9f
+        mov rdx, rdi
+        COM VI_SET_TRANSFORM
+        test eax, eax
+        js 8f
+        mov byte ptr [rbx + P_IMG_XFORM], 1
+        jmp 9f
+8:      mov byte ptr [rbx + P_FAILED], 1
+9:      add rsp, 40
+        pop r12
+        pop rdi
         pop rsi
         pop rbx
         ret
@@ -1366,8 +1613,12 @@ FUNC pr_part_begin
 1:      lea rcx, [rbx + rsi*8 + P_PARTS]
         call rel
         cmp esi, PART_HANDLE
-        jne .Lpp_new
-        xor r13d, r13d                  /* the handles show the old surface: hidden until pr_handles */
+        je 4f
+        movzx eax, byte ptr [rbx + P_PARTON]
+        btr eax, esi
+        mov byte ptr [rbx + P_PARTON], al
+        jmp .Lpp_new
+4:      xor r13d, r13d                  /* the handles show the old surface: hidden until pr_handles */
 2:      movzx eax, byte ptr [rbx + P_HANDON]
         bt eax, r13d
         jnc 3f

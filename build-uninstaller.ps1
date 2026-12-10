@@ -6,11 +6,18 @@ $stage = Join-Path $build ('uninstaller-' + [guid]::NewGuid().ToString('N'))
 $output = Join-Path $build 'uninstall.exe'
 $compiler = $env:MAKENSIS
 if (!$compiler) {
-    $command = Get-Command makensis.exe -ErrorAction SilentlyContinue
-    if ($command) { $compiler = $command.Source }
-    else { $compiler = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe' }
+    $candidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'),
+        (Join-Path $env:ProgramFiles 'NSIS/makensis.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs/NSIS/makensis.exe')
+    )
+    $compiler = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+    if (!$compiler) {
+        $command = Get-Command makensis.exe -ErrorAction SilentlyContinue
+        if ($command) { $compiler = $command.Source }
+    }
 }
-if (!(Test-Path -LiteralPath $compiler -PathType Leaf)) {
+if (!$compiler -or !(Test-Path -LiteralPath $compiler -PathType Leaf)) {
     throw 'Install NSIS 3 (Unicode) or set MAKENSIS to makensis.exe.'
 }
 $utf8 = New-Object Text.UTF8Encoding($true)

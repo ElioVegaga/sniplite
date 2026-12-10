@@ -594,7 +594,7 @@ FUNC touches
 ENDF
 
 /* InvalidateRect(O.hwnd, rcx, FALSE) unless the rect is empty (inv() of ov_base) */
-SFUNC inv_rect
+FUNC inv_rect
         ALLOC 40
         ENDPROLOG
         mov eax, dword ptr [rcx + RC_R]
@@ -3016,6 +3016,8 @@ SFUNC live_area
         mov rdx, rbx
         mov r8, rsi
         call ovp_union
+        cmp byte ptr Ov(OV_DC), 0
+        jne 9f                                  /* DC mode: up-arrow lives on PART_ARROW, never P_TOP */
         lea rcx, [rsp + LA_T]
         call ov_rot_arrow_rect
         mov rcx, rsi
@@ -3318,19 +3320,21 @@ SFUNC ovp_sync
         mov ecx, dword ptr [rip + .Lborder]
         mov edx, dword ptr [rip + .Lhs]
         call ov_rot_dc_sync
+        test eax, 4
+        jz 15f
+        mov byte ptr [rip + .Lsent], 1
+15:     and eax, 3
         cmp eax, 3
         je .Lsy_clip
         cmp eax, 1
         jne .Lsy_not_rot
-        mov byte ptr [rip + .Lsent], 1
-        mov byte ptr [r12 + SH_DIRTY], 1
-        mov byte ptr [r12 + SH_DIRTY + 1], 1
+        mov byte ptr [r12 + SH_DIRTY + 1], 1    /* magnifier (style picker) if shown */
         jmp .Lsy_clip
 .Lsy_not_rot:
         cmp eax, 2
         jne .Lsy_unrot
-        mov byte ptr [rip + .Lsent], 1
-        mov byte ptr [r12 + SH_DIRTY], 1
+        mov byte ptr [r12 + SH_OK], 0           /* force upright PART_LABEL redraw & re-place */
+        mov byte ptr [r12 + SH_ON], 0
         mov byte ptr [r12 + SH_DIRTY + 1], 1
         xorps xmm0, xmm0
         movdqu xmmword ptr [r12 + SH_FRAME], xmm0
@@ -3395,6 +3399,8 @@ SFUNC ovp_sync
         call pr_handles
         mov byte ptr [r12 + SH_HN], 0
 .Lsy_clip:
+        cmp byte ptr [rip + ov_rot_cache_oriented], 0
+        jne .Lsy_panels
         /* the UI layer shows the selection only (selecting, it holds nothing) */
         cmp dword ptr Ov(OV_PHASE), PH_EDIT
         jne .Lsy_panels
@@ -3411,7 +3417,12 @@ SFUNC ovp_sync
         mov byte ptr [rsp + SY_LD], 0
         xor r13d, r13d                          /* k: label, magnifier, tool bar, property bar, tooltip */
 .Lsy_panel:
-        lea rax, [rip + .Lpanel_off]
+        test r13d, r13d
+        jnz 16f
+        call ov_rot_active
+        test al, al
+        jnz .Lsy_next                           /* rotated PART_LABEL is GPU-transformed in ov_rot_dc_sync */
+16:     lea rax, [rip + .Lpanel_off]
         movzx r14d, word ptr [rax + r13*2]
         lea r15, [rbx + r14]                    /* where O.vis has it */
         lea rsi, [r12 + r14 + SH_VIS]           /* where it is shown */
@@ -3647,6 +3658,7 @@ SFUNC refresh_dc
         lea rdx, [rsp + RD_PD]
         call live_area
         /* the bright area: the dimming; editing, the live parts it now covers or uncovers */
+        call ov_rot_update_cache
         lea rcx, [rsp + RD_X]
         lea rdx, [rsp + RD_TMP]
         call ov_rot_dc_dirty
@@ -3660,6 +3672,15 @@ SFUNC refresh_dc
         cmp byte ptr Ov(OV_TE_ON), 0
         je .Lrd_bright
 .Lrd_rot_inv:
+        cmp byte ptr [rip + ov_rot_cache_static], 0
+        jne .Lrd_bright
+        lea rcx, [rsp + RD_PIECE]
+        lea rdx, [rsp + RD_A]
+        call live_x
+        lea rcx, [rsp + RD_X]
+        lea rdx, [rsp + RD_TMP]
+        lea r8, [rsp + RD_PIECE]
+        call ov_rot_clip_annotation_damage
         lea rcx, [rsp + RD_X]
         call inv_rect
         lea rcx, [rsp + RD_TMP]
@@ -4623,9 +4644,11 @@ FUNC draw_pick
 4:      inc esi
         jmp 3b
 .Ldp_ret:
+        cmp byte ptr Ov(OV_DC), 0
+        jne 5f                                  /* DC mode: up-arrow lives on PART_ARROW, never P_TOP */
         mov rcx, rbx
         call ov_rot_draw_arrow
-        add rsp, 184
+5:      add rsp, 184
         pop r14
         pop r13
         pop r12
@@ -6271,11 +6294,18 @@ HFUNC on_paint, 16
         call ovp_isect
         cmp byte ptr Ov(OV_DC), 0
         je 4f
-        cmp dword ptr Ov(OV_PHASE), PH_SELECT   /* selecting, the UI layer may be known empty */
-        jne 20f
         cmp byte ptr [rip + .Lsh + SH_L1CLEAN], 0
-        jne .Lop_extra
-        jmp 21f
+        je 21f
+        cmp dword ptr Ov(OV_PHASE), PH_SELECT   /* selecting, the UI layer may be known empty */
+        je .Lop_extra
+        cmp byte ptr Ov(OV_CANVAS_OK), 0
+        jne 20f
+        cmp byte ptr Ov(OV_HAS_ACT), 0
+        jne 20f
+        cmp byte ptr Ov(OV_TE_ON), 0
+        jne 20f
+        cmp dword ptr Ov(OV_NANN), 0
+        je .Lop_extra
 20:     mov byte ptr [rip + .Lsh + SH_L1CLEAN], 0
 21:     RCOPY([rsp+OP_TMP], [rsp+OP_R])
         lea rcx, [rsp + OP_TMP]

@@ -252,6 +252,8 @@ HFUNC on_mouse_move, 32
         jne 90f
         mov rcx, rbx
         call ov_rot_update
+        test al, al
+        jz .Lmm_return
         jmp .Lmm_refresh
 90:
         cmp eax, DR_SLIDER
