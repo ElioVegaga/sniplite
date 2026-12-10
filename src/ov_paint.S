@@ -152,7 +152,7 @@
  * size nor color; the magnifier's sizes are its factors) */
 #define GROUPED (PB_VARIANTS | PB_FINE | PB_SIZES | PB_COLORS)
 .Lpb_of: .byte 0, PB_FILL | GROUPED, PB_FILL | GROUPED, GROUPED, GROUPED, GROUPED, PB_OPACITY | GROUPED
-         .byte PB_RANDOM | PB_FINE | PB_SIZES, PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS
+         .byte PB_RANDOM | PB_FINE | PB_SIZES, PB_FILL | PB_FINE | PB_SIZES | PB_COLORS, PB_FINE | PB_SIZES | PB_COLORS
          .byte 0, PB_LENS, PB_FILL | GROUPED
         .if . - .Lpb_of - T_COUNT
         .error "one entry per tool"
@@ -401,7 +401,7 @@ SFUNC scale_tab
         lea eax, [rax + rcx*2]
         add eax, dword ptr [rip + .Ls9]
 5:      test edx, PB_VARIANTS
-        jz 6f
+        jz 55f
         lea eax, [rax + rcx*2]
         add eax, ecx
         add eax, dword ptr [rip + .Ls9]
@@ -409,6 +409,12 @@ SFUNC scale_tab
         jz 6f
         lea eax, [rax + rcx*2]
         add eax, ecx
+        jmp 6f
+55:     test edx, PB_FILL                      /* text styles: Bold, Italic, Shadow + separator */
+        jz 6f
+        lea eax, [rax + rcx*2]
+        add eax, ecx
+        add eax, dword ptr [rip + .Ls9]
 6:      test edx, PB_FINE
         jz 91f
         .rept SLIDER_UNITS             /* metrics initialization preserves r9 */
@@ -959,7 +965,7 @@ ENDF
 SFUNC tip_text
         ENDPROLOG
         lea eax, [rcx - B_SAMPLE]
-        cmp eax, B_OPACITY - B_SAMPLE
+        cmp eax, B_STYLE_LAST - B_SAMPLE
         jbe .Ltip_style
         cmp ecx, B_FINE
         je size_tip
@@ -1170,7 +1176,7 @@ FUNC tb_items
         movzx edx, byte ptr [rbx + VIS_BAR_SEP]
         add r8d, edx
 4:      test al, PB_VARIANTS
-        jz .Lti_colors
+        jz .Lti_text_styles
         imul r10d, r10d, 3
         TB_ITEM B_VARIANTS
         movzx r10d, byte ptr [rbx + VIS_BAR_BTN]
@@ -1182,6 +1188,13 @@ FUNC tb_items
 6:      test al, PB_OPACITY
         jz .Lti_after_styles
         TB_ITEM B_OPACITY
+        jmp .Lti_after_styles
+.Lti_text_styles:
+        test al, PB_FILL
+        jz .Lti_colors
+        TB_ITEM B_TEXT_BOLD
+        TB_ITEM B_TEXT_ITALIC
+        TB_ITEM B_TEXT_SHADOW
 .Lti_after_styles:
         movzx edx, byte ptr [rbx + VIS_BAR_SEP]
         add r8d, edx
@@ -1305,7 +1318,7 @@ HFUNC tb_hit, 16
 93:     mov eax, B_FINE
         jmp 9f
 10:     test r10d, PB_VARIANTS
-        jz .Lhit_colors
+        jz .Lhit_text_styles
         lea ecx, [r9 + r9*2]
         mov eax, B_VARIANTS
         cmp edx, ecx
@@ -1317,7 +1330,12 @@ HFUNC tb_hit, 16
 90:     test r10d, PB_OPACITY
         jz 91f
         HIT_RUN B_OPACITY, 1, 0
-91:
+91:     jmp .Lhit_after_styles
+.Lhit_text_styles:
+        test r10d, PB_FILL
+        jz .Lhit_colors
+        HIT_RUN B_TEXT_BOLD, 3, 0
+.Lhit_after_styles:
         movzx eax, byte ptr Ov(OV_VIS + VIS_BAR_SEP)
         sub edx, eax
         js 8f
@@ -1559,12 +1577,17 @@ SFUNC fit_bars
         jz 90f
         inc r14d                       /* screen sampler */
 90:     test r9d, PB_VARIANTS
-        jz 89f
+        jz 88f
         add r14d, 3
         inc r15d                       /* separator before the styles */
         test r9d, PB_FILL
         jz 89f
         add r14d, 3
+        jmp 89f
+88:     test r9d, PB_FILL              /* text styles: Bold, Italic, Shadow + separator */
+        jz 89f
+        add r14d, 3
+        inc r15d
 89:     test r9d, PB_FINE
         jz 91f
         add r14d, SLIDER_UNITS
@@ -2258,15 +2281,23 @@ FUNC compute_visual
         mov rdx, qword ptr Ov(OV_TE_BUF)
         mov r8d, dword ptr Ov(OV_TE_LEN)
         mov r9, qword ptr Ov(OV_TE_POS)
-        mov eax, dword ptr Ov(OV_TE_PX)
+        movzx eax, byte ptr Ov(OV_TE_STYLE)
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr Ov(OV_TE_PX)
         mov dword ptr [rsp + 32], eax
         mov qword ptr [rsp + 40], 0
         mov qword ptr [rsp + 48], 0
         call text_box
-        lea rcx, [rsp + CV_T]
-        mov rdx, rcx
+        mov ecx, dword ptr Ov(OV_TE_PX)
+        movzx edx, byte ptr Ov(OV_TE_STYLE)
+        call ov_text_pad
         mov r8d, dword ptr [rip + .Ls4]
         add r8d, 2
+        cmp r8d, eax
+        cmovl r8d, eax
+        lea rcx, [rsp + CV_T]
+        mov rdx, rcx
         call ovp_inflate
         lea rcx, [rsp + CV_A]
         mov rdx, rcx
@@ -2974,15 +3005,23 @@ SFUNC live_area
         mov rdx, qword ptr Ov(OV_TE_BUF)
         mov r8d, dword ptr Ov(OV_TE_LEN)
         mov r9, qword ptr Ov(OV_TE_POS)
-        mov eax, dword ptr Ov(OV_TE_PX)
+        movzx eax, byte ptr Ov(OV_TE_STYLE)
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr Ov(OV_TE_PX)
         mov dword ptr [rsp + 32], eax
         mov qword ptr [rsp + 40], 0
         mov qword ptr [rsp + 48], 0
         call text_box
-        lea rcx, [rsp + LA_T]
-        mov rdx, rcx
+        mov ecx, dword ptr Ov(OV_TE_PX)
+        movzx edx, byte ptr Ov(OV_TE_STYLE)
+        call ov_text_pad
         mov r8d, dword ptr [rip + .Ls4]
         add r8d, 2
+        cmp r8d, eax
+        cmovl r8d, eax
+        lea rcx, [rsp + LA_T]
+        mov rdx, rcx
         call ovp_inflate
         mov rcx, rbx
         mov rdx, rbx
@@ -4579,7 +4618,10 @@ FUNC draw_pick
         mov r8d, dword ptr [r14 + AN_NTEXT]
         mov rax, qword ptr [r14 + AN_PT]
         mov r9, qword ptr [rax]
-        mov eax, dword ptr [r14 + AN_SIZE]
+        mov eax, dword ptr [r14 + AN_NUM]
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr [r14 + AN_SIZE]
         mov dword ptr [rsp + 32], eax
         mov qword ptr [rsp + 40], 0
         mov qword ptr [rsp + 48], 0
@@ -5861,16 +5903,19 @@ SFUNC paint_rect
         call anno_render
 7:      cmp byte ptr Ov(OV_TE_ON), 0
         je .Lpb_deco
-        mov rcx, qword ptr Ov(OV_BAND + IMG_DC)
-        mov rdx, qword ptr Ov(OV_TE_BUF)
-        mov r8d, dword ptr Ov(OV_TE_LEN)
-        mov r9, qword ptr Ov(OV_TE_POS)
+        lea rcx, [rsp + PB_SC]
+        mov rdx, qword ptr Ov(OV_BAND + IMG_DC)
+        mov r8, qword ptr Ov(OV_TE_BUF)
+        mov r9d, dword ptr Ov(OV_TE_LEN)
+        mov rax, qword ptr Ov(OV_TE_POS)
+        mov qword ptr [rsp + 32], rax
         mov eax, dword ptr Ov(OV_TE_PX)
-        mov dword ptr [rsp + 32], eax
-        mov eax, dword ptr Ov(OV_TE_COLOR)
         mov dword ptr [rsp + 40], eax
-        call text_draw
-        API GdiFlush
+        mov eax, dword ptr Ov(OV_TE_COLOR)
+        mov dword ptr [rsp + 48], eax
+        movzx eax, byte ptr Ov(OV_TE_STYLE)
+        mov dword ptr [rsp + 56], eax
+        call ov_text_draw
         movzx eax, word ptr Ov(OV_TE_CARET)
         cmp ax, word ptr Ov(OV_TE_ANCHOR)
         je 8f
@@ -5881,7 +5926,10 @@ SFUNC paint_rect
         mov rdx, qword ptr Ov(OV_TE_BUF)
         mov r8d, dword ptr Ov(OV_TE_LEN)
         mov r9, qword ptr Ov(OV_TE_POS)
-        mov eax, dword ptr Ov(OV_TE_PX)
+        movzx eax, byte ptr Ov(OV_TE_STYLE)
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr Ov(OV_TE_PX)
         mov dword ptr [rsp + 32], eax
         lea rax, [rsp + PB_C]
         mov qword ptr [rsp + 40], rax

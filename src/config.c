@@ -194,6 +194,7 @@ void config_defaults(Config *c)
     c->pin_text = true;
     c->rotate = true;
     c->remember_tools = true;
+    c->toolbar[TOOL_TEXT_SHADOW] = 1;
     c->auto_update = true;
     c->exit_ask = true;
     c->color_hex = true;
@@ -288,6 +289,7 @@ static const WCHAR *const stroke_names[] = {L"line", L"arrow"};
 static const WCHAR *const brush_names[] = {L"pen", L"marker"};
 static const WCHAR *const line_patterns[] = {L"solid", L"dashed", L"dotted"};
 static const WCHAR *const arrow_heads[] = {L"tapered", L"uniform"};
+static const WCHAR *const toggle_names[] = {L"off", L"on"};
 #define WIDEN_(value) L##value
 #define WIDEN(value) WIDEN_(value)
 #define FLAG(field) {WIDEN(#field), offsetof(Config, field), KEY_BOOL, 0, NULL}
@@ -337,6 +339,9 @@ static const ConfigKey tool_keys[TOOL_PREF_COUNT] = {
     [TOOL_LINE_PATTERN] = CHOICE(toolbar[TOOL_LINE_PATTERN], "tool_line_pattern", line_patterns),
     [TOOL_ARROW_HEAD] = CHOICE(toolbar[TOOL_ARROW_HEAD], "tool_arrow_head", arrow_heads),
     [TOOL_ARROW_PATTERN] = CHOICE(toolbar[TOOL_ARROW_PATTERN], "tool_arrow_pattern", line_patterns),
+    [TOOL_TEXT_BOLD] = CHOICE(toolbar[TOOL_TEXT_BOLD], "tool_text_bold", toggle_names),
+    [TOOL_TEXT_ITALIC] = CHOICE(toolbar[TOOL_TEXT_ITALIC], "tool_text_italic", toggle_names),
+    [TOOL_TEXT_SHADOW] = CHOICE(toolbar[TOOL_TEXT_SHADOW], "tool_text_shadow", toggle_names),
 };
 _Static_assert(COUNTOF(kSettings) <= 64, "setting presence bitset");
 #undef FLAG

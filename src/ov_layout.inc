@@ -97,6 +97,15 @@
 #define B_SAMPLE                     61 /* pick an annotation color from the screenshot */
 #define B_FILL                       62 /* outline, solid fill, fill with a separate stroke */
 #define B_OPACITY                    65 /* highlighter opacity */
+#define B_TEXT_BOLD                  66 /* text annotation styles */
+#define B_TEXT_ITALIC                67
+#define B_TEXT_SHADOW                68
+#define B_STYLE_LAST                 B_TEXT_SHADOW
+#define TEXT_BOLD                    1
+#define TEXT_ITALIC                  2
+#define TEXT_SHADOW                  4
+#define TEXT_FONT_MASK               (TEXT_BOLD | TEXT_ITALIC)
+#define TEXT_STYLE_MASK              (TEXT_BOLD | TEXT_ITALIC | TEXT_SHADOW)
 #define ACT_COPY                     0
 #define ACT_SAVE                     1
 #define ACT_PIN                      2
@@ -249,6 +258,7 @@
 #define OV_TE                        2184
 #define OV_TE_ON                     2184
 #define OV_TE_CUSTOM                 2185  /* byte: text editing retains the size mode */
+#define OV_TE_STYLE                  2186  /* byte: TEXT_* bits while typing */
 #define OV_TE_POS                    2188
 #define OV_TE_CARET                  2196 /* WORD: the caret, in WCHARs of buf */
 #define OV_TE_ANCHOR                 2198 /* WORD: the selection's other end (= caret: none) */
@@ -302,7 +312,8 @@
 #define OV_MARKER_ALPHA              2788 /* default highlighter opacity, zero uses 90% */
 #define OV_LINE_STYLE                2792
 #define OV_ARROW_STYLE               2796
-#define OV_BYTES                     2800
+#define OV_TEXT_STYLE                2800
+#define OV_BYTES                     2808
 
 /* element sizes */
 #define OV_FONTS_BYTES               16

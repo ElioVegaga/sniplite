@@ -241,11 +241,14 @@
         addss \d, \t
 .endm
 
-/* text_box(rcx, te.buf, r8d, te.pos, te.px, rsp + c, rsp + lh) */
+/* text_box(rcx, te.buf, r8d, te.pos, te.px | (font_style << 16), rsp + c, rsp + lh) */
 .macro TEXTBOX_N c, lh
         mov rdx, qword ptr OV(OV_TE_BUF)
         mov r9, qword ptr OV(OV_TE_POS)
-        mov eax, dword ptr OV(OV_TE_PX)
+        movzx eax, byte ptr OV(OV_TE_STYLE)
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr OV(OV_TE_PX)
         mov dword ptr [rsp + 32], eax
         lea rax, [rsp + \c]
         mov qword ptr [rsp + 40], rax
@@ -1163,7 +1166,10 @@ FUNC ove_hit
         mov rdx, qword ptr [rbx + AN_TEXT]
         mov r8d, dword ptr [rbx + AN_NTEXT]
         mov r9, qword ptr [rdi]
-        mov eax, dword ptr [rbx + AN_SIZE]
+        mov eax, dword ptr [rbx + AN_NUM]
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr [rbx + AN_SIZE]
         mov dword ptr [rsp + 32], eax
         xor eax, eax
         mov qword ptr [rsp + 40], rax
@@ -1700,7 +1706,13 @@ FUNC text_begin
         lea rdx, [rip + kColors]
         mov eax, dword ptr [rdx + rax*4]
         mov dword ptr OV(OV_TE_COLOR), eax
-        lea rax, [rsp + 80]             /* text_box(L"", 0, p, px, NULL, &lh) */
+        mov eax, dword ptr OV(OV_TEXT_STYLE)
+        and eax, TEXT_STYLE_MASK
+        mov byte ptr OV(OV_TE_STYLE), al
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or ecx, eax
+        lea rax, [rsp + 80]             /* text_box(L"", 0, p, px_spec, NULL, &lh) */
         mov qword ptr [rsp + 48], rax
         xor eax, eax
         mov qword ptr [rsp + 40], rax
@@ -1775,6 +1787,9 @@ FUNC text_edit
         ANNP rax, rbx
         mov cl, byte ptr [rax + AN_CUSTOM]
         mov byte ptr OV(OV_TE_CUSTOM), cl
+        mov ecx, dword ptr [rax + AN_NUM]
+        and ecx, TEXT_STYLE_MASK
+        mov byte ptr OV(OV_TE_STYLE), cl
         mov ecx, dword ptr [rax + AN_SIZE]
         mov dword ptr OV(OV_TE_PX), ecx
         mov ecx, dword ptr [rax + AN_COLOR]
@@ -1879,6 +1894,9 @@ FUNC text_end
         mov ecx, dword ptr OV(OV_TE_COLOR)
         cmp dword ptr [rdi + AN_COLOR], ecx
         jne .Ltn_store
+        movzx ecx, byte ptr OV(OV_TE_STYLE)
+        cmp dword ptr [rdi + AN_NUM], ecx
+        jne .Ltn_store
         mov rcx, qword ptr [rdi + AN_TEXT]
         mov rdx, qword ptr OV(OV_TE_BUF)
         xor r8d, r8d                    /* len > 0: not blank */
@@ -1919,6 +1937,8 @@ FUNC text_end
         mov dword ptr [rdi + AN_SIZE], eax
         mov eax, dword ptr OV(OV_TE_COLOR)
         mov dword ptr [rdi + AN_COLOR], eax
+        movzx eax, byte ptr OV(OV_TE_STYLE)
+        mov dword ptr [rdi + AN_NUM], eax
         jmp .Ltn_unpick
 .Ltn_nocopy:
         mov rcx, rsi
@@ -1942,6 +1962,8 @@ FUNC text_end
         mov dword ptr [rdi + AN_COLOR], eax
         mov eax, dword ptr OV(OV_TE_PX)
         mov dword ptr [rdi + AN_SIZE], eax
+        movzx eax, byte ptr OV(OV_TE_STYLE)
+        mov dword ptr [rdi + AN_NUM], eax
         mov rcx, qword ptr OV(OV_TE_BUF)
         mov edx, dword ptr OV(OV_TE_LEN)
         call wcs_dup
@@ -2306,7 +2328,8 @@ FUNC text_index_at
         test r14d, r14d
         cmovs r14d, ecx
         mov ecx, dword ptr OV(OV_TE_PX)
-        xor edx, edx
+        movzx edx, byte ptr OV(OV_TE_STYLE)
+        and edx, TEXT_FONT_MASK
         call get_font
         mov rcx, qword ptr OV(OV_MDC)
         mov rdx, rax
@@ -2642,7 +2665,8 @@ FUNC text_sel_paint
         shr eax, 8
         mov dword ptr [rsp + SP_HT], eax
         mov ecx, dword ptr OV(OV_TE_PX)
-        xor edx, edx
+        movzx edx, byte ptr OV(OV_TE_STYLE)
+        and edx, TEXT_FONT_MASK
         call get_font
         mov rcx, qword ptr OV(OV_MDC)
         mov rdx, rax
@@ -2710,7 +2734,10 @@ FUNC text_sel_paint
         lea rdx, [rsp + SP_RC]
         mov r8d, dword ptr [rsp + SP_HL]
         call d_fill
-        mov eax, dword ptr OV(OV_TE_PX)
+        movzx eax, byte ptr OV(OV_TE_STYLE)
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr OV(OV_TE_PX)
         mov dword ptr [rsp + 32], eax
         mov eax, dword ptr [rsp + SP_HT]
         mov dword ptr [rsp + 40], eax

@@ -19,6 +19,10 @@ extern int prop_color_idx(void);
 extern void pick_style(int size_idx, int color_idx);
 extern int marker_opacity_menu(int alpha);
 extern int size_new(int tool, BYTE *custom);
+extern HFONT get_font(int px, int flags);
+extern RECT text_box(const WCHAR *t, int n, POINT pos, int px, POINT *caret, int *line_h);
+extern void text_draw(HDC dc, const WCHAR *t, int n, POINT pos, int px, uint32_t color);
+extern void text_caret_create(void);
 
 static unsigned color_revision;
 static COLORREF custom_colors[16];
@@ -105,12 +109,23 @@ static int fill_style(void)
     return is_shape(a) ? a->fill : get_int(OV_FILL);
 }
 
+static int text_style(void)
+{
+    if (O[OV_TE_ON])
+        return O[OV_TE_STYLE] & TEXT_STYLE_MASK;
+    const OvAnno *a = picked();
+    if (a && a->tool == T_TEXT)
+        return a->num & TEXT_STYLE_MASK;
+    return get_int(OV_TEXT_STYLE) & TEXT_STYLE_MASK;
+}
+
 void ov_style_begin(OvAnno *a)
 {
     if (is_shape(a)) a->fill = get_int(OV_FILL);
     if (a->tool == T_MARKER) a->num = get_int(OV_MARKER_ALPHA);
     if (a->tool == T_LINE) a->num = get_int(OV_LINE_STYLE);
     if (a->tool == T_ARROW) a->num = get_int(OV_ARROW_STYLE);
+    if (a->tool == T_TEXT) a->num = get_int(OV_TEXT_STYLE) & TEXT_STYLE_MASK;
 }
 
 static uint32_t current_color(void)
@@ -265,6 +280,28 @@ bool ov_style_command(int id)
             apply_style_word(picked(), OV_MARKER_ALPHA, alpha == 230 ? 0 : alpha);
         return true;
     }
+    if (id >= B_TEXT_BOLD && id <= B_TEXT_SHADOW) {
+        int bit = 1 << (id - B_TEXT_BOLD);
+        if (O[OV_TE_ON]) {
+            int next = (O[OV_TE_STYLE] ^ bit) & TEXT_STYLE_MASK;
+            O[OV_TE_STYLE] = (BYTE)next;
+            put_int(OV_TEXT_STYLE, next);
+            toolbar_remember_styles();
+            if (bit & TEXT_FONT_MASK) {
+                DestroyCaret();
+                text_caret_create();
+            }
+            put_int(OV_ACT_VER, get_int(OV_ACT_VER) + 1);
+            return true;
+        }
+        if (prop_tool() != T_TEXT) return true;
+        OvAnno *a = picked();
+        OvAnno *target = a && a->tool == T_TEXT ? a : NULL;
+        int next = ((target ? target->num : get_int(OV_TEXT_STYLE)) ^ bit) & TEXT_STYLE_MASK;
+        if (apply_style_word(target, OV_TEXT_STYLE, next))
+            toolbar_remember_styles();
+        return true;
+    }
     return false;
 }
 
@@ -288,13 +325,15 @@ void ov_style_sample(POINT p)
 uint16_t ov_style_key(void)
 {
     int tool = prop_tool();
-    int style = tool == T_LINE || tool == T_ARROW ? stroke_style(tool) : fill_style();
+    int style = tool == T_LINE || tool == T_ARROW ? stroke_style(tool) :
+                tool == T_TEXT ? text_style() : fill_style();
     return (uint16_t)((color_revision << 4) | (O[OV_STYLE_PICK] ? 8 : 0) | (style & 7));
 }
 
 bool ov_style_active(int id)
 {
     if (id >= B_FILL && id <= B_FILL + FILL_BORDERED) return (fill_style() & FILL_MASK) == id - B_FILL;
+    if (id >= B_TEXT_BOLD && id <= B_TEXT_SHADOW) return (text_style() & (1 << (id - B_TEXT_BOLD))) != 0;
     return id == B_SAMPLE && O[OV_STYLE_PICK];
 }
 
@@ -311,6 +350,9 @@ const WCHAR *ov_style_tip(int id)
     case B_FILL + FILL_SOLID: return T(SHAPE_FILL);
     case B_FILL + FILL_BORDERED: return T(SHAPE_BORDERED);
     case B_OPACITY: return T(MARKER_OPACITY);
+    case B_TEXT_BOLD: return T(TEXT_BOLD_TIP);
+    case B_TEXT_ITALIC: return T(TEXT_ITALIC_TIP);
+    case B_TEXT_SHADOW: return T(TEXT_SHADOW_TIP);
     default: return L"";
     }
 }
@@ -414,11 +456,49 @@ void ov_stroke_preview(const Surf *s, int choice, const RECT *r, uint32_t ink)
 
 bool ov_style_button(const Surf *s, int id, const RECT *button)
 {
-    if (id < B_SAMPLE || id > B_OPACITY) return false;
+    if (id < B_SAMPLE || id > B_STYLE_LAST) return false;
     RECT r = *button;
     int pad = MAXI(3, (r.right - r.left) / 4);
     r = rect_inflate(r, -pad);
     uint32_t color = ui_pal[ov_style_active(id) ? P_ICON_ON : P_ICON];
+    if (id >= B_TEXT_BOLD && id <= B_TEXT_SHADOW) {
+        float side = (button->right - button->left) * .56f;
+        float x0 = (button->left + button->right - side) * .5f;
+        float y0 = (button->top + button->bottom - side) * .5f;
+        float cx = x0 + side * .5f;
+        if (id == B_TEXT_BOLD) {
+            float w = MAXI(1.5f, side * .17f);
+            float lx = x0 + side * .22f;
+            float yt = y0 + side * .12f, ym = y0 + side * .49f, yb = y0 + side * .88f;
+            d_line(s, lx, yt, lx, yb, w, color, 255);
+            float top[] = {lx, yt, lx + side * .35f, yt, lx + side * .50f, yt + side * .08f,
+                           lx + side * .50f, ym - side * .08f, lx + side * .35f, ym, lx, ym};
+            float bot[] = {lx, ym, lx + side * .41f, ym, lx + side * .56f, ym + side * .09f,
+                           lx + side * .56f, yb - side * .09f, lx + side * .41f, yb, lx, yb};
+            d_polyline(s, top, 6, w, color, 255, false);
+            d_polyline(s, bot, 6, w, color, 255, false);
+        } else if (id == B_TEXT_ITALIC) {
+            float w = MAXI(1.3f, side * .13f);
+            float yt = y0 + side * .13f, yb = y0 + side * .87f;
+            d_line(s, cx - side * .08f, yt, cx + side * .30f, yt, w, color, 255);
+            d_line(s, cx - side * .30f, yb, cx + side * .08f, yb, w, color, 255);
+            d_line(s, cx + side * .11f, yt, cx - side * .11f, yb, w, color, 255);
+        } else {
+            float w = MAXI(1.3f, side * .13f);
+            float d = MAXI(1.6f, side * .14f);
+            float ax = cx - side * .05f, ay = y0 + side * .11f;
+            float lx = x0 + side * .13f, rx = x0 + side * .77f, yb = y0 + side * .83f;
+            float my = y0 + side * .60f, ml = x0 + side * .24f, mr = x0 + side * .66f;
+            for (int pass = 0; pass < 2; ++pass) {
+                float off = pass ? 0.f : d;
+                int a = pass ? 255 : 95;
+                d_line(s, ax + off, ay + off, lx + off, yb + off, w, color, a);
+                d_line(s, ax + off, ay + off, rx + off, yb + off, w, color, a);
+                d_line(s, ml + off, my + off, mr + off, my + off, w, color, a);
+            }
+        }
+        return true;
+    }
     if (id == B_OPACITY) {
         float radius = (r.right-r.left)*.33f;
         float y = (r.top+r.bottom)*.5f;
@@ -800,4 +880,208 @@ void ov_lens_draw(const OvAnno *a, const Surf *dst, const Surf *src, int border)
     }
     if (!source_framed)
         d_frame(dst, r, border, a->color);
+}
+
+/* ---- styled text rendering (bold, italic, soft drop shadow) ----------------------- */
+
+enum { TEXT_TILE_W = 1024, TEXT_TILE_H = 64 };
+
+typedef struct {
+    Img dib;
+    uint8_t *a0, *a1;
+    int cap_px;
+} TextScratch;
+
+static TextScratch text_scratch;
+
+static void text_shadow_params(int px, int *radius, int *ox, int *oy)
+{
+    *radius = CLAMPI((px + 14) / 18, 1, 6);
+    *ox = MAXI(1, (px + 14) / 20);
+    *oy = MAXI(1, (px + 10) / 14);
+}
+
+int ov_text_pad(int px, int style)
+{
+    int pad = (style & TEXT_ITALIC) ? (px / 3 + 3) : (px / 4 + 2);
+    if (style & TEXT_SHADOW) {
+        int r, ox, oy;
+        text_shadow_params(px, &r, &ox, &oy);
+        pad += 2 * r + oy;
+    }
+    return pad;
+}
+
+void ov_text_free(void)
+{
+    img_destroy(&text_scratch.dib);
+    mem_free(text_scratch.a0);
+    memset(&text_scratch, 0, sizeof text_scratch);
+}
+
+static bool ensure_text_scratch(int ww, int wh)
+{
+    if (!text_scratch.dib.px || text_scratch.dib.w < ww || text_scratch.dib.h < wh) {
+        int nw = MAXI(text_scratch.dib.w, (ww + 63) & ~63);
+        int nh = MAXI(text_scratch.dib.h, (wh + 31) & ~31);
+        Img next = {0};
+        if (!img_create(&next, nw, nh))
+            return false;
+        img_destroy(&text_scratch.dib);
+        text_scratch.dib = next;
+    }
+    int need = ww * wh;
+    if (text_scratch.cap_px < need) {
+        uint8_t *buf = mem_alloc((size_t)need * 2);
+        if (!buf)
+            return false;
+        mem_free(text_scratch.a0);
+        text_scratch.a0 = buf;
+        text_scratch.a1 = buf + need;
+        text_scratch.cap_px = need;
+    }
+    return true;
+}
+
+static void box_h(const uint8_t *src, uint8_t *dst, int w, int h, int r, unsigned inv)
+{
+    for (int y = 0; y < h; ++y) {
+        const uint8_t *in = src + (size_t)y * w;
+        uint8_t *out = dst + (size_t)y * w;
+        unsigned sum = 0;
+        for (int i = 0; i <= r && i < w; ++i)
+            sum += in[i];
+        for (int x = 0; x < w; ++x) {
+            out[x] = (uint8_t)((sum * inv + (1u << 19)) >> 20);
+            int add = x + r + 1, sub = x - r;
+            if (add < w) sum += in[add];
+            if (sub >= 0) sum -= in[sub];
+        }
+    }
+}
+
+static void box_v(const uint8_t *src, uint8_t *dst, int w, int h, int r, unsigned inv)
+{
+    for (int x = 0; x < w; ++x) {
+        const uint8_t *in = src + x;
+        uint8_t *out = dst + x;
+        unsigned sum = 0;
+        for (int i = 0; i <= r && i < h; ++i)
+            sum += in[(size_t)i * w];
+        for (int y = 0; y < h; ++y) {
+            out[(size_t)y * w] = (uint8_t)((sum * inv + (1u << 19)) >> 20);
+            int add = y + r + 1, sub = y - r;
+            if (add < h) sum += in[(size_t)add * w];
+            if (sub >= 0) sum -= in[(size_t)sub * w];
+        }
+    }
+}
+
+static inline uint32_t blend_rgb(uint32_t dst, uint32_t src, unsigned a)
+{
+    unsigned inv = 255u - a;
+    unsigned r = ((dst >> 16) & 255u) * inv + ((src >> 16) & 255u) * a + 128u;
+    unsigned g = ((dst >> 8) & 255u) * inv + ((src >> 8) & 255u) * a + 128u;
+    unsigned b = (dst & 255u) * inv + (src & 255u) * a + 128u;
+    r = (r + (r >> 8)) >> 8;
+    g = (g + (g >> 8)) >> 8;
+    b = (b + (b >> 8)) >> 8;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+void ov_text_draw(const Surf *s, HDC dc, const WCHAR *text, int len, POINT pos, int px, uint32_t color, int style)
+{
+    if (len <= 0 || !text)
+        return;
+    int px_spec = (px & 0xFFFF) | ((style & TEXT_FONT_MASK) << 16);
+    if (!(style & TEXT_SHADOW) || !s || !s->px) {
+        text_draw(dc, text, len, pos, px_spec, color);
+        GdiFlush();
+        return;
+    }
+    RECT box = text_box(text, len, pos, px_spec, NULL, NULL);
+    box = rect_inflate(box, ov_text_pad(px, style));
+    RECT dst = rect_isect(box, s->clip);
+    if (rect_empty(&dst))
+        return;
+    HFONT font = get_font(px, style & TEXT_FONT_MASK);
+    if (!font)
+        return;
+    int r, ox, oy;
+    text_shadow_params(px, &r, &ox, &oy);
+    int pad_l = 2 * r + ox, pad_t = 2 * r + oy, pad_r = 2 * r, pad_b = 2 * r;
+    unsigned k = (unsigned)(2 * r + 1);
+    unsigned inv = ((1u << 20) + (k >> 1)) / k;
+    unsigned luma = (((color >> 16) & 255u) * 77u + ((color >> 8) & 255u) * 150u + (color & 255u) * 29u) >> 8;
+    bool light_shadow = luma < 56u;
+    uint32_t srgb = light_shadow ? 0xFFFFFFu : 0x000000u;
+    unsigned amb_mul = light_shadow ? 135u : luma >= 180u ? 90u : 46u;
+    unsigned drp_mul = light_shadow ? 145u : luma >= 180u ? 185u : 150u;
+    for (int ty = dst.top; ty < dst.bottom; ty += TEXT_TILE_H) {
+        int th = MINI(TEXT_TILE_H, dst.bottom - ty);
+        for (int tx = dst.left; tx < dst.right; tx += TEXT_TILE_W) {
+            int tw = MINI(TEXT_TILE_W, dst.right - tx);
+            int wl = tx - pad_l, wt = ty - pad_t;
+            int ww = tw + pad_l + pad_r, wh = th + pad_t + pad_b;
+            if (!ensure_text_scratch(ww, wh)) {
+                text_draw(dc, text, len, pos, px_spec, color);
+                GdiFlush();
+                return;
+            }
+            for (int y = 0; y < wh; ++y)
+                memset(text_scratch.dib.px + (size_t)y * text_scratch.dib.w, 0, (size_t)ww * 4);
+            HGDIOBJ old = SelectObject(text_scratch.dib.dc, font);
+            SetBkMode(text_scratch.dib.dc, TRANSPARENT);
+            SetTextColor(text_scratch.dib.dc, RGB(255, 255, 255));
+            SetViewportOrgEx(text_scratch.dib.dc, -wl, -wt, NULL);
+            RECT draw_rc = {pos.x, pos.y, pos.x + 32000, pos.y + 32000};
+            DrawTextW(text_scratch.dib.dc, text, len, &draw_rc, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_NOCLIP);
+            SetViewportOrgEx(text_scratch.dib.dc, 0, 0, NULL);
+            SelectObject(text_scratch.dib.dc, old);
+            GdiFlush();
+            uint8_t *a0 = text_scratch.a0, *a1 = text_scratch.a1;
+            uint8_t *btmp = (uint8_t *)text_scratch.dib.px;
+            unsigned any = 0;
+            for (int y = 0; y < wh; ++y) {
+                const uint32_t *row = text_scratch.dib.px + (size_t)y * text_scratch.dib.w;
+                uint8_t *out = a0 + (size_t)y * ww;
+                for (int x = 0; x < ww; ++x) {
+                    uint8_t v = (uint8_t)(row[x] & 255u);
+                    out[x] = v;
+                    any |= v;
+                }
+            }
+            if (!any)
+                continue;
+            box_h(a0, a1, ww, wh, r, inv);
+            box_v(a1, btmp, ww, wh, r, inv);
+            box_h(btmp, a1, ww, wh, r, inv);
+            box_v(a1, btmp, ww, wh, r, inv);
+            for (int y = 0; y < th; ++y) {
+                int wy = y + pad_t;
+                const uint8_t *grow = a0 + (size_t)wy * ww + pad_l;
+                const uint8_t *arow = btmp + (size_t)wy * ww + pad_l;
+                const uint8_t *drow = btmp + (size_t)(wy - oy) * ww + (pad_l - ox);
+                uint32_t *out = surf_at(s, tx, ty + y);
+                for (int x = 0; x < tw; ++x) {
+                    unsigned g = grow[x], amb = arow[x], drp = drow[x];
+                    if (!(g | amb | drp))
+                        continue;
+                    uint32_t p = out[x];
+                    if (amb | drp) {
+                        unsigned ag = MINI(255u, (amb * 5u) >> 2);
+                        unsigned dg = MINI(255u, (drp * 5u) >> 2);
+                        unsigned sa0 = (ag * amb_mul + 127u) / 255u;
+                        unsigned sa1 = (dg * drp_mul + 127u) / 255u;
+                        unsigned sa = sa1 + sa0 - (sa1 * sa0 + 127u) / 255u;
+                        if (sa)
+                            p = blend_rgb(p, srgb, sa);
+                    }
+                    if (g)
+                        p = blend_rgb(p, color, g);
+                    out[x] = p | 0xFF000000u;
+                }
+            }
+        }
+    }
 }

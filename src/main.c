@@ -120,6 +120,10 @@ void toolbar_session_begin(void)
     }
     *(int *)(O + OV_LINE_STYLE) = D.cfg.toolbar[TOOL_LINE_PATTERN];
     *(int *)(O + OV_ARROW_STYLE) = D.cfg.toolbar[TOOL_ARROW_PATTERN] * 2 + D.cfg.toolbar[TOOL_ARROW_HEAD];
+    *(int *)(O + OV_TEXT_STYLE) =
+        (D.cfg.toolbar[TOOL_TEXT_BOLD] ? TEXT_BOLD : 0) |
+        (D.cfg.toolbar[TOOL_TEXT_ITALIC] ? TEXT_ITALIC : 0) |
+        (D.cfg.toolbar[TOOL_TEXT_SHADOW] ? TEXT_SHADOW : 0);
     invalidate_capture_order();
 }
 
@@ -137,9 +141,13 @@ void toolbar_remember(int id)
 void toolbar_remember_styles(void)
 {
     int arrow = *(const int *)(O + OV_ARROW_STYLE);
+    int text = *(const int *)(O + OV_TEXT_STYLE);
     toolbar_set_pref(TOOL_LINE_PATTERN, *(const int *)(O + OV_LINE_STYLE));
     toolbar_set_pref(TOOL_ARROW_HEAD, arrow & 1);
     toolbar_set_pref(TOOL_ARROW_PATTERN, arrow >> 1);
+    toolbar_set_pref(TOOL_TEXT_BOLD, (text & TEXT_BOLD) != 0);
+    toolbar_set_pref(TOOL_TEXT_ITALIC, (text & TEXT_ITALIC) != 0);
+    toolbar_set_pref(TOOL_TEXT_SHADOW, (text & TEXT_SHADOW) != 0);
 }
 
 /* ---- hotkeys --------------------------------------------------------------------- */

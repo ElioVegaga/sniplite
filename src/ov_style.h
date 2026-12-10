@@ -46,3 +46,6 @@ RECT ov_lens_bounds(const OvAnno *a);
 bool ov_lens_hit(const OvAnno *a, POINT point, int margin);
 void ov_lens_draw(const OvAnno *a, const Surf *dst, const Surf *src, int border);
 bool ov_style_hit(const OvAnno *a, POINT p, int margin);
+int ov_text_pad(int px, int style);
+void ov_text_draw(const Surf *s, HDC dc, const WCHAR *text, int len, POINT pos, int px, uint32_t color, int style);
+void ov_text_free(void);

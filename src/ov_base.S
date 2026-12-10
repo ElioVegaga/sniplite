@@ -507,7 +507,7 @@ FUNC ring_w
         ret
 ENDF
 
-/* rax = CreateFontW(ecx, 0, 0, 0, edx, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+/* rax = CreateFontW(ecx, 0, 0, 0, edx, r9d, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
  * CLIP_DEFAULT_PRECIS, r8d, DEFAULT_PITCH, the font of the language in use) */
 SFUNC ovb_font
 #ifdef OB_TEST                          /* a global name, for tracing in tests */
@@ -518,8 +518,8 @@ ovb_font_t:
         ENDPROLOG
         mov dword ptr [rsp + 32], edx   /* weight */
         xor eax, eax
-        mov dword ptr [rsp + 40], eax   /* italic, underline, strike-out */
-        mov dword ptr [rsp + 48], eax
+        mov dword ptr [rsp + 40], r9d   /* italic */
+        mov dword ptr [rsp + 48], eax   /* underline, strike-out */
         mov dword ptr [rsp + 56], eax
         mov dword ptr [rsp + 64], OB_DEFAULT_CHARSET
         mov dword ptr [rsp + 72], eax   /* OUT_DEFAULT_PRECIS */
@@ -536,8 +536,8 @@ ovb_font_t:
         ret
 ENDF
 
-/* HFONT get_font(int px, bool bold): cached in O.fonts (6 entries; when full,
- * the first is replaced) */
+/* HFONT get_font(int px, int flags): cached in O.fonts (6 entries; when full,
+ * the first is replaced). flags: bit 0 = bold, bit 1 = italic */
 FUNC get_font
         PUSHREG rbx
         PUSHREG rsi
@@ -546,6 +546,7 @@ FUNC get_font
         ENDPROLOG
         mov esi, ecx
         movzx edi, dl
+        and edi, TEXT_FONT_MASK
         lea rbx, o(OV_FONTS)
         xor eax, eax                    /* entry offset */
         mov r9, -1                      /* first free entry */
@@ -578,9 +579,11 @@ FUNC get_font
         neg ecx
         mov edx, OB_FW_NORMAL
         mov eax, OB_FW_BOLD
-        test edi, edi
+        test edi, TEXT_BOLD
         cmovnz edx, eax
         mov r8d, OB_ANTIALIASED_QUALITY
+        mov r9d, edi
+        shr r9d, 1
         call ovb_font
         mov dword ptr [rbx + OB_FONT_PX], esi
         mov byte ptr [rbx + OB_FONT_BOLD], dil
@@ -629,6 +632,7 @@ FUNC free_fonts
         cmp rbx, rax
         jb .Lff_memo
         mov dword ptr [rip + .Ltc_next], 0
+        call ov_text_free
         add rsp, 32
         pop rbx
         ret
@@ -665,6 +669,7 @@ FUNC ensure_ui_font
         neg ecx
         mov edx, OB_FW_NORMAL
         mov r8d, OB_CLEARTYPE_QUALITY
+        xor r9d, r9d
         call ovb_font
         mov qword ptr o(OV_FONT_UI), rax
         mov eax, dword ptr o(OV_S)
@@ -1240,7 +1245,9 @@ FUNC text_box
 .Ltb_measure:
         mov dword ptr [rsp + TB_FAIL], 0
         mov ecx, dword ptr [rsp + TB_PX]
-        xor edx, edx
+        mov edx, ecx
+        shr edx, 16
+        and ecx, 0xFFFF
         call get_font
         test rax, rax
         setz byte ptr [rsp + TB_FAIL]
@@ -1476,27 +1483,27 @@ FUNC anno_bounds
         mov ecx, dword ptr [rsi + AN_SIZE]
         add ecx, 3
         jmp .Lab_inflate
-.Lab_text:                              /* glyphs like j and f overhang the measured box */
+.Lab_text:                              /* glyphs like j, f, italic slant and shadow reach past text_box */
         lea rcx, [rsp + AB_TMP]
         mov rdx, qword ptr [rsi + AN_TEXT]
         mov r8d, dword ptr [rsi + AN_NTEXT]
         mov r9, qword ptr [r11]
-        mov eax, dword ptr [rsi + AN_SIZE]
+        mov eax, dword ptr [rsi + AN_NUM]
+        and eax, TEXT_FONT_MASK
+        shl eax, 16
+        or eax, dword ptr [rsi + AN_SIZE]
         mov dword ptr [rsp + 32], eax
         mov qword ptr [rsp + 40], 0
         mov qword ptr [rsp + 48], 0
         call text_box
+        mov ecx, dword ptr [rsi + AN_SIZE]
+        mov edx, dword ptr [rsi + AN_NUM]
+        call ov_text_pad
+        mov ecx, eax
         mov eax, dword ptr [rsp + AB_TMP + RC_L]
         mov edx, dword ptr [rsp + AB_TMP + RC_T]
         mov r8d, dword ptr [rsp + AB_TMP + RC_R]
         mov r9d, dword ptr [rsp + AB_TMP + RC_B]
-        mov ecx, dword ptr [rsi + AN_SIZE]
-        mov r10d, ecx                   /* size / 4, rounded toward zero */
-        sar r10d, 31
-        shr r10d, 30
-        add ecx, r10d
-        sar ecx, 2
-        add ecx, 2
         jmp .Lab_inflate
 .Lab_pen:
         /* the union of every point's pixel: min/max over the points, 2 per step.
@@ -1647,7 +1654,9 @@ FUNC text_draw
         mov edi, r8d
         mov r12, r9
         mov ecx, dword ptr [rsp + TD_PX]
-        xor edx, edx
+        mov edx, ecx
+        shr edx, 16
+        and ecx, 0xFFFF
         call get_font
         mov rcx, rbx
         mov rdx, rax
@@ -1962,16 +1971,20 @@ FUNC anno_render
         call d_polyline
         jmp .Lar_ret
 .Lar_text:
-        mov rcx, rdi
-        mov rdx, qword ptr [rbx + AN_TEXT]
-        mov r8d, dword ptr [rbx + AN_NTEXT]
-        mov r9, qword ptr [r11]
+        mov rcx, rsi
+        mov rdx, rdi
+        mov r8, qword ptr [rbx + AN_TEXT]
+        mov r9d, dword ptr [rbx + AN_NTEXT]
+        mov rax, qword ptr [r11]
+        mov qword ptr [rsp + 32], rax
         mov eax, dword ptr [rbx + AN_SIZE]
-        mov dword ptr [rsp + 32], eax
-        mov eax, dword ptr [rbx + AN_COLOR]
         mov dword ptr [rsp + 40], eax
-        call text_draw
-        jmp .Lar_flush
+        mov eax, dword ptr [rbx + AN_COLOR]
+        mov dword ptr [rsp + 48], eax
+        mov eax, dword ptr [rbx + AN_NUM]
+        mov dword ptr [rsp + 56], eax
+        call ov_text_draw
+        jmp .Lar_ret
 .Lar_number:
         movq xmm0, qword ptr [r11]
         cvtdq2ps xmm0, xmm0

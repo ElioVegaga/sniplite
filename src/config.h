@@ -37,7 +37,18 @@ LRESULT CALLBACK editor_hotkey_focus(HWND window, UINT message, WPARAM wp, LPARA
 void editor_hotkey_blur(HWND window);
 bool binding_allowed(UINT mod, UINT vk);
 unsigned editor_binding(UINT vk, UINT mods);
-enum { TOOL_SHAPE, TOOL_STROKE, TOOL_BRUSH, TOOL_LINE_PATTERN, TOOL_ARROW_HEAD, TOOL_ARROW_PATTERN, TOOL_PREF_COUNT };
+enum {
+    TOOL_SHAPE,
+    TOOL_STROKE,
+    TOOL_BRUSH,
+    TOOL_LINE_PATTERN,
+    TOOL_ARROW_HEAD,
+    TOOL_ARROW_PATTERN,
+    TOOL_TEXT_BOLD,
+    TOOL_TEXT_ITALIC,
+    TOOL_TEXT_SHADOW,
+    TOOL_PREF_COUNT
+};
 typedef struct {
     Binding builtin[BK_COUNT];
     WCHAR rec_previous[MAX_PATH];     /* retained when recordings follow the screenshot folder */
