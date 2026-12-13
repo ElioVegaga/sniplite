@@ -34,6 +34,8 @@ pub const HostAction = enum(u32) {
     manual_update = 13,
     install_ocr = 14,
     remove_ocr = 15,
+    apply_apps = 16,
+    reset_apps = 17,
 };
 
 // Exact palette computed by pref_palette() in preferences_style.inc.
@@ -175,6 +177,7 @@ const WidgetId = enum(u16) {
     hk_lens,
     hk_color,
     hk_fullscreen = 740,
+    apps_apply,
     // Update & About
     upd_check = 900,
     upd_install,
@@ -239,6 +242,7 @@ pub const PrefsUi = struct {
     last_height: i32 = 520,
     last_scale: f32 = 1.0,
     permission_rect: Rect = .{},
+    apps_rect: Rect = .{},
     update: @import("update.zig").State = .{},
     // push() writes each slot before advancing the readable prefix.
     widgets: [96]Widget = undefined,
@@ -284,6 +288,7 @@ pub const PrefsUi = struct {
         self.last_scale = scale;
         self.widget_count = 0;
         self.permission_rect = .{};
+        self.apps_rect = .{};
 
         const locale = i18n.Locale{ .language = cfg.active_language() };
         self.choice_count = 0;
@@ -417,7 +422,7 @@ pub const PrefsUi = struct {
                 }
                 if (cfg.rec_format == .mp4) {
                     const audio = self.options(locale, &.{ .silent, .system_audio, .microphone, .system_and_microphone });
-                    self.add_combo(x0, &y, split, field_w, row_h, gap, .rec_audio, locale.tr(.audio), if (self.include_permissions_page) audio[0..2] else audio, @intCast(cfg.rec_audio));
+                    self.add_combo(x0, &y, split, field_w, row_h, gap, .rec_audio, locale.tr(.audio), audio, @intCast(cfg.rec_audio));
                 }
                 self.add_check(x0, &y, pane_w, row_h, gap, .rec_border, locale.tr(.show_recording_area_border), cfg.rec_border);
                 self.add_check(x0, &y, pane_w, row_h, gap, .rec_cursor, locale.tr(.capture_mouse_cursor), cfg.rec_cursor);
@@ -498,6 +503,31 @@ pub const PrefsUi = struct {
                 }
                 y += dip(scale, 8);
                 if (!self.include_permissions_page) self.add_check(x0, &y, pane_w, row_h, gap, .hk_fullscreen, locale.tr(.yield_global_hotkeys_while_a), cfg.yield_hotkey_fullscreen);
+                self.add_heading_help(platform, x0, &y, pane_w, scale, locale.tr(.yield_apps), locale.tr(.yield_apps_hint));
+                const apply_w = dip(scale, 110);
+                self.apps_rect = .{ .left = x0, .top = y, .right = x0 + pane_w - apply_w - gap, .bottom = y + row_h };
+                self.add_button(x0 + pane_w - apply_w, &y, apply_w, row_h, gap, .apps_apply, locale.tr(.apply));
+                y += dip(scale, 10);
+                self.add_heading(x0, &y, pane_w, scale, locale.tr(.p_gestures));
+                const gestures = [_]struct { i18n.StringId, []const u8 }{
+                    .{ .sc_window, locale.tr(.k_click) },
+                    .{ .copy, if (cfg.auto_copy_on_double_click) locale.tr(.k_enter_dbl) else "Enter" },
+                    .{ .sc_toolbar_focus, "Tab / Shift+Tab" },
+                    .{ .sc_toolbar_activate, locale.tr(.k_enter_space) },
+                    .{ .sc_cancel, "Esc" },
+                    .{ .sc_pin_edit, locale.tr(.k_space) },
+                    .{ .sc_zoom, locale.tr(.k_wheel) },
+                    .{ .sc_opacity, locale.tr(.k_ctrl_wheel) },
+                    .{ .sc_close, locale.tr(.k_dbl_esc) },
+                    .{ .sc_grow, locale.tr(.k_wheel_cap) },
+                    .{ .sc_nudge, locale.tr(.k_arrows) },
+                    .{ .sc_nudge10, locale.tr(.k_shift_same) },
+                };
+                for (gestures) |gesture| {
+                    var top = y;
+                    self.add_text(x0, &top, split - gap, scale, locale.tr(gesture[0]));
+                    self.add_text(x0 + split, &y, pane_w - split, scale, gesture[1]);
+                }
                 self.add_text(x0, &y, pane_w, scale, locale.tr(.shift_constrains_shapes_scroll_to));
             },
             7 => {
@@ -548,6 +578,10 @@ pub const PrefsUi = struct {
                 if (widget.in_rail) continue;
                 widget.rect.top += delta;
                 widget.rect.bottom += delta;
+            }
+            if (!self.apps_rect.is_empty()) {
+                self.apps_rect.top += delta;
+                self.apps_rect.bottom += delta;
             }
             self.scroll_y = clipped;
         }
@@ -1079,9 +1113,11 @@ pub const PrefsUi = struct {
             .ocr_remove => return .remove_ocr,
             .upd_manual => return .manual_update,
             .about_github => return .open_github,
+            .apps_apply => return .apply_apps,
             .restore_defaults => {
                 cfg.restore_page_defaults(self.active_page);
                 out_changed.* = true;
+                if (self.active_page == 6) return .reset_apps;
                 return .none;
             },
             else => return .none,
@@ -1167,6 +1203,7 @@ pub const PrefsUi = struct {
         };
 
         // 2. Render all laid-out widgets (rail + right paper pane).
+        if (!self.apps_rect.is_empty()) draw.fill_rounded_rect(&pane_surf, self.apps_rect, 5.0 * scale, pal.field, 255);
         for (self.widgets[0..self.widget_count], 0..) |*w, idx| {
             if (w.rect.intersect(clip).is_empty()) continue;
             const target = if (w.in_rail) &surf else &pane_surf;
@@ -1353,7 +1390,10 @@ pub const PrefsUi = struct {
                 const tw = @min(measure_label_w(platform, &font_body, hw.hint, scale) + dip(scale, 22), width - rail_w - dip(scale, 24));
                 const th = dip(scale, 34);
                 const tx = @max(rail_w + dip(scale, 8), @min(hw.rect.left - tw + hw.rect.width(), width - tw - dip(scale, 10)));
-                const ty = if (hw.rect.bottom + th + 6 < height) hw.rect.bottom + dip(scale, 4) else hw.rect.top - th - dip(scale, 4);
+                // Keep the hint clear of the native editor above the canvas.
+                const below = hw.rect.bottom + dip(scale, 4);
+                const over_edit = !self.apps_rect.is_empty() and below < self.apps_rect.bottom and below + th > self.apps_rect.top;
+                const ty = if (below + th < height and !over_edit) below else @max(0, hw.rect.top - th - dip(scale, 4));
                 const tip_r = Rect{ .left = tx, .top = ty, .right = tx + tw, .bottom = ty + th };
                 draw.fill_rounded_rect(&surf, tip_r, 5.0 * scale, if (pal.is_dark) 0x343535 else 0x242625, 245);
                 draw_text_aligned(&surf, platform, &font_body, hw.hint, .{

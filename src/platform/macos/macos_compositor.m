@@ -77,25 +77,30 @@ static snip_key_code_t translate_keycode(unsigned short code) {
     }
 }
 
-/* Keep one bitmap per tool. The marker width is already in backing pixels. */
+/* Cache a single rotation cursor across displays. AppKit can select its
+ * native 1x or 2x bitmap without resampling a cursor from the last screen. */
 static NSCursor *tool_cursor(snip_cursor_t kind, float scale, int32_t width) {
     static NSCursor *cache[3];
     static int sides[3];
     int i = kind - SNIP_CURSOR_ROTATE;
-    int side = kind == SNIP_CURSOR_MARKER ? MAX(1, MIN(width, 508)) + 4 :
-        (int)lround((kind == SNIP_CURSOR_PICKER ? 32 : 24) * scale);
-    CGFloat points = side / (CGFloat)scale;
+    BOOL rotate = kind == SNIP_CURSOR_ROTATE;
+    int side = rotate ? 24 : kind == SNIP_CURSOR_MARKER ? MAX(1, MIN(width, 508)) + 4 : (int)lround(32 * scale);
+    CGFloat points = rotate ? 24 : side / (CGFloat)scale;
     if (sides[i] == side && cache[i].image.size.width == points) return cache[i];
 
-    uint32_t *pixels = malloc((size_t)side * side * sizeof(*pixels));
-    if (!pixels) return NSCursor.crosshairCursor;
-    snip_core_draw_cursor(kind, pixels, side);
-    CGImageRef image = macos_create_cgimage_from_bgra(pixels, side, side, side);
-    free(pixels);
-    if (!image) return NSCursor.crosshairCursor;
-    NSImage *icon = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(points, points)];
-    CGImageRelease(image);
-    CGFloat center = (side / 2) / (CGFloat)scale;
+    NSImage *icon = [[NSImage alloc] initWithSize:NSMakeSize(points, points)];
+    for (int n = side; n <= (rotate ? 48 : side); n *= 2) {
+        uint32_t *pixels = malloc((size_t)n * n * sizeof(*pixels));
+        if (!pixels) return NSCursor.crosshairCursor;
+        snip_core_draw_cursor(kind, pixels, n);
+        CGImageRef image = macos_take_bgra(pixels, n, n);
+        if (!image) return NSCursor.crosshairCursor;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+        CGImageRelease(image);
+        rep.size = icon.size;
+        [icon addRepresentation:rep];
+    }
+    CGFloat center = rotate ? 12 : (side / 2) / (CGFloat)scale;
     NSPoint hot = kind == SNIP_CURSOR_PICKER ? NSMakePoint(4, 28) : NSMakePoint(center, center);
     cache[i] = [[NSCursor alloc] initWithImage:icon hotSpot:hot];
     sides[i] = side;
@@ -281,17 +286,37 @@ static BOOL overlay_engaged;
     [self sendPointer:event kind:SNIP_POINTER_WHEEL button:SNIP_BUTTON_NONE];
 }
 
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagCommand) && !_markedString.length) {
+        uint32_t key = macos_pref_key(event.keyCode);
+        snip_rect_t caret;
+        if ((key == 'A' || key == 'C' || key == 'X' || key == 'V') && snip_core_text_caret(_displayIndex, &caret)) {
+            [self keyDown:event];
+            return YES;
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+
 - (void)keyDown:(NSEvent *)event {
     if (macos_dialog_active()) return;
     uint32_t mods = translate_modifiers(event.modifierFlags);
     snip_key_code_t code = translate_keycode(event.keyCode);
     uint32_t key = macos_pref_key(event.keyCode);
+    if (event.keyCode == 115) key = 36; // Home
+    if (event.keyCode == 119) key = 35; // End
 
     /* Don't start composition for a tool shortcut or a size field. Once
      * composing, navigation and Enter belong to the input method. */
-    BOOL printable = !(mods & (SNIP_MOD_CTRL | SNIP_MOD_SUPER)) && !(key >= 0x70 && key <= 0x87) &&
+    BOOL printable = !(mods & (SNIP_MOD_CTRL | SNIP_MOD_SUPER)) && key != 35 && key != 36 && !(key >= 0x70 && key <= 0x87) &&
                      (code == SNIP_KEY_UNKNOWN || code >= SNIP_KEY_A);
     snip_rect_t caret;
+    if (!_markedString.length && key == 'V' && (mods & (SNIP_MOD_CTRL | SNIP_MOD_SUPER)) && !(mods & SNIP_MOD_ALT) &&
+        snip_core_text_caret(_displayIndex, &caret)) {
+        NSString *text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        if (text.length) [self insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+        return;
+    }
     if ((printable || _markedString.length) && snip_core_text_caret(_displayIndex, &caret)) {
         [self interpretKeyEvents:@[ event ]];
         return;

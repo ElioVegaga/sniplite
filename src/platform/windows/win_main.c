@@ -16,6 +16,8 @@
 #define WM_TRAY_ICON (WM_APP + 10)
 #define WM_OPEN_PREFERENCES (WM_APP + 11)
 #define TIMER_UPDATE 34
+#define TIMER_HOTKEY_RETRY 35
+#define TIMER_HOTKEY_RESUME 36
 
 static win_context_t g_win_ctx;
 static NOTIFYICONDATAW g_tray;
@@ -27,6 +29,7 @@ static HWINEVENTHOOK g_foreground_hook, g_size_hook;
 static HWND g_watched;
 static bool g_yielding, g_blocked, g_fullscreen;
 static bool g_hotkeys_disabled;
+static unsigned g_retry;
 
 uint32_t win_system_language(void) {
     LANGID id = GetUserDefaultUILanguage();
@@ -51,10 +54,14 @@ void win_refresh_appearance(void) {
 }
 
 /* Release obsolete registrations first so swapping two keys never loses one. */
-static void sync_hotkeys(bool suspend) {
+static bool sync_hotkeys(bool suspend) {
     suspend = suspend || g_hotkeys_disabled;
     snip_hotkey_t wanted[SNIP_HOTKEY_COUNT] = {0};
     HWND hwnd = g_win_ctx.daemon_hwnd;
+    if (g_retry) {
+        KillTimer(hwnd, TIMER_HOTKEY_RETRY);
+        g_retry = 0;
+    }
     for (int i = 0; i < SNIP_HOTKEY_COUNT; i++) {
         if (!suspend) wanted[i] = snip_core_hotkey(i);
         if (g_registered[i].key &&
@@ -63,7 +70,8 @@ static void sync_hotkeys(bool suspend) {
             g_registered[i].key = 0;
         }
     }
-    if (suspend) return;
+    if (suspend) return false;
+    bool busy = false;
     uint32_t failures = 0;
     for (int i = 0; i < SNIP_HOTKEY_COUNT; i++) {
         if (!wanted[i].key || g_registered[i].key) continue;
@@ -73,9 +81,23 @@ static void sync_hotkeys(bool suspend) {
         if (wanted[i].modifiers & SNIP_MOD_SHIFT) mods |= MOD_SHIFT;
         if (wanted[i].modifiers & SNIP_MOD_SUPER) mods |= MOD_WIN;
         if (RegisterHotKey(hwnd, i + 1, mods, wanted[i].key)) g_registered[i] = wanted[i];
-        else failures |= 1u << i;
+        else {
+            if (GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED) busy = true;
+            failures |= 1u << i;
+        }
     }
     snip_core_hotkey_errors(failures);
+    return busy;
+}
+
+/* The previous app may release its shortcut just after losing focus. Only
+ * retry a conflict on resume, reading the current bindings each time. */
+static void sync_foreground_hotkeys(void) {
+    static const UINT delays[] = {80, 200, 500, 1000};
+    unsigned step = g_retry;
+    if (sync_hotkeys(g_yielding || snip_core_is_capturing()) && step < ARRAYSIZE(delays) &&
+        SetTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_RETRY, delays[step], NULL))
+        g_retry = step + 1;
 }
 
 /* Match the visible client area, not the frame of a maximized desktop app. */
@@ -109,34 +131,36 @@ WCHAR *win_process_name(DWORD pid, WCHAR path[MAX_PATH]) {
  * query a process on focus changes, never on each resize or capture. */
 static bool app_listed(DWORD pid) {
     const char *apps = snip_core_block_apps();
-    WCHAR list[256], path[MAX_PATH];
+    WCHAR list[1024], path[MAX_PATH];
     if (!*apps || !MultiByteToWideChar(CP_UTF8, 0, apps, -1, list, ARRAYSIZE(list))) return false;
     const WCHAR *name = win_process_name(pid, path);
     if (!name) return false;
     for (const WCHAR *p = list, *end; *p; p = *end ? end + 1 : end) {
-        while (*p == L' ') p++;
+        while (*p == L' ' || *p == L'\t') p++;
         for (end = p; *end && *end != L'|'; end++) {}
         int len = (int)(end - p);
-        while (len && p[len - 1] == L' ') len--;
+        while (len && (p[len - 1] == L' ' || p[len - 1] == L'\t')) len--;
         if (len && CompareStringOrdinal(p, len, name, -1, TRUE) == CSTR_EQUAL) return true;
     }
     return false;
 }
 
-static void update_foreground(bool refresh);
+static void update_foreground(HWND activated);
 
-/* Watch changes to the foreground window only. No polling or keyboard hook. */
+/* An activation can arrive before GetForegroundWindow reflects it. */
 static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG object,
                                    LONG child, DWORD thread, DWORD time) {
     (void)thread;
     (void)time;
-    if (hook == g_foreground_hook || (hook == g_size_hook && event == EVENT_OBJECT_LOCATIONCHANGE &&
-        hwnd == g_watched && object == OBJID_WINDOW && child == CHILDID_SELF)) update_foreground(hook == g_foreground_hook);
+    if (hook == g_foreground_hook) {
+        update_foreground(IsWindow(hwnd) ? hwnd : NULL);
+    } else if (hook == g_size_hook && event == EVENT_OBJECT_LOCATIONCHANGE &&
+               hwnd == g_watched && object == OBJID_WINDOW && child == CHILDID_SELF) update_foreground(NULL);
 }
 
-static void update_foreground(bool refresh) {
-    HWND next = g_foreground_hook ? GetForegroundWindow() : NULL;
-    if (refresh || next != g_watched) {
+static void update_foreground(HWND activated) {
+    HWND next = activated ? activated : (g_foreground_hook ? GetForegroundWindow() : NULL);
+    if (activated || next != g_watched) {
         if (g_size_hook) UnhookWinEvent(g_size_hook);
         g_size_hook = NULL;
         g_watched = next;
@@ -152,7 +176,11 @@ static void update_foreground(bool refresh) {
     bool suspend = g_blocked || (g_fullscreen && fills_display(next));
     if (g_yielding != suspend) {
         g_yielding = suspend;
-        sync_hotkeys(suspend);
+        /* A popup can take focus without an activation event. Check only
+         * while yielding, when no hotkey can wake us to resume capture. */
+        if (suspend) SetTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_RESUME, 250, NULL);
+        else KillTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_RESUME);
+        sync_foreground_hotkeys();
     }
 }
 
@@ -166,7 +194,7 @@ static void watch_foreground(bool fullscreen) {
         UnhookWinEvent(g_foreground_hook);
         g_foreground_hook = NULL;
     }
-    update_foreground(true);
+    update_foreground(g_foreground_hook ? GetForegroundWindow() : NULL);
 }
 
 /* Never consume a local editor shortcut as a global command during capture. */
@@ -411,6 +439,15 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         win_update_finish(&g_win_ctx);
         return 0;
     }
+    if (msg == WM_TIMER && wparam == TIMER_HOTKEY_RESUME) {
+        if (g_yielding && GetForegroundWindow() != g_watched) update_foreground(NULL);
+        return 0;
+    }
+    if (msg == WM_TIMER && wparam == TIMER_HOTKEY_RETRY) {
+        if (g_retry) update_foreground(NULL);
+        if (g_retry) sync_foreground_hotkeys();
+        return 0;
+    }
     if (msg == WM_TIMER && wparam == TIMER_UPDATE) {
         if (snip_update_auto()) {
             SetTimer(hwnd, TIMER_UPDATE, 86400000, NULL);
@@ -450,7 +487,7 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
     }
     if (msg == WM_HOTKEY) {
         if (wparam < 1 || wparam > SNIP_HOTKEY_COUNT || snip_core_is_capturing()) return 0;
-        if (g_foreground_hook) update_foreground(false);
+        if (g_foreground_hook) update_foreground(NULL);
         if (g_yielding) return 0;
         uint32_t slot = (uint32_t)wparam - 1;
         if (!g_registered[slot].key || win_pin_hotkey(&g_win_ctx, g_registered[slot])) return 0;

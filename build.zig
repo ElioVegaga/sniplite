@@ -83,7 +83,7 @@ pub fn build(b: *std.Build) void {
     const prefix = b.graph.path(.install_prefix, "");
     // Windows includes the 1.x PP-OCRv6 pipeline. The models and
     // inference runtime remain external on both platforms.
-    const max_kib: usize = if (os_tag == .windows) 528 else 500;
+    const max_kib: usize = if (os_tag == .windows) 544 else 528;
     const limit = b.fmt("{d}", .{max_kib * 1024});
     if (os_tag == .macos) {
         // Apple's linker coalesces Objective-C metadata and compact unwind
@@ -91,6 +91,8 @@ pub fn build(b: *std.Build) void {
         core_lib.bundle_compiler_rt = true;
         const link = b.addSystemCommand(&.{ "xcrun", "clang", "-arch", if (arch == .aarch64) "arm64" else "x86_64", "-mmacosx-version-min=14.0", "-fobjc-arc", "-Wall", "-Wextra" });
         if (is_release) {
+            // Share the arm64 objc_msgSend tail across selector stubs.
+            if (arch == .aarch64) link.addArg("-Wl,-objc_stubs_small");
             link.addArgs(&.{ "-Oz", "-fvisibility=hidden", "-Wl,-dead_strip", "-Wl,-dead_strip_dylibs", "-Wl,-no_exported_symbols", "-Wl,-x" });
         } else link.addArg("-g");
         link.addArg("-I");

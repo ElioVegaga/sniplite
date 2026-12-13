@@ -83,6 +83,8 @@ const Key = enum(u8) {
     tool_text_bold,
     tool_text_italic,
     tool_text_shadow,
+    tool_text_outline,
+    tool_text_outline_color,
 };
 const flags = [_]struct { Key, Text }{
     .{ .tray, "show_tray_icon" },                   .{ .autostart, "autostart" },                      .{ .auto_update, "auto_update" },
@@ -187,16 +189,18 @@ fn style_bit(key: Key) u8 {
     return switch (key) {
         .tool_text_bold => annotation.TEXT_BOLD,
         .tool_text_italic => annotation.TEXT_ITALIC,
+        .tool_text_outline => annotation.TEXT_OUTLINE,
         else => annotation.TEXT_SHADOW,
     };
 }
 
 fn apply(cfg: *Config, id: u8, value: Text, preview: bool) void {
-    if (id >= swatch) {
+    if (id >= swatch or id == @backingInt(Key.tool_text_outline_color)) {
         const rgb = if (value.len == 7 and value[0] == '#') value[1..] else value;
         if ((!preview and rgb.len != 6) or rgb.len > 6) return;
         for (rgb) |c| if (!std.ascii.isHex(c)) return;
-        cfg.palette[id - swatch] = std.fmt.parseInt(u24, rgb, 16) catch return;
+        const dest = if (id >= swatch) &cfg.palette[id - swatch] else &cfg.text_outline_color;
+        dest.* = std.fmt.parseInt(u24, rgb, 16) catch return;
         return;
     }
     if (id >= hk) {
@@ -252,10 +256,7 @@ fn apply(cfg: *Config, id: u8, value: Text, preview: bool) void {
             const format = choice(value, &formats, preview) orelse return;
             if (win or format != 2) cfg.rec_format = @fromBackingInt(format);
         },
-        .rec_audio => {
-            const mode = choice(value, &audio, preview) orelse return;
-            if (win or mode < 2) cfg.rec_audio = mode;
-        },
+        .rec_audio => cfg.rec_audio = choice(value, &audio, preview) orelse return,
         .rec_quality => cfg.rec_quality = @fromBackingInt(choice(value, &quality, preview) orelse return),
         .rec_fps => {
             const n = decimal(value) orelse return;
@@ -304,7 +305,7 @@ fn apply(cfg: *Config, id: u8, value: Text, preview: bool) void {
         .tool_arrow_pattern => if (cfg.stroke_choice >= 3) {
             cfg.stroke_choice += index(&patterns, value) orelse return;
         },
-        .tool_text_bold, .tool_text_italic, .tool_text_shadow => {
+        .tool_text_bold, .tool_text_italic, .tool_text_shadow, .tool_text_outline => {
             const bit = style_bit(key);
             if (eq(value, "on")) cfg.text_style |= bit else if (eq(value, "off")) cfg.text_style &= ~bit;
         },
@@ -317,7 +318,10 @@ fn digit(b: bool) Text {
 }
 
 fn render(cfg: *const Config, id: usize, buf: *[32]u8) ?Text {
-    if (id >= swatch) return std.fmt.bufPrint(buf, "{X:0>6}", .{cfg.palette[id - swatch]}) catch unreachable;
+    if (id >= swatch or id == @backingInt(Key.tool_text_outline_color)) {
+        const color = if (id >= swatch) cfg.palette[id - swatch] else cfg.text_outline_color;
+        return std.fmt.bufPrint(buf, "{X:0>6}", .{color}) catch unreachable;
+    }
     if (id >= bind) return cfg.editor_keys[id - bind].label(buf);
     if (id >= hk) {
         const value = cfg.hotkey_slice(id - hk);
@@ -359,7 +363,7 @@ fn render(cfg: *const Config, id: usize, buf: *[32]u8) ?Text {
         .tool_line_pattern => if (cfg.stroke_choice < 3) patterns[cfg.stroke_choice] else null,
         .tool_arrow_pattern => if (cfg.stroke_choice >= 3) patterns[cfg.stroke_choice % 3] else null,
         .tool_arrow_head => if (cfg.arrow_uniform()) "uniform" else "tapered",
-        .tool_text_bold, .tool_text_italic, .tool_text_shadow => if (cfg.text_style & style_bit(key) != 0) "on" else "off",
+        .tool_text_bold, .tool_text_italic, .tool_text_shadow, .tool_text_outline => if (cfg.text_style & style_bit(key) != 0) "on" else "off",
         else => unreachable,
     };
 }
@@ -381,6 +385,7 @@ const Lines = struct {
 
 const Section = struct {
     header: usize = 0,
+    preamble: usize = 0,
     start: usize = 0,
     end: usize,
     kind: enum { empty, unknown, preview, sniplite } = .empty,
@@ -389,11 +394,15 @@ const Section = struct {
         var s = Section{ .end = text.len };
         var lines = Lines{ .text = text };
         var inside = false;
+        var first = text.len;
         while (true) {
             const start = lines.pos;
             const line = lines.next() orelse break;
             if (line.len == 0 or line[0] == ';' or line[0] == '#') continue;
-            if (s.kind == .empty) s.kind = .unknown;
+            if (s.kind == .empty) {
+                first = start;
+                s.kind = .unknown;
+            }
             if (line[0] != '[') continue;
             const close = std.mem.indexOfScalar(u8, line, ']') orelse continue;
             if (inside) {
@@ -408,6 +417,9 @@ const Section = struct {
                 inside = true;
             } else if (s.kind == .unknown) s.end = @min(s.end, start);
         }
+        // Drop only the opening comment block of a sniplite file. Keep
+        // comments inside sections and any unrelated section before ours.
+        if (s.kind == .empty or s.header == first) s.preamble = first;
         return s;
     }
 };
@@ -530,7 +542,7 @@ pub fn merge(cfg: *const Config, baseline: ?*const Config, original: Text, buf: 
         entries.load(&disk, text[s.start..s.end], s.kind == .preview);
     }
     if (s.kind == .sniplite) {
-        var start: usize = 0;
+        var start = s.preamble;
         for (entries.order[0..entries.len]) |id| {
             const value = changed(cfg, old, id, &tmp) orelse continue;
             const raw = entries.values[id].?;
@@ -542,7 +554,7 @@ pub fn merge(cfg: *const Config, baseline: ?*const Config, original: Text, buf: 
         try out.add(text[start..s.end]);
     } else {
         // Import the numeric preview once. Only its known keys are replaced.
-        try out.add(text[0..if (s.kind == .preview) s.header else s.end]);
+        try out.add(text[s.preamble..if (s.kind == .preview) s.header else s.end]);
         if (out.len > prefix) try out.newline(eol);
         try out.add("[sniplite]");
         try out.add(eol);

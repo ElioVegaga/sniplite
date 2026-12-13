@@ -48,12 +48,16 @@ typedef struct {
     void *status_item;
     CFMachPortRef event_tap;
     CFRunLoopSourceRef event_tap_source;
-    dispatch_queue_t snap_queue;
+    dispatch_queue_t snap_queue, snap_ax_queue;
     CFArrayRef snap_windows;
     volatile int32_t snap_generation;
+    CGWindowID snap_window;
+    int32_t snap_display;
 } macos_context_t;
 
 /* Permission checks and embedded permissions helpers (macos_permissions.m). */
+void macos_permissions_init(void);
+bool macos_app_replaced(void);
 bool macos_has_screen_permission(macos_context_t *mac);
 bool macos_has_accessibility_permission(void);
 NSView *macos_permission_view(NSRect frame);

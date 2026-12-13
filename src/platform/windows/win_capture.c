@@ -413,7 +413,9 @@ bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *p
 static void release_bitmaps(win_display_slot_t *slot) {
     release_staging(slot);
     if (slot->screen_dib != NULL) DeleteObject(slot->screen_dib);
-    free(slot->back_pixels);
+    if (slot->editor_dib) DeleteObject(slot->editor_dib);
+    else free(slot->back_pixels);
+    slot->editor_dib = NULL;
     free(slot->hdr_pixels);
     slot->hdr_pixels = NULL;
     slot->screen_dib = NULL;
@@ -581,6 +583,11 @@ void win_capture_end(void *ctx) {
     trim_gpu();
 }
 
+static bool window_bounds(HWND hwnd, RECT *bounds) {
+    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, bounds, sizeof(*bounds))) ||
+           GetWindowRect(hwnd, bounds);
+}
+
 /* Take one front-to-back DWM snapshot for the lifetime of the frozen screenshot. */
 static BOOL CALLBACK snap_enum_proc(HWND hwnd, LPARAM lparam) {
     win_context_t *win = (win_context_t *)lparam;
@@ -591,11 +598,12 @@ static BOOL CALLBACK snap_enum_proc(HWND hwnd, LPARAM lparam) {
         return TRUE;
     }
 
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == GetCurrentProcessId()) {
-        return TRUE;
-    }
+    /* Keep the app's own pins and Preferences, but ignore capture overlays. */
+    for (int32_t i = 0; i < win->display_count; ++i)
+        if (hwnd == win->slots[i].overlay_hwnd) return TRUE;
+    WCHAR name[16];
+    if (GetClassNameW(hwnd, name, ARRAYSIZE(name)) &&
+        (!lstrcmpW(name, L"Progman") || !lstrcmpW(name, L"WorkerW"))) return TRUE;
 
     /* A transparent desktop mask may be first in z-order even though the
      * pointer belongs to the window underneath. Keep translucent windows. */
@@ -614,150 +622,256 @@ static BOOL CALLBACK snap_enum_proc(HWND hwnd, LPARAM lparam) {
     }
 
     RECT r;
-    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r)))) {
-        if (!GetWindowRect(hwnd, &r)) {
-            return TRUE;
-        }
-    }
-
-    if (!IsRectEmpty(&r)) {
+    if (window_bounds(hwnd, &r) && !IsRectEmpty(&r)) {
         win->snap_handles[win->snap_count] = hwnd;
         win->snap_windows[win->snap_count++] = r;
     }
     return TRUE;
 }
 
-/* Mouse motion uses only cached windows and native child bounds. UI Automation
- * runs after motion settles, with one worker and only the latest point pending. */
+/* The native chain is ready on the first frame. One worker follows the latest
+ * point, caching siblings as well as hits while the captured window is frozen. */
 #define SNAP_TIMER 0x534e
+#define SNAP_NODES 512
+
 typedef struct {
     HWND target;
     DWORD pid;
-    RECT monitor, bounds;
+    RECT bounds;
     POINT point;
+    LONG generation;
+} snap_request_t;
+
+typedef struct {
+    RECT rects[SNAP_NODES];
+    int count;
+} snap_elements_t;
+
+typedef struct {
     snip_rect_t rects[SNIP_MAX_SNAP_RECTS];
-    int32_t count, display;
+    int count;
+} snap_chain_t;
+
+static struct {
+    snap_request_t request;
+    snap_chain_t native;
+    snap_elements_t cached;
+    RECT monitor;
+    int32_t display;
     snip_snap_callback_t callback;
     void *user;
-    LONG generation;
-} snap_query_t;
+    bool armed, retried;
+} pending;
 
-static snap_query_t pending, running;
+/* The UI thread owns running except while phase is 1. The worker publishes
+ * only screen rectangles. A cancelled capture never leaves a callback on it. */
+static struct {
+    snap_request_t request;
+    snap_elements_t found;
+    bool expired;
+} running;
 static volatile LONG snap_generation, snap_phase;
 
 static void cancel_snap(win_context_t *win) {
-    InterlockedIncrement(&snap_generation);
-    if (win->daemon_hwnd) KillTimer(win->daemon_hwnd, SNAP_TIMER);
-    pending.callback = NULL;
+    pending.request.generation = InterlockedIncrement(&snap_generation);
+    if (pending.armed) KillTimer(win->daemon_hwnd, SNAP_TIMER);
+    pending.armed = false;
+    pending.request.target = NULL;
+    pending.cached.count = 0;
 }
 
-/* Keep the wheel chain ordered from the smallest visible child to the screen. */
-static void add_snap(snap_query_t *q, RECT r) {
-    if (q->count == SNIP_MAX_SNAP_RECTS || !PtInRect(&r, q->point)) return;
-    int x = q->monitor.left, y = q->monitor.top;
+static int64_t snap_area(snip_rect_t r) {
+    return (int64_t)(r.right - r.left) * (r.bottom - r.top);
+}
+
+/* Keep the smallest candidates and reserve the client, window and screen at
+ * the end of the chain even when many UI elements share a point. */
+static void add_snap(snap_chain_t *chain, RECT r) {
+    if (!PtInRect(&r, pending.request.point)) return;
+    int x = pending.monitor.left, y = pending.monitor.top;
     snip_rect_t local = {r.left - x, r.top - y, r.right - x, r.bottom - y};
-    int64_t area = (int64_t)(r.right - r.left) * (r.bottom - r.top);
+    int64_t area = snap_area(local);
     int i = 0;
-    while (i < q->count) {
-        snip_rect_t *p = &q->rects[i];
+    while (i < chain->count) {
+        snip_rect_t *p = &chain->rects[i];
         if (!memcmp(p, &local, sizeof(local))) return;
-        if ((int64_t)(p->right - p->left) * (p->bottom - p->top) > area) break;
+        if (snap_area(*p) > area) break;
         i++;
     }
-    memmove(q->rects + i + 1, q->rects + i, (size_t)(q->count - i) * sizeof(local));
-    q->rects[i] = local;
-    q->count++;
+    int end = chain->count;
+    if (end == SNIP_MAX_SNAP_RECTS) {
+        end -= 4;
+        if (i > end) return;
+    } else chain->count++;
+    memmove(chain->rects + i + 1, chain->rects + i, (size_t)(end - i) * sizeof(local));
+    chain->rects[i] = local;
 }
 
-/* Walk the captured window, not the full-screen overlay under the pointer. */
-static void snap_elements(snap_query_t *q) {
+static void show_snap(void) {
+    snap_chain_t chain = pending.native;
+    for (int i = 0; i < pending.cached.count; ++i) {
+        RECT r;
+        if (PtInRect(&pending.cached.rects[i], pending.request.point) &&
+            IntersectRect(&r, &pending.cached.rects[i], &pending.monitor))
+            add_snap(&chain, r);
+    }
+    pending.callback(pending.display, chain.rects, chain.count, pending.user);
+}
+
+typedef struct {
+    IUIAutomationCondition *all;
+    IUIAutomationCacheRequest *cache;
+    IUIAutomationElement *branches[SNAP_NODES];
+    ULONGLONG deadline;
+    int visited, count;
+} snap_search_t;
+
+static bool search_more(const snap_search_t *s) {
+    return s->visited < SNAP_NODES && GetTickCount64() < s->deadline &&
+           InterlockedCompareExchange(&snap_generation, 0, 0) == running.request.generation;
+}
+
+/* UIA has structural nodes with no bounds and multiple overlapping branches.
+ * Get each level in one call, then follow every possible branch under the point. */
+static void search_children(snap_search_t *s, IUIAutomationElement *parent, int depth) {
+    if (depth >= 32 || !search_more(s)) return;
+    IUIAutomationElementArray *list = NULL;
+    if (FAILED(IUIAutomationElement_FindAllBuildCache(parent, TreeScope_Children, s->all, s->cache, &list)) ||
+        !list) return;
+    int n = 0;
+    IUIAutomationElementArray_get_Length(list, &n);
+    int first = s->count;
+    for (int i = 0; i < n && search_more(s); ++i) {
+        s->visited++;
+        IUIAutomationElement *el = NULL;
+        if (FAILED(IUIAutomationElementArray_GetElement(list, i, &el)) || !el) continue;
+        RECT bounds = {0}, r;
+        BOOL off = FALSE, control = FALSE;
+        CONTROLTYPEID type = 0;
+        IUIAutomationElement_get_CachedIsOffscreen(el, &off);
+        IUIAutomationElement_get_CachedBoundingRectangle(el, &bounds);
+        if (!off && IntersectRect(&r, &running.request.bounds, &bounds)) {
+            if (SUCCEEDED(IUIAutomationElement_get_CachedIsControlElement(el, &control)) && control &&
+                SUCCEEDED(IUIAutomationElement_get_CachedControlType(el, &type)) &&
+                type != UIA_TextControlTypeId && type != UIA_ToolTipControlTypeId && type != UIA_SeparatorControlTypeId)
+                running.found.rects[running.found.count++] = r;
+        }
+        /* Every branch consumes a visit. Gather siblings before descending
+         * so a slow subtree cannot hide the rest of this level. */
+        if (!off && (IsRectEmpty(&bounds) || PtInRect(&bounds, running.request.point)))
+            s->branches[s->count++] = el;
+        else IUIAutomationElement_Release(el);
+    }
+    IUIAutomationElementArray_Release(list);
+    for (int i = first; i < s->count; ++i) {
+        search_children(s, s->branches[i], depth + 1);
+        IUIAutomationElement_Release(s->branches[i]);
+    }
+    s->count = first;
+}
+
+static bool target_unchanged(const snap_request_t *q) {
+    DWORD pid = 0;
+    RECT r;
+    return GetWindowThreadProcessId(q->target, &pid) && pid == q->pid &&
+           window_bounds(q->target, &r) && EqualRect(&r, &q->bounds);
+}
+
+/* The overlay wins a desktop hit test. Start at the captured top-level window,
+ * including providers which expose controls outside the native child HWND. */
+static void snap_elements(void) {
     static const GUID cls = {0xe22ad333, 0xb25f, 0x460c, {0x83,0xd0,0x05,0x81,0x10,0x73,0x95,0xc9}};
     static const GUID iid = {0x34723aff, 0x0c9d, 0x49d0, {0x98,0x96,0x7a,0xb5,0x2d,0xf8,0xcd,0x8a}};
+    static const PROPERTYID properties[] = {UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+                                            UIA_IsControlElementPropertyId, UIA_ControlTypePropertyId};
     IUIAutomation2 *uia = NULL;
-    IUIAutomationCondition *all = NULL;
-    IUIAutomationCacheRequest *cache = NULL;
-    IUIAutomationElement *parent = NULL;
-    DWORD pid = 0;
-    if (!GetWindowThreadProcessId(q->target, &pid) || pid != q->pid) return;
-    if (FAILED(CoCreateInstance(&cls, NULL, CLSCTX_INPROC_SERVER, &iid, (void **)&uia))) return;
+    IUIAutomationElement *root = NULL;
+    snap_search_t s = {0};
+    if (!target_unchanged(&running.request) ||
+        FAILED(CoCreateInstance(&cls, NULL, CLSCTX_INPROC_SERVER, &iid, (void **)&uia))) return;
     if (FAILED(IUIAutomation2_put_ConnectionTimeout(uia, 200)) ||
         FAILED(IUIAutomation2_put_TransactionTimeout(uia, 200)) ||
-        FAILED(IUIAutomation2_CreateTrueCondition(uia, &all)) ||
-        FAILED(IUIAutomation2_CreateCacheRequest(uia, &cache)) ||
-        FAILED(IUIAutomationCacheRequest_AddProperty(cache, UIA_BoundingRectanglePropertyId)) ||
-        FAILED(IUIAutomationCacheRequest_AddProperty(cache, UIA_IsOffscreenPropertyId)) ||
-        FAILED(IUIAutomation2_ElementFromHandle(uia, q->target, &parent))) goto done;
-
-    ULONGLONG end = GetTickCount64() + 150;
-    int budget = 512;
-    for (int depth = 0; parent && depth < 16 && budget > 0 && GetTickCount64() < end; depth++) {
-        if (InterlockedCompareExchange(&snap_generation, 0, 0) != q->generation) break;
-        IUIAutomationElementArray *list = NULL;
-        if (FAILED(IUIAutomationElement_FindAllBuildCache(parent, TreeScope_Children, all, cache, &list)) || !list) break;
-        IUIAutomationElement_Release(parent);
-        parent = NULL;
-        int n = 0;
-        IUIAutomationElementArray_get_Length(list, &n);
-        int64_t best = INT64_MAX;
-        for (int i = 0; i < n && budget > 0; i++, budget--) {
-            IUIAutomationElement *el = NULL;
-            if (FAILED(IUIAutomationElementArray_GetElement(list, i, &el)) || !el) continue;
-            RECT bounds, r;
-            BOOL off = FALSE;
-            IUIAutomationElement_get_CachedIsOffscreen(el, &off);
-            if (!off && SUCCEEDED(IUIAutomationElement_get_CachedBoundingRectangle(el, &bounds)) &&
-                IntersectRect(&r, &q->bounds, &bounds) && PtInRect(&r, q->point) &&
-                r.right - r.left >= 8 && r.bottom - r.top >= 8) {
-                add_snap(q, r);
-                int64_t area = (int64_t)(r.right - r.left) * (r.bottom - r.top);
-                if (area < best) {
-                    best = area;
-                    if (parent) IUIAutomationElement_Release(parent);
-                    parent = el;
-                    continue;
-                }
-            }
-            IUIAutomationElement_Release(el);
-        }
-        IUIAutomationElementArray_Release(list);
-    }
+        FAILED(IUIAutomation2_CreateTrueCondition(uia, &s.all)) ||
+        FAILED(IUIAutomation2_CreateCacheRequest(uia, &s.cache))) goto done;
+    for (size_t i = 0; i < ARRAYSIZE(properties); ++i)
+        if (FAILED(IUIAutomationCacheRequest_AddProperty(s.cache, properties[i]))) goto done;
+    s.deadline = GetTickCount64() + 150;
+    if (SUCCEEDED(IUIAutomation2_ElementFromHandle(uia, running.request.target, &root)) && root)
+        search_children(&s, root, 0);
+    running.expired = GetTickCount64() >= s.deadline;
 done:
-    if (parent) IUIAutomationElement_Release(parent);
-    if (cache) IUIAutomationCacheRequest_Release(cache);
-    if (all) IUIAutomationCondition_Release(all);
+    if (root) IUIAutomationElement_Release(root);
+    if (s.cache) IUIAutomationCacheRequest_Release(s.cache);
+    if (s.all) IUIAutomationCondition_Release(s.all);
     IUIAutomation2_Release(uia);
 }
 
 static void CALLBACK query_elements(PTP_CALLBACK_INSTANCE instance, void *ctx) {
     (void)instance;
     (void)ctx;
+    running.found.count = 0;
+    running.expired = false;
     if (SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) {
-        snap_elements(&running);
+        snap_elements();
         CoUninitialize();
     }
+    if (!target_unchanged(&running.request)) running.found.count = 0;
     InterlockedExchange(&snap_phase, 2);
 }
 
 static void CALLBACK snap_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
     (void)msg;
     (void)time;
-    if (!pending.callback) return;
+    if (!pending.armed) return;
     LONG phase = InterlockedCompareExchange(&snap_phase, 0, 2);
     if (phase == 1) return;
-    if (phase == 2 && pending.generation == running.generation) {
-        KillTimer(hwnd, id);
-        pending.callback = NULL;
-        if (running.count > pending.count) {
-            running.callback(running.display, running.rects, running.count, running.user);
+    bool changed = false;
+    if (phase == 2 && pending.request.generation == running.request.generation) {
+        size_t bytes = (size_t)running.found.count * sizeof(RECT);
+        if (pending.cached.count != running.found.count || memcmp(pending.cached.rects, running.found.rects, bytes)) {
+            pending.cached.count = running.found.count;
+            memcpy(pending.cached.rects, running.found.rects, bytes);
+            changed = true;
         }
-        return;
+        if (pending.request.point.x == running.request.point.x && pending.request.point.y == running.request.point.y) {
+            /* A cold provider can spend its whole budget creating the tree.
+             * Retry once at rest, never poll an unresponsive window forever. */
+            if (running.expired && !pending.retried) pending.retried = true;
+            else {
+                KillTimer(hwnd, id);
+                pending.armed = false;
+            }
+        }
     }
-    running = pending;
-    InterlockedExchange(&snap_phase, 1);
-    if (!TrySubmitThreadpoolCallback(query_elements, NULL, NULL)) {
-        InterlockedExchange(&snap_phase, 0);
-        KillTimer(hwnd, id);
-        pending.callback = NULL;
+    if (pending.armed) {
+        running.request = pending.request;
+        InterlockedExchange(&snap_phase, 1);
+        if (!TrySubmitThreadpoolCallback(query_elements, NULL, NULL)) {
+            InterlockedExchange(&snap_phase, 0);
+            KillTimer(hwnd, id);
+            pending.armed = false;
+        }
+    }
+    if (changed) show_snap();
+}
+
+/* Clip each child to its parent's client, including mirrored windows. */
+static void native_controls(HWND parent, RECT clip) {
+    for (int depth = 0; depth < 16; depth++) {
+        RECT client, bounds;
+        if (!GetClientRect(parent, &client)) break;
+        SetLastError(0);
+        if (!MapWindowPoints(parent, NULL, (POINT *)&client, 2) && GetLastError()) break;
+        if (!IntersectRect(&clip, &clip, &client) || !PtInRect(&clip, pending.request.point)) break;
+        if (!depth) add_snap(&pending.native, clip);
+        POINT local = pending.request.point;
+        SetLastError(0);
+        if (!MapWindowPoints(NULL, parent, &local, 1) && GetLastError()) break;
+        HWND child = ChildWindowFromPointEx(parent, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+        if (!child || child == parent || !GetWindowRect(child, &bounds) ||
+            !IntersectRect(&clip, &clip, &bounds) || !PtInRect(&clip, pending.request.point)) break;
+        add_snap(&pending.native, clip);
+        parent = child;
     }
 }
 
@@ -774,40 +888,40 @@ void win_snap_query_async(void *ctx,
     }
     RECT m = win->slots[display_index].monitor_rect;
     POINT pt = {m.left + point.x, m.top + point.y};
-    snap_query_t *q = &pending;
-    q->generation = InterlockedIncrement(&snap_generation);
-    q->monitor = m;
+    snap_request_t *q = &pending.request;
+    bool moved = q->point.x != pt.x || q->point.y != pt.y;
     q->point = pt;
-    q->count = 0;
-    q->callback = NULL;
-    add_snap(q, m);
+    pending.monitor = m;
+    pending.display = display_index;
+    pending.callback = callback;
+    pending.user = user_data;
+    pending.native.count = 0;
+    add_snap(&pending.native, m);
+    HWND target = NULL;
     for (int i = 0; i < win->snap_count; i++) {
         RECT r;
         if (!PtInRect(&win->snap_windows[i], pt) || !IntersectRect(&r, &m, &win->snap_windows[i])) continue;
-        add_snap(q, r);
+        add_snap(&pending.native, r);
         if (win->snap_mode == 1) break;
-        HWND parent = win->snap_handles[i];
-        for (int depth = 0; depth < 16; depth++) {
-            POINT local = pt;
-            if (!ScreenToClient(parent, &local)) break;
-            HWND child = ChildWindowFromPointEx(parent, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
-            RECT bounds, clipped;
-            if (!child || child == parent || !GetWindowRect(child, &bounds) ||
-                !IntersectRect(&clipped, &r, &bounds) || !PtInRect(&clipped, pt)) break;
-            add_snap(q, clipped);
-            parent = child;
-            r = clipped;
-        }
-        if (win->snap_mode == 2 && win->daemon_hwnd && GetWindowThreadProcessId(parent, &q->pid)) {
-            q->bounds = r;
-            q->target = parent;
-            q->display = display_index;
-            q->callback = callback;
-            q->user = user_data;
-            SetTimer(win->daemon_hwnd, SNAP_TIMER, 45, snap_timer);
+        HWND hwnd = win->snap_handles[i];
+        native_controls(hwnd, r);
+        if (win->snap_mode == 2 && win->daemon_hwnd && GetWindowThreadProcessId(hwnd, &q->pid) &&
+            q->pid != GetCurrentProcessId()) {
+            target = hwnd;
+            q->bounds = win->snap_windows[i];
         }
         break;
     }
-    if (!q->callback && win->daemon_hwnd) KillTimer(win->daemon_hwnd, SNAP_TIMER);
-    callback(display_index, q->rects, q->count, user_data);
+    /* Invalidate only on a different window. Restarting the timer for every
+     * pixel of motion would prevent any result until the mouse stopped. */
+    if (q->target != target) {
+        cancel_snap(win);
+        q->target = target;
+        moved = true;
+    }
+    if (target && moved) {
+        pending.retried = false;
+        if (!pending.armed) pending.armed = SetTimer(win->daemon_hwnd, SNAP_TIMER, 24, snap_timer) != 0;
+    }
+    show_snap();
 }

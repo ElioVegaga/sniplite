@@ -47,6 +47,7 @@ pub const LineStyle = enum(u8) {
 pub const TEXT_BOLD: u8 = 1 << 0;
 pub const TEXT_ITALIC: u8 = 1 << 1;
 pub const TEXT_SHADOW: u8 = 1 << 2;
+pub const TEXT_OUTLINE: u8 = 1 << 3;
 
 pub const DEFAULT_PALETTE = [types.PALETTE_SIZE]u32{
     0xE53935, // Red
@@ -162,31 +163,36 @@ pub const Annotation = struct {
         return .{ .left = self.start.x, .top = self.start.y, .right = self.end.x, .bottom = self.end.y };
     }
 
+    // Measure the prefix in the same face, weight and scale as the annotation.
+    pub fn text_x(self: *const Annotation, platform: *const types.Platform, scale: f32, offset: usize) i32 {
+        if (offset == 0) return self.start.x;
+        if (offset >= self.text_utf8.items.len) return self.end.x;
+        const measure = platform.text_measure orelse return self.start.x;
+        const font = self.text_font(scale);
+        return self.start.x + measure(platform.context, &font, self.text_utf8.items.ptr, offset).width;
+    }
+
+    // Keep freehand bounds as points arrive. Hovering outside a long stroke
+    // can then skip all its segments, even with no drawing tool selected.
+    pub fn append_point(self: *Annotation, allocator: std.mem.Allocator, p: Point) void {
+        self.stroke_points.appendSlice(allocator, &.{ @floatFromInt(p.x), @floatFromInt(p.y) }) catch return;
+        self.start.x = @min(self.start.x, p.x);
+        self.start.y = @min(self.start.y, p.y);
+        self.end.x = @max(self.end.x, p.x);
+        self.end.y = @max(self.end.y, p.y);
+    }
+
     // Compute the tight pixel bounding box used for hit-testing and selection outline.
     pub fn bounds(self: *const Annotation, scale: f32) Rect {
         const sw = self.effective_stroke_px(scale);
         const pad: i32 = @intFromFloat(@ceil(sw * 1.5) + 4.0);
 
         switch (self.tool) {
+            // Tapered wings extend farther than the shaft on heavy arrows.
+            .arrow => return Rect.from_corners(self.start, self.end).inflate(pad + @as(i32, @intFromFloat(@ceil(sw)))),
             .pen, .marker => {
                 if (self.stroke_points.items.len < 2) return .{};
-                var min_x = self.stroke_points.items[0];
-                var max_x = min_x;
-                var min_y = self.stroke_points.items[1];
-                var max_y = min_y;
-                var i: usize = 2;
-                while (i + 1 < self.stroke_points.items.len) : (i += 2) {
-                    min_x = @min(min_x, self.stroke_points.items[i]);
-                    max_x = @max(max_x, self.stroke_points.items[i]);
-                    min_y = @min(min_y, self.stroke_points.items[i + 1]);
-                    max_y = @max(max_y, self.stroke_points.items[i + 1]);
-                }
-                return .{
-                    .left = @as(i32, @intFromFloat(@floor(min_x))) - pad,
-                    .top = @as(i32, @intFromFloat(@floor(min_y))) - pad,
-                    .right = @as(i32, @intFromFloat(@ceil(max_x))) + pad,
-                    .bottom = @as(i32, @intFromFloat(@ceil(max_y))) + pad,
-                };
+                return Rect.from_corners(self.start, self.end).inflate(pad);
             },
             .number => {
                 const rad: i32 = @intFromFloat(@ceil(sw) + 2.0);
@@ -341,10 +347,12 @@ pub const Annotation = struct {
         switch (self.tool) {
             .rect => {
                 const r = Rect.from_corners(self.start, self.end);
-                // Both sides include the pixel exactly tol away from the stroke.
-                // An odd-width box otherwise has a single dead pixel at its center.
+                // The border is painted inwards. Keep the inclusive tolerance
+                // on thin outlines and cover the entire border on thick ones.
+                const width: i32 = @intFromFloat(@round(self.effective_stroke_px(scale)));
+                const inset = @max(tol_i + 1, width);
                 return r.inflate(tol_i).contains(px, py) and
-                    (self.fill_style != .outline or !r.inflate(-tol_i - 1).contains(px, py));
+                    (self.fill_style != .outline or !r.inflate(-inset).contains(px, py));
             },
             .mosaic, .spot, .lens, .star => {
                 return Rect.from_corners(self.start, self.end).inflate(tol_i).contains(px, py);
@@ -356,13 +364,34 @@ pub const Annotation = struct {
                 if (rx < 1.0 or ry < 1.0) return false;
                 const cx = @as(f32, @floatFromInt(r.left)) + rx;
                 const cy = @as(f32, @floatFromInt(r.top)) + ry;
-                const nx = (pxf - cx) / rx;
-                const ny = (pyf - cy) / ry;
-                const radial = @sqrt(nx * nx + ny * ny);
-                if (self.fill_style != .outline) return radial <= 1.05;
-                return @abs(radial - 1.0) * @min(rx, ry) <= tol;
+                // Match draw_ellipse's distance at the center of this pixel.
+                const dx = pxf + 0.5 - cx;
+                const dy = pyf + 0.5 - cy;
+                const ix = 1 / (rx * rx);
+                const iy = 1 / (ry * ry);
+                const f = dx * dx * ix + dy * dy * iy - 1;
+                if (self.fill_style == .solid) return f <= 1.05 * 1.05 - 1;
+                if (f <= 0 and (self.fill_style == .bordered or @min(rx, ry) <= tol)) return true;
+                const half = @max(0.5, self.effective_stroke_px(scale) * 0.5);
+                const pad: i32 = @intFromFloat(@ceil(@max(tol, half + 1.5)));
+                if (!r.inflate(pad).contains(px, py)) return false;
+                const gx = 2 * dx * ix;
+                const gy = 2 * dy * iy;
+                return @abs(f) <= @max(tol, half + 0.5) * @sqrt(gx * gx + gy * gy);
             },
-            .line, .arrow => {
+            .arrow => {
+                const dx: f32 = @floatFromInt(self.end.x - self.start.x);
+                const dy: f32 = @floatFromInt(self.end.y - self.start.y);
+                const len = @sqrt(dx * dx + dy * dy);
+                if (len < 1) return false;
+                const shape = draw.ArrowShape.init(len, self.effective_stroke_px(scale), self.uniform_arrow, @backingInt(self.line_style));
+                const rx = pxf + 0.5 - @as(f32, @floatFromInt(self.start.x));
+                const ry = pyf + 0.5 - @as(f32, @floatFromInt(self.start.y));
+                const along = (dx * rx + dy * ry) / len;
+                const side = @abs(dx * ry - dy * rx) / len;
+                return side <= shape.pad + tol and shape.coverage_px(along, side) >= -tol;
+            },
+            .line => {
                 const d2 = draw.point_to_segment_dist_sq(
                     pxf,
                     pyf,
@@ -371,13 +400,19 @@ pub const Annotation = struct {
                     @floatFromInt(self.end.x),
                     @floatFromInt(self.end.y),
                 );
-                return d2 <= tol * tol;
+                const reach = tol + self.effective_stroke_px(scale) * 0.5;
+                return d2 <= reach * reach;
             },
             .pen, .marker => {
                 const pts = self.stroke_points.items;
                 if (pts.len < 2) return false;
                 const thresh = tol + self.effective_stroke_px(scale) * 0.6;
                 const thresh2 = thresh * thresh;
+                if (pts.len == 2) {
+                    const dx = pxf - pts[0];
+                    const dy = pyf - pts[1];
+                    return dx * dx + dy * dy <= thresh2;
+                }
                 var i: usize = 0;
                 while (i + 3 < pts.len) : (i += 2) {
                     const ax = pts[i];
@@ -417,6 +452,24 @@ pub const Annotation = struct {
         scale: f32,
         platform: ?*const types.Platform,
     ) void {
+        // Wide strokes still use the bounded scanline buffer. Split the
+        // destination clip, never the source path or the layer's opacity.
+        if (dst.clip.width() > draw.MAX_SCAN_WIDTH) switch (self.tool) {
+            .pen, .marker, .line, .ellipse, .star => {
+                var tile = dst.*;
+                while (tile.clip.left < dst.clip.right) {
+                    tile.clip.right = @min(dst.clip.right, tile.clip.left + draw.MAX_SCAN_WIDTH);
+                    self.render_clipped(&tile, src_bg, scale, platform);
+                    tile.clip.left = tile.clip.right;
+                }
+                return;
+            },
+            else => {},
+        };
+        self.render_clipped(dst, src_bg, scale, platform);
+    }
+
+    fn render_clipped(self: *const Annotation, dst: *const draw.Surface, src_bg: ?*const draw.Surface, scale: f32, platform: ?*const types.Platform) void {
         const sw = self.effective_stroke_px(scale);
         const stroke_col = if (self.fill_style == .bordered) self.stroke_color_rgb else self.color_rgb;
 
@@ -513,11 +566,12 @@ pub const Annotation = struct {
                 const font = self.text_font(scale);
                 const box = self.text_box();
                 const size = types.Size{ .width = box.width(), .height = box.height() };
-                if (self.text_style & TEXT_SHADOW != 0) {
-                    const off: i32 = @max(@as(i32, @intFromFloat(@round(1.5 * scale))), 1);
-                    render_styled_text(dst, platform, self.start.x + off, self.start.y + off, &font, size, self.text_utf8.items, 0x000000, 170, false);
-                }
-                render_styled_text(dst, platform, self.start.x, self.start.y, &font, size, self.text_utf8.items, self.color_rgb, self.alpha, false);
+                const effects = TextEffects{
+                    .shadow = if (self.text_style & TEXT_SHADOW != 0) @max(@as(i32, @intFromFloat(@round(1.5 * scale))), 1) else 0,
+                    .radius = if (self.text_style & TEXT_OUTLINE != 0) std.math.clamp(@as(i32, @intFromFloat(@round(font.pixel_size / 18))), 1, 6) else 0,
+                    .color = self.stroke_color_rgb,
+                };
+                render_styled_text(dst, platform, self.start.x, self.start.y, &font, size, self.text_utf8.items, self.color_rgb, self.alpha, false, effects);
             },
             .spot, .none => {},
         }
@@ -564,8 +618,10 @@ pub fn render_native_text(
     centered: bool,
 ) void {
     const font = types.Font{ .pixel_size = pixel_size, .bold = bold };
-    render_styled_text(dst, platform_opt, x, y, &font, .{}, text, color_rgb, alpha, centered);
+    render_styled_text(dst, platform_opt, x, y, &font, .{}, text, color_rgb, alpha, centered, .{});
 }
+
+const TextEffects = struct { shadow: i32 = 0, radius: i32 = 0, color: u32 = 0 };
 
 pub fn render_styled_text(
     dst: *const draw.Surface,
@@ -578,6 +634,7 @@ pub fn render_styled_text(
     color_rgb: u32,
     alpha: u8,
     centered: bool,
+    effects: TextEffects,
 ) void {
     const plat = platform_opt orelse return;
     const measure_fn = plat.text_measure orelse return;
@@ -587,8 +644,8 @@ pub fn render_styled_text(
     const sz = if (measured.width > 0 and measured.height > 0) measured else measure_fn(plat.context, font, text.ptr, text.len);
     if (sz.width <= 0 or sz.height <= 0) return;
 
-    const w_u: usize = @intCast(@min(sz.width, @max(1, if (centered) dst.clip.width() else dst.clip.right - x)));
-    const h_u: usize = @intCast(@min(sz.height, @max(1, if (centered) dst.clip.height() else dst.clip.bottom - y)));
+    const w_u: usize = @intCast(@min(sz.width, @max(1, if (centered) dst.clip.width() else dst.clip.right - x + effects.radius)));
+    const h_u: usize = @intCast(@min(sz.height, @max(1, if (centered) dst.clip.height() else dst.clip.bottom - y + effects.radius)));
     if (w_u > 32768 or h_u > 4096) return;
     var local: [128 * 64]u8 = undefined;
     const count = w_u * h_u;
@@ -599,7 +656,14 @@ pub fn render_styled_text(
     raster_fn(plat.context, font, text.ptr, text.len, mask.ptr, @intCast(w_u), @intCast(h_u), @intCast(w_u));
     const draw_x = if (centered) x - @divTrunc(@as(i32, @intCast(w_u)), 2) else x;
     const draw_y = if (centered) y - @divTrunc(@as(i32, @intCast(h_u)), 2) else y;
-    draw.draw_alpha_mask(dst, draw_x, draw_y, mask.ptr, @intCast(w_u), @intCast(h_u), @intCast(w_u), color_rgb, alpha);
+    const width: i32 = @intCast(w_u);
+    const height: i32 = @intCast(h_u);
+    if (effects.shadow > 0) {
+        const offset = effects.shadow + effects.radius;
+        draw.draw_alpha_mask(dst, draw_x + offset, draw_y + offset, mask.ptr, width, height, width, 0, 170);
+    }
+    if (effects.radius > 0) draw.draw_text_outline(dst, draw_x, draw_y, mask.ptr, width, height, effects.radius, effects.color, alpha);
+    draw.draw_alpha_mask(dst, draw_x, draw_y, mask.ptr, width, height, width, color_rgb, alpha);
 }
 
 // Operation types recorded on the full undo/redo history stack.
@@ -691,10 +755,22 @@ pub const AnnotationList = struct {
         if (idx == target) return idx;
         try self.undo_ops.ensureUnusedCapacity(allocator, 1);
         self.clear_redo(allocator);
-        const item = self.items.orderedRemove(idx);
-        self.items.insertAssumeCapacity(target, item);
+        self.move_layer(idx, target);
         self.undo_ops.appendAssumeCapacity(.{ .kind = .reorder, .index = idx, .target_index = target });
         return target;
+    }
+
+    // Keep the list length stable. Only the layers between the two positions
+    // need to shift, including when undo restores a layer to the middle.
+    fn move_layer(self: *AnnotationList, from: usize, to: usize) void {
+        const items = self.items.items;
+        const moved = items[from];
+        if (from < to) {
+            @memmove(items[from..to], items[from + 1 .. to + 1]);
+        } else {
+            @memmove(items[to + 1 .. from + 1], items[to..from]);
+        }
+        items[to] = moved;
     }
 
     pub fn can_undo(self: *const AnnotationList) bool {
@@ -727,10 +803,7 @@ pub const AnnotationList = struct {
                 } else op.snapshot = self.items.orderedRemove(op.index);
             },
             .edit => std.mem.swap(Annotation, &op.snapshot.?, &self.items.items[op.index]),
-            .reorder => {
-                const item = self.items.orderedRemove(if (reverse) op.target_index else op.index);
-                self.items.insertAssumeCapacity(if (reverse) op.index else op.target_index, item);
-            },
+            .reorder => if (reverse) self.move_layer(op.target_index, op.index) else self.move_layer(op.index, op.target_index),
         }
         dst.appendAssumeCapacity(op);
         return true;
@@ -763,7 +836,6 @@ pub const AnnotationList = struct {
                 bounds.right = selection.right;
                 bounds.bottom = @max(bounds.bottom, a.start.y + @as(i32, @intFromFloat(@ceil(a.effective_stroke_px(scale) * 2))));
             }
-            if (a.tool == .arrow) bounds = bounds.inflate(@intFromFloat(@ceil(a.effective_stroke_px(scale))));
             area = area.unite(bounds.inflate(extra));
         }
         if (area.is_empty()) return .{};
@@ -783,18 +855,37 @@ pub const AnnotationList = struct {
             if (i >= self.items.items.len) return null;
             return if (self.items.items[i].hit_test(px, py, scale)) i else null;
         }
+        var spot: ?usize = null;
         var idx = self.items.items.len;
         while (idx > 0) {
             idx -= 1;
             const a = &self.items.items[idx];
             if (tool != .none and a.tool != tool) continue;
             if (a.tool == .lens and a.lens(area).display.contains(px, py)) return idx;
-            if (a.hit_test(px, py, scale)) {
-                return idx;
-            }
+            if (!a.hit_test(px, py, scale)) continue;
+            // A spotlight is transparent inside. Leave the annotations there editable.
+            if (a.tool == .spot and Rect.from_corners(a.start, a.end).inflate(-4).contains(px, py)) {
+                if (spot == null) spot = idx;
+            } else return idx;
         }
-        return null;
+        return spot;
     }
+
+    const Spotlights = struct {
+        items: []const Annotation,
+        live: ?*const Annotation,
+
+        pub fn next(self: *Spotlights) ?Rect {
+            while (self.items.len > 0) {
+                const a = &self.items[0];
+                self.items = self.items[1..];
+                if (a.tool == .spot) return Rect.from_corners(a.start, a.end);
+            }
+            const live = self.live orelse return null;
+            self.live = null;
+            return if (live.tool == .spot) Rect.from_corners(live.start, live.end) else null;
+        }
+    };
 
     // Render all annotations (applying spotlight holes first if any exist) onto dst.
     pub fn render_all(
@@ -805,24 +896,9 @@ pub const AnnotationList = struct {
         scale: f32,
         platform: ?*const types.Platform,
     ) void {
-        // Collect spotlight rectangles first so all spotlights dim together in one pass.
-        var spot_holes: [32]Rect = undefined;
-        var spot_count: usize = 0;
-        for (self.items.items) |*anno| {
-            if (anno.tool == .spot and spot_count < spot_holes.len) {
-                spot_holes[spot_count] = Rect.from_corners(anno.start, anno.end);
-                spot_count += 1;
-            }
-        }
-        if (live_anno) |live| {
-            if (live.tool == .spot and spot_count < spot_holes.len) {
-                spot_holes[spot_count] = Rect.from_corners(live.start, live.end);
-                spot_count += 1;
-            }
-        }
-        if (spot_count > 0) {
-            draw.draw_spotlight(dst, spot_holes[0..spot_count]);
-        }
+        const holes = Spotlights{ .items = self.items.items, .live = live_anno };
+        var scan = holes;
+        if (scan.next() != null) draw.draw_spotlight(dst, holes);
 
         for (self.items.items) |*anno| {
             if (anno.tool != .spot) {

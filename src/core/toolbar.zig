@@ -113,6 +113,7 @@ pub const PropActionId = enum(u8) {
     text_bold,
     text_italic,
     text_shadow,
+    text_outline,
     bring_front,
     send_back,
     color_sampler,
@@ -195,6 +196,7 @@ pub const Hover = struct {
                 .text_bold => l.tr(.bold),
                 .text_italic => l.tr(.italic),
                 .text_shadow => l.tr(.text_shadow),
+                .text_outline => l.tr(.text_outline),
                 .bring_front => l.tr(.bring_to_front),
                 .send_back => l.tr(.send_to_back),
                 .color_sampler => l.tr(.pick_for_selected_swatch_esc),
@@ -515,6 +517,7 @@ pub const ToolbarLayout = struct {
                 row.action(.text_bold, 1);
                 row.action(.text_italic, 1);
                 row.action(.text_shadow, 1);
+                row.action(.text_outline, 1);
                 row.separate();
             }
         }
@@ -825,6 +828,14 @@ fn style_icon(s: *const draw.Surface, r: Rect, id: PropActionId, shape: ToolKind
             draw.draw_line(s, cx - side * 0.30, b, cx + side * 0.08, b, width, ink, 255);
             draw.draw_line(s, cx + side * 0.11, t, cx - side * 0.11, b, width, ink, 255);
         },
+        .text_outline => {
+            const a = [_]f32{ x + side * 0.12, y + side * 0.87, cx, y + side * 0.10, x + side * 0.88, y + side * 0.87 };
+            for ([_]u32{ ink, bg }, 0..) |color, i| {
+                const pen = if (i == 0) width * 2 else width * 0.83;
+                draw.draw_polyline(s, &a, pen, color, 255, false);
+                draw.draw_line(s, x + side * 0.24, y + side * 0.62, x + side * 0.76, y + side * 0.62, pen, color, 255);
+            }
+        },
         .text_shadow => {
             for ([_]u8{ 95, 255 }) |alpha| {
                 const off = if (alpha == 255) 0 else @max(1.6, side * 0.14);
@@ -896,6 +907,7 @@ pub fn render_propbar(pixels: []u32, b: *const ToolbarLayout, state: PropBarStat
             .text_bold => state.text_style & annotation.TEXT_BOLD != 0,
             .text_italic => state.text_style & annotation.TEXT_ITALIC != 0,
             .text_shadow => state.text_style & annotation.TEXT_SHADOW != 0,
+            .text_outline => state.text_style & annotation.TEXT_OUTLINE != 0,
             .random_mosaic => state.random_mosaic,
             .color_sampler => state.sampling_color,
             else => false,
@@ -961,6 +973,7 @@ pub fn render_tooltip(
         pal.tip_ink,
         255,
         true,
+        .{},
     );
 }
 
@@ -1286,7 +1299,7 @@ pub const RecordBar = extern struct {
             font.pixel_size *= float(width) / float(size.width);
             size = measure(platform.context, &font, text.ptr, text.len);
         }
-        annotation.render_styled_text(s, platform, x, cy - @divTrunc(size.height, 2), &font, size, text, ink, 255, false);
+        annotation.render_styled_text(s, platform, x, cy - @divTrunc(size.height, 2), &font, size, text, ink, 255, false, .{});
         return x + size.width;
     }
 
@@ -1364,7 +1377,7 @@ pub const RecordBar = extern struct {
         for (sep[0..n]) |sx| draw.fill_rect(&s, box(sx, px(10, scale), 1, px(18, scale)), pal.sep);
         b.status(&s, platform, scale, @divTrunc(h, 2), fmt, l, pal);
         var buf: [256]u8 = undefined;
-        if (@import("builtin").os.tag == .windows and b.missing_audio != 0) {
+        if (b.missing_audio != 0) {
             const pattern = l.tr(if (b.audio_lost) .rec_aud_lost else .rec_aud_missing);
             var parts = std.mem.splitSequence(u8, pattern, "%s");
             const msg = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}", .{ parts.next().?, audio_label(l, b.missing_audio), parts.next() orelse "", audio_label(l, b.audio), parts.rest() }) catch "";

@@ -119,6 +119,9 @@ pub const DisplayList = extern struct {
     displays: [MAX_DISPLAYS]Display = @splat(.{}),
     cursor: Point = .{},
     has_cursor: bool = false,
+    // Unscaled BGRA for a zoomed pin, valid until capture_end.
+    pin_pixels: ?[*]const u32 = null,
+    pin_size: Size = .{},
 };
 
 // Global hotkey actions dispatched from platform to core.

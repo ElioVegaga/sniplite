@@ -86,7 +86,7 @@ const PROG_LINE = [_]IconOp{
 };
 
 const PROG_ARROW = [_]IconOp{
-    .{ .kind = .polygon, .pts = &.{ 3.0, 17.0, 10.5, 6.5, 13.5, 9.5 } },
+    .{ .kind = .polygon, .pts = &.{ 3.0, 17.0, 11.25, 5.75, 14.25, 8.75 } },
     .{ .kind = .polygon, .pts = &.{ 17.0, 3.0, 9.0, 5.0, 15.0, 11.0 } },
 };
 
@@ -430,42 +430,32 @@ pub fn draw_icon(
     }
 }
 
-// The original 24 px rotation cursor stores four shades in two bits per pixel.
+// Trace both arrowheads and the arc as one path so their joins share a
+// coverage mask. Coordinates are tenths of a point in the 24 pt cursor.
 pub fn rotation_cursor(pixels: []u32, side: usize) void {
-    const rows = [_]u48{
-        0x000000055000,
-        0x00000007d000,
-        0x00001557e400,
-        0x00016bbee400,
-        0x0016ffffe400,
-        0x005ffefff400,
-        0x007f96fff400,
-        0x01be41aa9400,
-        0x01f900540000,
-        0x06f400000000,
-        0x06f400000000,
-        0x07e400000000,
-        0x07e400000000,
-        0x06f400000000,
-        0x06f400000000,
-        0x01f954000000,
-        0x01bef9000000,
-        0x007ffe400000,
-        0x005fff900000,
-        0x0016ffd00000,
-        0x00017f900000,
-        0x0001fe400000,
-        0x0006f9000000,
-        0x000194000000,
-    };
-    const palette = [_]u32{ 0, 0xffffffff, 0xff686868, 0xff141414 };
-    for (0..side) |y| {
-        const row = rows[y * 24 / side];
-        for (0..side) |x| {
-            const shift: u6 = @intCast(x * 24 / side * 2);
-            pixels[y * side + x] = palette[(row >> shift) & 3];
+    const path = comptime blk: {
+        var arc: [25][2]u8 = undefined;
+        for (&arc, 0..) |*p, i| {
+            const angle = (@as(f32, @floatFromInt(i)) - 14) * (std.math.pi / 20.0);
+            p.* = .{
+                @intFromFloat(@round(120 + 77 * @cos(angle))),
+                @intFromFloat(@round(120 + 77 * @sin(angle))),
+            };
         }
+        break :blk [_][2]u8{ .{ 81, 23 }, arc[0], .{ 113, 65 } } ++ arc ++
+            [_][2]u8{ .{ 148, 168 }, arc[arc.len - 1], .{ 151, 217 } };
+    };
+    const scale = @as(f32, @floatFromInt(side)) / 240;
+    var xy: [path.len * 2]f32 = undefined;
+    for (path, 0..) |p, i| {
+        xy[2 * i] = @as(f32, @floatFromInt(p[0])) * scale;
+        xy[2 * i + 1] = @as(f32, @floatFromInt(p[1])) * scale;
     }
+    const n: i32 = @intCast(side);
+    const surf = draw.Surface{ .pixels = pixels.ptr, .stride = n, .clip = .{ .right = n, .bottom = n } };
+    @memset(pixels[0 .. side * side], 0);
+    draw.draw_polyline(&surf, &xy, 45 * scale, 0xffffff, 255, false);
+    draw.draw_polyline(&surf, &xy, 23 * scale, 0x141414, 255, false);
 }
 
 // A two-tone ring centered on the hotspot shows the actual stroke diameter.

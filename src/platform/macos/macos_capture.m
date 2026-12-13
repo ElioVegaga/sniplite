@@ -440,6 +440,8 @@ void macos_capture_end(void *ctx) {
     assert(ctx != NULL);
     macos_context_t *mac = (macos_context_t *)ctx;
     __atomic_add_fetch(&mac->snap_generation, 1, __ATOMIC_RELEASE);
+    mac->snap_window = kCGNullWindowID;
+    mac->snap_display = -1;
     /* This serial queue owns the snapshot. Discard it after older queries
      * and before any query for the next capture, without waiting for AX. */
     if (mac->snap_queue) dispatch_async(mac->snap_queue, ^{
@@ -497,58 +499,52 @@ static snip_rect_t cg_rect_to_display_pixels(CGRect global_rect,
     return r;
 }
 
-/* Read an AXUIElement's global CGRect if position and size attributes exist. */
-static bool ax_element_rect(AXUIElementRef el, CGRect *out_rect) {
-    CFTypeRef pos_val = NULL;
-    CFTypeRef size_val = NULL;
-    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &pos_val) != kAXErrorSuccess || pos_val == NULL) {
-        return false;
+/* Fetch geometry, role and parent in one cross-process call per level.
+ * Individual unsupported attributes may be CFNull or AX error values. */
+static AXUIElementRef ax_read_parent(AXUIElementRef element, CFArrayRef keys, bool controls, CGRect *rect) {
+    CFArrayRef values = NULL;
+    *rect = CGRectZero;
+    AXUIElementSetMessagingTimeout(element, 0.2f);
+    if (AXUIElementCopyMultipleAttributeValues(element, keys, 0, &values) || !values) return NULL;
+    AXUIElementRef next = NULL;
+    if (CFArrayGetCount(values) == 4) {
+        CFTypeRef pos = CFArrayGetValueAtIndex(values, 0);
+        CFTypeRef size = CFArrayGetValueAtIndex(values, 1);
+        CFTypeRef role = CFArrayGetValueAtIndex(values, 2);
+        CFTypeRef parent = CFArrayGetValueAtIndex(values, 3);
+        bool allowed = !controls || (CFGetTypeID(role) == CFStringGetTypeID() &&
+            !CFEqual(role, kAXStaticTextRole) && !CFEqual(role, kAXImageRole) &&
+            !CFEqual(role, kAXGroupRole) && !CFEqual(role, kAXApplicationRole));
+        CGPoint pt;
+        CGSize sz;
+        if (allowed && CFGetTypeID(pos) == AXValueGetTypeID() && CFGetTypeID(size) == AXValueGetTypeID() &&
+            AXValueGetValue((AXValueRef)pos, kAXValueTypeCGPoint, &pt) &&
+            AXValueGetValue((AXValueRef)size, kAXValueTypeCGSize, &sz) && sz.width >= 8 && sz.height >= 8)
+            *rect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+        if (CFGetTypeID(parent) == AXUIElementGetTypeID() && parent != element)
+            next = (AXUIElementRef)CFRetain(parent);
     }
-    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &size_val) != kAXErrorSuccess || size_val == NULL) {
-        CFRelease(pos_val);
-        return false;
-    }
-    CGPoint pt = CGPointZero;
-    CGSize sz = CGSizeZero;
-    bool ok = CFGetTypeID(pos_val) == AXValueGetTypeID() && CFGetTypeID(size_val) == AXValueGetTypeID() &&
-              AXValueGetValue((AXValueRef)pos_val, kAXValueTypeCGPoint, &pt) &&
-              AXValueGetValue((AXValueRef)size_val, kAXValueTypeCGSize, &sz) &&
-              sz.width >= 8.0 && sz.height >= 8.0;
-    CFRelease(pos_val);
-    CFRelease(size_val);
-    if (ok) {
-        *out_rect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
-    }
-    return ok;
-}
-
-/* Limit controls mode to interactive elements. Smart mode also targets text,
- * images and groups that are not native controls. */
-static bool ax_is_control(AXUIElementRef element) {
-    CFTypeRef role = NULL;
-    if (AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &role) != kAXErrorSuccess || !role) return false;
-    bool control = !CFEqual(role, kAXStaticTextRole) && !CFEqual(role, kAXImageRole) &&
-                   !CFEqual(role, kAXGroupRole) && !CFEqual(role, kAXApplicationRole);
-    CFRelease(role);
-    return control;
+    CFRelease(values);
+    return next;
 }
 
 static bool snap_current(macos_context_t *mac, int32_t generation) {
     return generation == __atomic_load_n(&mac->snap_generation, __ATOMIC_ACQUIRE);
 }
 
-/* Append a candidate rect if it is valid and unique. */
-static void push_unique_rect(snip_rect_t *results, int32_t *count, snip_rect_t r) {
-    if (*count >= SNIP_MAX_SNAP_RECTS || r.right <= r.left || r.bottom <= r.top) {
-        return;
+/* The dispatch block owns its copy, including room for the window and display. */
+enum { SnapDepth = 12 };
+typedef struct {
+    snip_rect_t rects[SnapDepth + 2];
+    int32_t count;
+} SnapRects;
+
+static void push_unique_rect(SnapRects *list, snip_rect_t r) {
+    if (r.right <= r.left || r.bottom <= r.top || list->count >= SnapDepth + 2) return;
+    for (int32_t i = 0; i < list->count; i++) {
+        if (!memcmp(&list->rects[i], &r, sizeof(r))) return;
     }
-    for (int32_t i = 0; i < *count; i++) {
-        if (results[i].left == r.left && results[i].top == r.top &&
-            results[i].right == r.right && results[i].bottom == r.bottom) {
-            return;
-        }
-    }
-    results[(*count)++] = r;
+    list->rects[list->count++] = r;
 }
 
 /* Query UI controls (via AXUIElement) and windows under cursor off the main thread. */
@@ -588,9 +584,8 @@ void macos_snap_query_async(void *ctx,
         CGPoint cg_pt = CGPointMake(screen_frame.origin.x + (CGFloat)point.x / scale,
                                     screen_top_cg + (CGFloat)point.y / scale);
 
-        snip_rect_t results[SNIP_MAX_SNAP_RECTS];
-        int32_t out_count = 0;
         pid_t front_pid = 0;
+        CGWindowID window_id = kCGNullWindowID;
 
         /* 1. Walk visible windows front-to-back to find top owning app and window bounds. */
         CGRect front = CGRectZero;
@@ -602,58 +597,63 @@ void macos_snap_query_async(void *ctx,
                 (__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &bounds);
             if (CGRectContainsPoint(bounds, cg_pt) && bounds.size.width >= 16 && bounds.size.height >= 16) {
                 front_pid = pid;
+                window_id = [info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
                 front = bounds;
                 break;
             }
         }
 
-        /* 2. Query leaf-to-parent UI controls via AXUIElement when Accessibility is trusted. */
-        if (mode != 1 && front_pid > 0 && AXIsProcessTrusted() && snap_current(mac, gen)) {
-            AXUIElementRef app_el = AXUIElementCreateApplication(front_pid);
-            if (app_el) AXUIElementSetMessagingTimeout(app_el, 0.2f);
-            AXUIElementRef hit_el = NULL;
-            if (app_el && AXUIElementCopyElementAtPosition(app_el, (float)cg_pt.x, (float)cg_pt.y, &hit_el) == kAXErrorSuccess && hit_el != NULL) {
-                AXUIElementRef cur = hit_el;
-                for (int depth = 0; depth < 12 && cur != NULL && snap_current(mac, gen); depth++) {
-                    AXUIElementSetMessagingTimeout(cur, 0.2f);
-                    CGRect ax_r;
-                    if ((mode == 2 || ax_is_control(cur)) && ax_element_rect(cur, &ax_r) && CGRectContainsPoint(ax_r, cg_pt)) {
-                        ax_r = CGRectIntersection(front, ax_r);
-                        snip_rect_t local_r = cg_rect_to_display_pixels(ax_r, screen_frame, primary_h, scale, max_w, max_h);
-                        push_unique_rect(results, &out_count, local_r);
-                    }
-                    CFTypeRef parent = NULL;
-                    if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parent) != kAXErrorSuccess || parent == NULL) {
-                        break;
-                    }
-                    if (cur != hit_el) CFRelease(cur);
-                    cur = (AXUIElementRef)parent;
-                }
-                if (cur != NULL && cur != hit_el) CFRelease(cur);
-                CFRelease(hit_el);
-            }
-            if (app_el) CFRelease(app_el);
-        }
+        if (!snap_current(mac, gen)) return;
+        snip_rect_t window = cg_rect_to_display_pixels(front, screen_frame, primary_h, scale, max_w, max_h);
+        snip_rect_t display = {0, 0, max_w, max_h};
+        bool refine = mode != 1 && front_pid > 0 && AXIsProcessTrusted();
 
-        /* 3. Append whole windows and full display as progressively larger snap targets. */
-        if (front_pid) push_unique_rect(results, &out_count, cg_rect_to_display_pixels(front, screen_frame, primary_h, scale, max_w, max_h));
-        push_unique_rect(results, &out_count, (snip_rect_t){ 0, 0, max_w, max_h });
-
-        if (!snap_current(mac, gen) || out_count == 0) {
-            return;
-        }
-
-        snip_rect_t *heap_copy = (snip_rect_t *)malloc((size_t)out_count * sizeof(snip_rect_t));
-        if (heap_copy == NULL) {
-            return;
-        }
-        memcpy(heap_copy, results, (size_t)out_count * sizeof(snip_rect_t));
-
+        /* A slow app must not delay the first highlight in another window.
+         * Within one window keep the precise highlight until AX catches up. */
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (snap_current(mac, gen)) {
-                callback(display_index, heap_copy, out_count, user_data);
+            if (!snap_current(mac, gen)) return;
+            if (refine && mac->snap_window == window_id && mac->snap_display == display_index) return;
+            mac->snap_window = window_id;
+            mac->snap_display = display_index;
+            SnapRects preview = {0};
+            if (front_pid) push_unique_rect(&preview, window);
+            push_unique_rect(&preview, display);
+            callback(display_index, preview.rects, preview.count, user_data);
+        });
+
+        if (!refine) return;
+        if (!mac->snap_ax_queue) mac->snap_ax_queue = dispatch_queue_create("sniplite.snap.ax", DISPATCH_QUEUE_SERIAL);
+        dispatch_async(mac->snap_ax_queue, ^{
+            if (!snap_current(mac, gen)) return;
+            SnapRects results = {0};
+            AXUIElementRef app = AXUIElementCreateApplication(front_pid);
+            AXUIElementRef cur = NULL;
+            if (app) {
+                AXUIElementSetMessagingTimeout(app, 0.2f);
+                AXUIElementCopyElementAtPosition(app, (float)cg_pt.x, (float)cg_pt.y, &cur);
+                CFRelease(app);
             }
-            free(heap_copy);
+            if (cur) {
+                const void *attrs[] = {kAXPositionAttribute, kAXSizeAttribute, kAXRoleAttribute, kAXParentAttribute};
+                CFArrayRef keys = CFArrayCreate(NULL, attrs, 4, NULL);
+                for (int depth = 0; keys && cur && depth < SnapDepth && snap_current(mac, gen); depth++) {
+                    CGRect rect;
+                    AXUIElementRef parent = ax_read_parent(cur, keys, mode == 0, &rect);
+                    CFRelease(cur);
+                    cur = parent;
+                    if (!CGRectContainsPoint(rect, cg_pt)) continue;
+                    rect = CGRectIntersection(front, rect);
+                    push_unique_rect(&results, cg_rect_to_display_pixels(rect, screen_frame, primary_h, scale, max_w, max_h));
+                }
+                if (keys) CFRelease(keys);
+                if (cur) CFRelease(cur);
+            }
+            if (!snap_current(mac, gen)) return;
+            push_unique_rect(&results, window);
+            push_unique_rect(&results, display);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (snap_current(mac, gen)) callback(display_index, results.rects, results.count, user_data);
+            });
         });
     });
 }

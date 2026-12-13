@@ -64,6 +64,7 @@ static const uint16_t mac_keys[] = {
 
 uint32_t macos_pref_key(unsigned short code) {
     if (code == kVK_Escape) return 27;
+    if (code == kVK_Space) return 32;
     if (code == kVK_Delete) return 8;
     if (code == kVK_ForwardDelete) return 46;
     if (code == kVK_Return || code == kVK_ANSI_KeypadEnter) return 13;
@@ -84,6 +85,7 @@ static snip_hotkey_t g_bindings[SNIP_HOTKEY_COUNT];
 static bool g_autostart;
 static bool g_pin_top;
 static bool g_hotkeys_disabled;
+static bool g_yielding;
 
 /* Pick the screen under the pointer or the screen containing the largest
  * visible part of the foreground application's first ordinary window. */
@@ -247,7 +249,7 @@ static OSStatus hotkey_handler(EventHandlerCallRef next, EventRef event, void *u
 }
 
 static void sync_hotkeys(bool suspend) {
-    suspend = suspend || g_hotkeys_disabled;
+    suspend = suspend || g_hotkeys_disabled || g_yielding;
     snip_hotkey_t wanted[SNIP_HOTKEY_COUNT] = {0};
     for (int i = 0; i < SNIP_HOTKEY_COUNT; i++) {
         if (!suspend) wanted[i] = snip_core_hotkey(i);
@@ -257,7 +259,7 @@ static void sync_hotkeys(bool suspend) {
         g_bindings[i] = wanted[i];
     }
     if (suspend) {
-        if (g_hotkeys_disabled) macos_sync_event_tap();
+        if (g_hotkeys_disabled || g_yielding) macos_sync_event_tap();
         return;
     }
     uint32_t failures = 0;
@@ -293,6 +295,42 @@ void macos_refresh_appearance(void) {
     snip_core_set_system(language, [name isEqualToString:NSAppearanceNameDarkAqua]);
 }
 
+/* Match the foreground application only on activation or a settings change.
+ * Avoid work on the capture path and unsubscribe for an empty list. */
+static bool yield_to_frontmost(void) {
+    const char *list = snip_core_block_apps();
+    if (!*list) return false;
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!app || app.processIdentifier == NSRunningApplication.currentApplication.processIdentifier) return false;
+    for (NSString *part in [[NSString stringWithUTF8String:list] componentsSeparatedByString:@"|"]) {
+        NSString *name = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (name.length && ([name caseInsensitiveCompare:app.executableURL.lastPathComponent ?: @""] == NSOrderedSame ||
+                            [name caseInsensitiveCompare:app.bundleURL.lastPathComponent ?: @""] == NSOrderedSame ||
+                            [name caseInsensitiveCompare:app.localizedName ?: @""] == NSOrderedSame ||
+                            [name caseInsensitiveCompare:app.bundleIdentifier ?: @""] == NSOrderedSame)) return true;
+    }
+    return false;
+}
+
+static void watch_foreground(void) {
+    static id observer;
+    NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
+    if (*snip_core_block_apps() && !observer) {
+        observer = [center addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
+                                        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            (void)note;
+            bool blocked = yield_to_frontmost();
+            if (blocked == g_yielding) return;
+            g_yielding = blocked;
+            sync_hotkeys(snip_core_is_capturing() || g_mac_ctx.capture_pending);
+        }];
+    } else if (!*snip_core_block_apps() && observer) {
+        [center removeObserver:observer];
+        observer = nil;
+    }
+    g_yielding = yield_to_frontmost();
+}
+
 void macos_apply_preferences(void) {
     macos_update_schedule(&g_mac_ctx);
     snip_settings_t prefs = snip_core_settings();
@@ -321,6 +359,7 @@ void macos_apply_preferences(void) {
         NSArray<NSPanel *> *pins = (__bridge NSArray<NSPanel *> *)g_mac_ctx.pin_windows;
         for (NSPanel *pin in pins) pin.level = g_pin_top ? NSFloatingWindowLevel : NSNormalWindowLevel;
     }
+    watch_foreground();
     sync_hotkeys(snip_core_is_capturing() || g_mac_ctx.capture_pending);
 }
 
@@ -461,7 +500,8 @@ static NSString *menu_label(NSString *title, uint32_t slot) {
         if (panel && !sender.keyWindow) [panel makeKeyAndOrderFront:nil];
         return NO;
     }
-    snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
+    if (macos_app_replaced()) macos_settings_show_page(&g_mac_ctx, 7);
+    else snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
     return YES;
 }
 
@@ -594,6 +634,17 @@ static SnipAppDelegate *g_app_delegate = nil;
 /* Wait for the old process to release global shortcuts before reopening the
  * original path. Pass the bundle path and action as separate arguments. */
 BOOL macos_relaunch(NSString *argument, NSError **error) {
+    if (g_mac_ctx.capture_pending || [(__bridge NSArray *)g_mac_ctx.pin_windows count] ||
+        ![NSFileManager.defaultManager isExecutableFileAtPath:NSBundle.mainBundle.executablePath]) {
+        if (error) {
+            NSString *msg = g_mac_ctx.capture_pending ? macos_label("Finish the current capture before restarting.") :
+                [(__bridge NSArray *)g_mac_ctx.pin_windows count] ? macos_label("Save and close your pins before restarting.") :
+                macos_label("Move sniplite to Applications and open it there before granting access.");
+            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        return NO;
+    }
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
     task.arguments = @[@"-c", (@"while kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.1; done\n"
@@ -610,6 +661,7 @@ int main(int argc, const char **argv) {
             return 0;
         }
 
+        macos_permissions_init();
         g_mac_ctx.snap_queue = dispatch_queue_create("sniplite.snap", DISPATCH_QUEUE_SERIAL);
 
         snip_platform_t plat;

@@ -44,9 +44,9 @@ Publish a stable tag matching the app version with a leading `v`. Mark it as lat
 
 | File | Consumer |
 | --- | --- |
-| `sniplite_win_setup_amd64.exe` | Installed Windows copies. The 1.x updater requests this exact name and passes the original directory. The installer validates the installation and updates the CLI, OCR and uninstaller together. |
+| `sniplite_win_setup_amd64.exe` | Installed Windows copies. The 1.x updater requests this exact name and passes the original directory. The installer validates the installation and updates the CLI and uninstaller while preserving any optional OCR-2 folder. |
 | `sniplite.exe` | Standard Windows portable |
-| `sniplite-ocr.exe` | Offline OCR portable, including extracted copies |
+| `sniplite-ocr.exe` | Portable with embedded OCR-2. An extracted copy updates the plain executable and keeps the external models |
 | `sniplite-macOS-arm64.dmg` | Apple Silicon. The updater checks bundle identity, version and signature before swapping the bundles on the same volume. |
 
 Before a stable release, exercise an installed 1.x build with its original updater and then update the resulting installation again. Confirm executable hashes, launch and uninstall entries, configuration, CLI and offline OCR. Verify both portable editions independently. Keep simulated successor versions out of distribution.
@@ -55,7 +55,7 @@ Before a stable release, exercise an installed 1.x build with its original updat
 
 Use Zig 0.17.1. Run `zig build` for the size-optimized executable in `zig-out/bin`, or `zig build -Doptimize=debug` for debugging. The language compiler runs on the build host. Ordinary builds need no OCR downloads or installer tools.
 
-Run `zig build package` locally on each target system. Packaging enforces the 500 KiB executable limit.
+Run `zig build package` locally on each target system. Packaging enforces executable size limits of 544 KiB on Windows and 528 KiB on macOS.
 
-- Windows builds target x86-64 with the baseline CPU and GNU ABI. Packaging requires NSIS 3. Set `-Dmakensis=path` if the compiler is outside PATH and the default NSIS folder. The first run downloads the pinned OCR sources and models with the system `curl.exe`, verifies their SHA-256 digests and caches them under `zig-out`. The installer and both portable executables land in `zig-out/packages`.
+- Windows builds target x86-64 with the baseline CPU and GNU ABI. Packaging requires NSIS 3. Set `-Dmakensis=path` if the compiler is outside PATH and the default NSIS folder. The first run downloads the pinned OCR-2 archive for the bundled portable edition with the system `curl.exe`, verifies its SHA-256 digest and caches them under `zig-out`. The installer and both portable executables land in `zig-out/packages`.
 - macOS builds require the Xcode command line tools. Packaging on Apple Silicon also needs a Finder session for the disk image. The signed app and DMG land in `zig-out`.

@@ -513,6 +513,25 @@ pub export fn snip_core_pin_default(top: bool) callconv(.c) void {
     state.store();
 }
 
+// Keep the current zoom and position whenever the whole pin fits. Only
+// constrain the editor, never the floating window restored on exit.
+pub export fn snip_core_pin_frame(view: types.Rect, width: i32, height: i32) callconv(.c) types.Rect {
+    var w = view.width();
+    var h = view.height();
+    if (w <= 0 or h <= 0 or width <= 0 or height <= 0) return .{};
+    if (w > width) {
+        h = @max(1, @divTrunc(h * width, w));
+        w = width;
+    }
+    if (h > height) {
+        w = @max(1, @divTrunc(w * height, h));
+        h = height;
+    }
+    const x = std.math.clamp(view.left + @divTrunc(view.width() - w, 2), 0, width - w);
+    const y = std.math.clamp(view.top + @divTrunc(view.height() - h, 2), 0, height - h);
+    return .{ .left = x, .top = y, .right = x + w, .bottom = y + h };
+}
+
 pub export fn snip_core_pin_edit(frame: types.Rect) callconv(.c) bool {
     const state = &(core_state orelse return false);
     return state.session.begin_pin_edit(frame);
@@ -608,6 +627,25 @@ pub export fn snip_core_set_pictures(path: [*:0]const u8) callconv(.c) void {
 pub export fn snip_core_block_apps() callconv(.c) [*:0]const u8 {
     const state = &(core_state orelse return "");
     return @ptrCast(&state.cfg.block_apps);
+}
+
+pub export fn snip_core_set_block_apps(text: [*:0]const u8) callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    const list = std.mem.trim(u8, std.mem.span(text), " \t|");
+    const previous = state.cfg.block_apps;
+    if (!config.Config.set_text(&state.cfg.block_apps, list)) return false;
+    if (!save_config_file(state)) {
+        state.cfg.block_apps = previous;
+        return false;
+    }
+    state.baseline = state.cfg;
+    state.session.stream.push(.{ .kind = .preference });
+    return true;
+}
+
+pub export fn snip_core_prefs_apps_rect() callconv(.c) types.Rect {
+    const state = &(core_state orelse return .{});
+    return state.prefs.apps_rect;
 }
 
 pub export fn snip_core_last_dir() callconv(.c) [*:0]const u8 {
@@ -1226,7 +1264,8 @@ pub export fn snip_core_snapshot(session: u64, expected: types.Rect, pixels: ?[*
     if (!s.ready(session) or !expected.equals(s.selection)) return false;
     const needed = @as(usize, @intCast(expected.width())) * @as(usize, @intCast(expected.height()));
     if (needed == 0 or capacity < needed) return false;
-    const img = s.build_output_image() orelse return false;
+    // A snapshot follows the requested display bounds, even on a zoomed pin.
+    const img = s.compose(false) orelse return false;
     defer s.allocator.free(img.pixels);
     if (img.pixels.len != needed) return false;
     @memcpy(dst[0..needed], img.pixels);

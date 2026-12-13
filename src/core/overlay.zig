@@ -10,6 +10,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const draw = @import("draw.zig");
 const annotation = @import("annotation.zig");
+const TextCursor = @import("text_edit.zig").Cursor;
 const toolbar = @import("toolbar.zig");
 const events = @import("events.zig");
 const hdr_png = @import("hdr_png.zig");
@@ -84,6 +85,7 @@ pub const OverlaySession = struct {
     snap_count: usize = 0,
     snap_index: usize = 0,
     snap_manual: bool = false,
+    snap_point: Point = .{},
     pin_edit: bool = false,
     suppress_first_frame: bool = false,
     sink: ?CaptureSink = null,
@@ -128,9 +130,11 @@ pub const OverlaySession = struct {
     lens_zoom_milli: i32 = 3000,
 
     hover: toolbar.Hover = .{},
+    key_focus: bool = false,
     tooltip_visible: bool = false,
     picked_anno: ?usize = null,
     typing_text: bool = false,
+    text_cursor: TextCursor = .{},
     grab_part: annotation.GrabPart = .body,
     edit_snapshot: ?annotation.Annotation = null,
     live_anno: ?annotation.Annotation = null,
@@ -352,9 +356,13 @@ pub const OverlaySession = struct {
         return true;
     }
 
-    // The native host supplies a frozen desktop containing the editable pin.
+    // Present the pin and controls together, without a desktop capture or a dimmed first frame.
     pub fn begin_pin_edit(self: *OverlaySession, frame: Rect) bool {
-        if (frame.is_empty() or !self.begin(false, false, false)) return false;
+        if (frame.is_empty() or self.is_active()) return false;
+        self.suppress_first_frame = true;
+        const opened = self.begin(false, false, false);
+        self.suppress_first_frame = false;
+        if (!opened) return false;
         const disp = &self.displays.displays[0];
         if (frame.left < 0 or frame.top < 0 or frame.right > disp.pixel_width or frame.bottom > disp.pixel_height) {
             self.cancel();
@@ -363,6 +371,8 @@ pub const OverlaySession = struct {
         self.pin_edit = true;
         self.phase = .editing;
         self.selection = frame;
+        self.setup_initial_layers();
+        self.dirty_magnifier = false;
         self.emit(.selection, 0);
         self.dirty_layers = true;
         self.dirty_toolbar = true;
@@ -469,6 +479,10 @@ pub const OverlaySession = struct {
         if (self.canvas_buf.len != 0) self.allocator.free(self.canvas_buf);
         self.canvas_buf = &.{};
         self.sampling_color = false;
+        self.pressed = .none;
+        self.picked_anno = null;
+        self.recent_brush = null;
+        self.typing_text = false;
         self.clear_live_anno();
         self.clear_edit_snapshot();
         self.annotations.clear(self.allocator);
@@ -508,7 +522,7 @@ pub const OverlaySession = struct {
             for (dim_kinds) |k| {
                 const h = layer_get(self.platform.context, d_idx, k);
                 if (set_solid) |fn_solid| fn_solid(self.platform.context, h, DIM_PREMUL_BGRA);
-                if (set_box) |fn_box| fn_box(self.platform.context, h, if (k == .dim_top) local_full else .{}, 255, k == .dim_top and !self.color_pick_only);
+                if (set_box) |fn_box| fn_box(self.platform.context, h, if (k == .dim_top) local_full else .{}, 255, k == .dim_top and !self.color_pick_only and !self.pin_edit);
             }
 
             const frame_kinds = [_]types.LayerKind{ .frame_top, .frame_bottom, .frame_left, .frame_right };
@@ -526,11 +540,35 @@ pub const OverlaySession = struct {
         }
     }
 
+    fn selectable(r: Rect) bool {
+        return r.width() >= 4 and r.height() >= 4;
+    }
+
+    // A click can overtake a pending move. Never expand a stale preview to
+    // an unseen parent window or the whole display.
+    fn snap_at(self: *const OverlaySession, p: Point) Rect {
+        if (self.snap_count == 0) return .{};
+        // A window behind a different foreground window can still contain
+        // the press point. Only accept a recent preview at the click position.
+        if (self.platform.snap_query_async != null and !self.snap_manual and
+            (@abs(self.snap_point.x - p.x) > 3 or @abs(self.snap_point.y - p.y) > 3)) return .{};
+        const chosen = self.snap_rects[self.snap_index];
+        return if (chosen.contains(p.x, p.y)) chosen else .{};
+    }
+
     // Receive asynchronous window/element snap rectangles from platform backend.
     pub fn on_snap_result(self: *OverlaySession, display_index: i32, rects: [*]const Rect, count: i32) void {
         if (self.phase != .choosing or self.color_pick_only or display_index != self.active_display) return;
-        const n: usize = @intCast(@min(@max(count, 0), types.MAX_SNAP_RECTS));
-        for (0..n) |i| self.snap_rects[i] = rects[i];
+        const limit: usize = @intCast(@min(@max(count, 0), types.MAX_SNAP_RECTS));
+        var n: usize = 0;
+        for (rects[0..limit]) |r| {
+            if (!selectable(r)) continue;
+            // Overlapping siblings aren't parents. The wheel only expands the box.
+            if (n > 0 and !r.intersect(self.snap_rects[n - 1]).equals(self.snap_rects[n - 1])) continue;
+            self.snap_rects[n] = r;
+            n += 1;
+        }
+        self.snap_point = self.cursor;
         self.snap_count = n;
         self.snap_index = 0;
         if (self.snap_manual) {
@@ -543,18 +581,27 @@ pub const OverlaySession = struct {
                 }
             }
         }
-        if (n > 0) {
-            self.selection = self.snap_rects[self.snap_index];
-            self.dirty_layers = true;
-            self.dirty_badge = true;
-            self.flush_layers();
-        }
+        self.selection = if (n > 0) self.snap_rects[self.snap_index] else .{};
+        self.dirty_layers = true;
+        self.dirty_badge = true;
+        self.flush_layers();
     }
 
     // Handle normalized pointer events from any per-display overlay window.
     pub fn on_pointer(self: *OverlaySession, event: *const types.PointerEvent) void {
         if (self.phase == .idle) return;
         if (event.display_index < 0 or event.display_index >= self.displays.count) return;
+
+        // Mouse capture can be interrupted or end on a different monitor.
+        // A later drag must never release an earlier toolbar press.
+        if (self.pressed != .none and (event.kind == .down or
+            (event.kind == .up and event.display_index != self.active_display)))
+        {
+            self.pressed = .none;
+            self.set_hover(.{}, false);
+            self.dirty_toolbar = true;
+            if (event.display_index != self.active_display) self.flush_layers();
+        }
 
         if (self.phase == .choosing and event.display_index != self.active_display) {
             self.setup_initial_layers();
@@ -568,6 +615,26 @@ pub const OverlaySession = struct {
             self.snap_index = 0;
         }
         if (event.display_index != self.active_display) {
+            if (event.kind == .up or event.kind == .down) self.text_cursor.dragging = false;
+            if (event.kind == .up and event.button == .left) {
+                // Another display's coordinates are local to that display. End
+                // this gesture at the last point on the original canvas.
+                self.bar_grab = null;
+                if (self.sliding) self.end_slider();
+                if (self.phase == .dragging_select) {
+                    // Never dispatch a quick save/copy on an interrupted selection.
+                    self.phase = .choosing;
+                    self.selection = .{};
+                    self.snap_count = 0;
+                    self.snap_manual = false;
+                    self.dirty_layers = true;
+                    self.dirty_badge = true;
+                } else if (self.phase != .editing) {
+                    self.original_cursor = self.cursor;
+                    self.handle_pointer_up(&.{ .kind = .up, .button = .left, .display_index = self.active_display, .x = self.cursor.x, .y = self.cursor.y });
+                }
+                self.flush_layers();
+            }
             if (event.kind == .move and (self.hover.item != .none or self.popup.hover != null)) {
                 if (self.popup.hover != null) {
                     self.popup.hover = null;
@@ -653,6 +720,14 @@ pub const OverlaySession = struct {
             self.flush_layers();
             return;
         }
+        if (self.text_cursor.dragging) {
+            self.text_cursor.dragging = event.kind == .move;
+            if ((event.kind == .move or event.kind == .up) and self.is_editing_text()) {
+                self.place_text_cursor(true);
+                self.flush_layers();
+                return;
+            }
+        }
 
         switch (event.kind) {
             .move => self.handle_pointer_move(event),
@@ -688,6 +763,7 @@ pub const OverlaySession = struct {
     // Repaint only the row whose highlight changed. Nothing is scheduled while
     // the pointer stays inside one control, even for a high-rate mouse.
     fn set_hover(self: *OverlaySession, next: toolbar.Hover, immediate: bool) void {
+        self.key_focus = false;
         if (self.hover.rect.equals(next.rect) and std.meta.eql(self.hover.item, next.item)) return;
         self.hover_main = self.hover_main or self.hover.button() != next.button();
         self.hover_prop = self.hover_prop or self.hover.property() or next.property();
@@ -713,6 +789,30 @@ pub const OverlaySession = struct {
         self.tooltip_visible = true;
         self.dirty_tooltip = true;
         self.flush_layers();
+    }
+
+    // Traverse the visible buttons in drawing order, skipping disabled history.
+    fn step_focus(self: *OverlaySession, backwards: bool) void {
+        const bar = &self.tb_layout;
+        const n = bar.buttons.len;
+        var i: usize = if (backwards) 0 else n - 1;
+        if (self.key_focus) {
+            for (bar.buttons, 0..) |id, index| {
+                if (id == self.hover.button()) {
+                    i = index;
+                    break;
+                }
+            }
+        }
+        for (0..n) |_| {
+            i = (i + if (backwards) n - 1 else 1) % n;
+            const id = bar.buttons[i];
+            if (id == .none or (id == .action_undo and !self.annotations.can_undo()) or
+                (id == .action_redo and !self.annotations.can_redo())) continue;
+            self.set_hover(.{ .rect = bar.button_rects[i], .item = .{ .button = id } }, true);
+            self.key_focus = true;
+            break;
+        }
     }
 
     // Handle normalized keyboard events while capturing or editing.
@@ -782,22 +882,39 @@ pub const OverlaySession = struct {
             self.flush_layers();
             return;
         }
-        // Handle Backspace directly for an active text annotation first.
-        if (event.key == .backspace and self.is_editing_text()) {
-            const anno = &self.annotations.items.items[self.picked_anno.?];
-            pop_utf8_char(&anno.text_utf8);
-            self.measure_text(anno);
-            self.dirty_canvas = true;
+        // Text input owns its shortcuts. In particular, Select All and Copy
+        // must never expand or export the capture while typing.
+        const typing = self.is_editing_text();
+        const binding = self.cfg.editor_binding(event);
+        const history = ctrl_or_cmd and (event.key == .z or event.key == .y) and (binding == .undo or binding == .redo);
+        if (typing and !history and event.key != .escape and event.key != .enter) {
+            const text = self.annotations.items.items[self.picked_anno.?].text_utf8.items;
+            const before = self.text_cursor;
+            switch (self.text_cursor.key(text, event, self.platform)) {
+                .none => return,
+                .move => self.dirty_canvas = true,
+                .delete => if (!self.replace_text("")) {
+                    self.text_cursor = before;
+                    return;
+                },
+            }
             self.flush_layers();
             return;
         }
 
-        // Never interpret plain letters typed into a text object as commands.
-        const typing = self.is_editing_text();
-        const binding = if (typing and !ctrl_or_cmd and event.modifiers & types.MOD_ALT == 0)
-            config.EditorAction.none
-        else
-            self.cfg.editor_binding(event);
+        if (!typing and self.phase == .editing and self.pressed == .none and !ctrl_or_cmd and event.modifiers & types.MOD_ALT == 0) {
+            if (event.key == .tab and event.virtual_key != 0x10) {
+                self.step_focus(shift);
+                self.flush_layers();
+                return;
+            }
+            if (self.key_focus and (event.key == .enter or event.virtual_key == 32)) {
+                self.trigger_toolbar_button(self.hover.button());
+                if (self.is_active()) self.flush_layers();
+                return;
+            }
+        }
+
         if (binding != .none) {
             self.set_hover(.{}, false);
             if (binding == .color and self.phase == .choosing) {
@@ -867,8 +984,9 @@ pub const OverlaySession = struct {
             .backspace, .delete => {
                 if (self.phase == .editing) {
                     if (self.picked_anno) |idx| {
-                        self.annotations.remove_at(self.allocator, idx) catch {};
+                        self.annotations.remove_at(self.allocator, idx) catch return;
                         self.picked_anno = null;
+                        self.typing_text = false;
                         self.dirty_canvas = true;
                         self.dirty_toolbar = true;
                         self.dirty_layers = true;
@@ -885,18 +1003,21 @@ pub const OverlaySession = struct {
         anno.measure_text(self.platform, self.displays.displays[@intCast(self.active_display)].scale_factor);
     }
 
-    // Append IME-committed UTF-8 text to the active text annotation.
+    fn replace_text(self: *OverlaySession, text: []const u8) bool {
+        const idx = self.picked_anno.?;
+        if (!self.text_cursor.replace(&self.annotations, idx, self.allocator, text)) return false;
+        self.measure_text(&self.annotations.items.items[idx]);
+        self.dirty_canvas = true;
+        return true;
+    }
+
+    // IME commits and paste replace the current selection at codepoint boundaries.
     pub fn on_text_input(self: *OverlaySession, text_utf8: []const u8) void {
-        if (self.phase != .editing or text_utf8.len == 0 or self.size_editor != null or self.bar_grab != null) return;
+        if (text_utf8.len == 0 or !self.is_editing_text() or self.sliding or self.size_editor != null or
+            self.bar_grab != null or self.popup.count != 0 or self.sampling_color or !std.unicode.utf8ValidateSlice(text_utf8)) return;
+        if (!self.replace_text(text_utf8)) return;
         self.emit(.text, 0);
-        if (self.is_editing_text()) {
-            const idx = self.picked_anno.?;
-            const anno = &self.annotations.items.items[idx];
-            anno.text_utf8.appendSlice(self.allocator, text_utf8) catch return;
-            self.measure_text(anno);
-            self.dirty_canvas = true;
-            self.flush_layers();
-        }
+        self.flush_layers();
     }
 
     // Layered Escape/right-click unwind matching original sniplite behavior.
@@ -941,7 +1062,7 @@ pub const OverlaySession = struct {
 
     // Dragging selects a text object without starting an input session.
     fn is_editing_text(self: *const OverlaySession) bool {
-        if (!self.typing_text) return false;
+        if (self.phase != .editing or !self.typing_text) return false;
         const idx = self.picked_anno orelse return false;
         return idx < self.annotations.items.items.len and self.annotations.items.items[idx].tool == .text;
     }
@@ -984,6 +1105,9 @@ pub const OverlaySession = struct {
             .choosing => {
                 self.dirty_magnifier = true;
                 self.dirty_layers = true;
+                // Keep the wheel's choice on this control, not its siblings.
+                if (self.snap_manual and self.snap_count > 0 and !self.snap_rects[0].contains(self.cursor.x, self.cursor.y))
+                    self.snap_manual = false;
                 if (self.platform.snap_query_async) |query_fn| {
                     query_fn(self.platform.context, self.active_display, self.cursor, snap_trampoline, self);
                 }
@@ -1036,10 +1160,10 @@ pub const OverlaySession = struct {
             },
             .drawing_anno => {
                 if (self.live_anno) |*anno| {
-                    anno.end = constrain_end_point(anno.tool, anno.start, self.cursor, shift);
                     if (anno.tool == .pen or anno.tool == .marker) {
-                        anno.stroke_points.append(self.allocator, @floatFromInt(self.cursor.x)) catch {};
-                        anno.stroke_points.append(self.allocator, @floatFromInt(self.cursor.y)) catch {};
+                        anno.append_point(self.allocator, self.cursor);
+                    } else {
+                        anno.end = constrain_end_point(anno.tool, anno.start, self.cursor, shift);
                     }
                     self.dirty_canvas = true;
                 }
@@ -1109,7 +1233,7 @@ pub const OverlaySession = struct {
     }
 
     // Hover and press must agree, including when two handles overlap.
-    fn canvas_target(self: *const OverlaySession, p: Point, comptime hover: bool) Target {
+    fn canvas_target(self: *const OverlaySession, p: Point) Target {
         const disp = &self.displays.displays[@intCast(self.active_display)];
         const scale = disp.scale_factor;
         const radius = @as(u32, @intFromFloat(@round(7 * scale))) / 2 + @as(u32, @intFromFloat(@round(3 * scale)));
@@ -1140,8 +1264,6 @@ pub const OverlaySession = struct {
                     if (@abs(local.y - self.selection.top) <= edge) return .{ .resize = .top };
                     if (@abs(local.y - self.selection.bottom) <= edge) return .{ .resize = .bottom };
                 }
-                // A movable annotation and the selection use the same cursor.
-                if (hover and inside) return .move;
             }
             if (!inside) {
                 const label = self.rotation.map(self.badge_rect, p, true);
@@ -1187,8 +1309,9 @@ pub const OverlaySession = struct {
         if (self.bar_grab != null) return .move;
         if (self.sliding or self.pressed != .none or self.popup.count > 0) return .arrow;
         switch (self.phase) {
-            .moving_select, .grabbing_endpoint => return .move,
-            .moving_anno => return if (self.resize_anno == .none) .move else resize_cursor(self.resize_anno, 0),
+            .moving_select => return .move,
+            .grabbing_endpoint => return .arrow,
+            .moving_anno => return if (self.resize_anno == .none) .arrow else resize_cursor(self.resize_anno, 0),
             .resizing_select => return resize_cursor(self.active_handle, self.rotation.radians),
             .rotating => return .rotate,
             .drawing_anno => return if (self.active_tool == .marker) .marker else .cross,
@@ -1196,8 +1319,9 @@ pub const OverlaySession = struct {
             else => return .cross,
         }
         if (self.over_bar(p)) return if (self.tb_layout.background(p.x, p.y)) .move else .arrow;
-        return switch (self.canvas_target(p, true)) {
-            .move, .item, .endpoint => .move,
+        return switch (self.canvas_target(p)) {
+            .move => .move,
+            .item, .endpoint => .arrow,
             .box => |h| resize_cursor(h, 0),
             .resize => |h| resize_cursor(h, self.rotation.radians),
             .rotate => .rotate,
@@ -1233,6 +1357,25 @@ pub const OverlaySession = struct {
                 return;
             }
             if (self.phase == .editing) {
+                if (self.tb_layout.hit_prop_action(event.x, event.y) == .text_outline) {
+                    const choose = self.platform.choose_color orelse return;
+                    const picked = self.picked_anno;
+                    var color = if (picked) |i| self.annotations.items.items[i].stroke_color_rgb else self.cfg.text_outline_color;
+                    if (!choose(self.platform.context, &color) or self.phase != .editing or picked != self.picked_anno) return;
+                    if (picked) |idx| {
+                        if (!self.capture_edit_snapshot(idx)) return;
+                        const a = &self.annotations.items.items[idx];
+                        a.stroke_color_rgb = color;
+                        a.text_style |= annotation.TEXT_OUTLINE;
+                        self.commit_edit_snapshot();
+                        self.dirty_canvas = true;
+                    }
+                    self.cfg.text_outline_color = color;
+                    self.text_style = self.current_prop_state().text_style | annotation.TEXT_OUTLINE;
+                    if (self.cfg.remember_tools) self.cfg.text_style = self.text_style;
+                    self.dirty_toolbar = true;
+                    return;
+                }
                 if (self.tb_layout.hit_color(event.x, event.y)) |slot| {
                     var rgb = self.cfg.palette[slot];
                     if (self.platform.choose_color) |choose| {
@@ -1274,8 +1417,8 @@ pub const OverlaySession = struct {
                 }
                 if (self.tb_layout.slider.contains(event.x, event.y)) {
                     if (self.active_tool == .lens and self.picked_anno == null) return;
+                    if (self.picked_anno) |idx| if (!self.capture_edit_snapshot(idx)) return;
                     self.sliding = true;
-                    if (self.picked_anno) |idx| self.capture_edit_snapshot(idx);
                     self.move_slider(event.x);
                     return;
                 }
@@ -1302,10 +1445,14 @@ pub const OverlaySession = struct {
                 }
                 self.recent_brush = null;
                 self.resize_anno = .none;
-                const hit = self.canvas_target(self.cursor, false);
+                const hit = self.canvas_target(self.cursor);
                 switch (hit) {
                     .badge => return self.open_size_editor(),
-                    .typing => return,
+                    .typing => {
+                        self.place_text_cursor(event.modifiers & types.MOD_SHIFT != 0);
+                        self.text_cursor.dragging = true;
+                        return;
+                    },
                     .rotate => {
                         self.rotation_before_drag = self.rotation;
                         self.phase = .rotating;
@@ -1314,7 +1461,7 @@ pub const OverlaySession = struct {
                         return;
                     },
                     .box, .endpoint => {
-                        self.capture_edit_snapshot(self.picked_anno.?);
+                        if (!self.capture_edit_snapshot(self.picked_anno orelse return)) return;
                         if (hit == .box) {
                             self.resize_anno = hit.box;
                             self.drag_anchor = self.cursor;
@@ -1337,8 +1484,7 @@ pub const OverlaySession = struct {
                             }
                         }
                         self.drag_anchor = self.cursor;
-                        self.capture_edit_snapshot(idx);
-                        self.phase = .moving_anno;
+                        if (self.capture_edit_snapshot(idx)) self.phase = .moving_anno;
                         self.dirty_canvas = true;
                         self.dirty_toolbar = true;
                         self.dirty_layers = true;
@@ -1390,12 +1536,15 @@ pub const OverlaySession = struct {
         switch (self.phase) {
             .dragging_select => {
                 const moved = @abs(self.cursor.x - self.drag_anchor.x) > 3 or @abs(self.cursor.y - self.drag_anchor.y) > 3;
-                if (!moved and self.snap_count > 0) {
-                    self.selection = self.snap_rects[self.snap_index];
-                }
-                if (self.selection.width() < 4 or self.selection.height() < 4) {
+                if (!moved) self.selection = self.snap_at(self.drag_anchor);
+                if (!selectable(self.selection)) {
                     self.phase = .choosing;
                     self.selection = .{};
+                    self.snap_count = 0;
+                    self.snap_manual = false;
+                    if (self.platform.snap_query_async) |query| {
+                        query(self.platform.context, self.active_display, self.cursor, snap_trampoline, self);
+                    }
                 } else if (self.pending_action != .none) {
                     switch (self.pending_action) {
                         .save => _ = self.finish_quick_save(),
@@ -1443,16 +1592,16 @@ pub const OverlaySession = struct {
                 self.phase = .editing;
             },
             .moving_anno, .grabbing_endpoint => {
-                if (self.edit_snapshot) |before| {
-                    const a = self.annotations.items.items[self.picked_anno.?];
-                    if (std.meta.eql(before.start, a.start) and std.meta.eql(before.end, a.end) and std.meta.eql(before.lens_at, a.lens_at)) {
-                        self.clear_edit_snapshot();
-                        if (self.active_tool == .text and a.tool == .text) self.begin_typing(self.picked_anno.?);
-                    }
-                }
-                self.commit_edit_snapshot();
                 self.phase = .editing;
                 self.dirty_toolbar = true;
+                const before = self.edit_snapshot orelse return;
+                const idx = self.picked_anno orelse return self.clear_edit_snapshot();
+                if (idx >= self.annotations.items.items.len) return self.clear_edit_snapshot();
+                const a = &self.annotations.items.items[idx];
+                if (std.meta.eql(before.start, a.start) and std.meta.eql(before.end, a.end) and std.meta.eql(before.lens_at, a.lens_at)) {
+                    self.clear_edit_snapshot();
+                    if (self.active_tool == .text and a.tool == .text) self.begin_typing(idx);
+                } else self.commit_edit_snapshot();
             },
             else => {},
         }
@@ -1467,7 +1616,7 @@ pub const OverlaySession = struct {
     fn handle_double_click(self: *OverlaySession) void {
         if (self.phase != .editing or !self.cfg.auto_copy_on_double_click or self.is_editing_text()) return;
         if (self.over_bar(self.cursor) or !self.contains_cursor()) return;
-        switch (self.canvas_target(self.cursor, false)) {
+        switch (self.canvas_target(self.cursor)) {
             .box, .endpoint, .resize => return,
             .item => |idx| {
                 if (self.annotations.items.items[idx].tool == .text) self.begin_typing(idx);
@@ -1494,7 +1643,7 @@ pub const OverlaySession = struct {
 
             const state = self.current_prop_state();
             if (state.tool == .none or state.tool == .spot) return;
-            if (self.picked_anno) |idx| self.capture_edit_snapshot(idx);
+            if (self.picked_anno) |idx| if (!self.capture_edit_snapshot(idx)) return;
             self.set_size(state.size_value() + step * (if (state.tool == .lens) @as(i32, 100) else 1));
             if (self.tooltip_visible and self.hover.item == .slider) self.dirty_tooltip = true;
             self.commit_edit_snapshot();
@@ -1625,7 +1774,8 @@ pub const OverlaySession = struct {
             },
             .bring_front, .send_back => {
                 if (self.picked_anno) |idx| {
-                    self.picked_anno = self.annotations.reorder(self.allocator, idx, act == .bring_front) catch idx;
+                    if (act == .bring_front and !state.can_front or act == .send_back and !state.can_back) return;
+                    self.picked_anno = self.annotations.reorder(self.allocator, idx, act == .bring_front) catch return;
                     self.dirty_canvas = true;
                 }
                 return;
@@ -1635,10 +1785,11 @@ pub const OverlaySession = struct {
                 self.dirty_magnifier = true;
                 return;
             },
-            .text_bold, .text_italic, .text_shadow => {
+            .text_bold, .text_italic, .text_shadow, .text_outline => {
                 const flag: u8 = switch (act) {
                     .text_bold => annotation.TEXT_BOLD,
                     .text_italic => annotation.TEXT_ITALIC,
+                    .text_outline => annotation.TEXT_OUTLINE,
                     else => annotation.TEXT_SHADOW,
                 };
                 self.text_style = state.text_style ^ flag;
@@ -1669,7 +1820,7 @@ pub const OverlaySession = struct {
                     a.fill_style = self.fill_style;
                     a.stroke_color_rgb = self.stroke_color;
                 },
-                .text_bold, .text_italic, .text_shadow => {
+                .text_bold, .text_italic, .text_shadow, .text_outline => {
                     a.text_style = self.text_style;
                     self.measure_text(a);
                 },
@@ -1704,7 +1855,14 @@ pub const OverlaySession = struct {
         self.dirty_layers = true;
     }
 
-    // Read the measured endpoint again after typing, nudging or restyling.
+    fn place_text_cursor(self: *OverlaySession, extend: bool) void {
+        const a = &self.annotations.items.items[self.picked_anno.?];
+        const scale = self.displays.displays[@intCast(self.active_display)].scale_factor;
+        self.text_cursor.move(TextCursor.hit(a, self.platform, scale, self.cursor.x), extend);
+        self.dirty_canvas = true;
+    }
+
+    // Measure at the active insertion point, including after restyling.
     pub fn text_caret(self: *const OverlaySession, display: i32) ?Rect {
         if (display != self.active_display or self.phase != .editing or self.size_editor != null or
             self.bar_grab != null or self.popup.count != 0 or self.sampling_color or !self.is_editing_text()) return null;
@@ -1714,17 +1872,16 @@ pub const OverlaySession = struct {
     fn caret_rect(self: *const OverlaySession, idx: usize) Rect {
         const a = &self.annotations.items.items[idx];
         const scale = self.displays.displays[@intCast(self.active_display)].scale_factor;
-        return .{ .left = a.end.x, .top = a.start.y, .right = a.end.x + 2, .bottom = a.bounds(scale).bottom };
+        const x = a.text_x(self.platform, scale, self.text_cursor.offset);
+        return .{ .left = x, .top = a.start.y, .right = x + 2, .bottom = a.bounds(scale).bottom };
     }
 
     fn begin_typing(self: *OverlaySession, idx: usize) void {
         self.picked_anno = idx;
         self.typing_text = true;
         self.active_tool = .text;
-        if (self.platform.ime_set_caret) |ime_fn| {
-            ime_fn(self.platform.context, self.active_display, self.caret_rect(idx));
-        }
-        self.dirty_canvas = true;
+        self.text_cursor = .{};
+        self.place_text_cursor(false);
         self.dirty_toolbar = true;
         self.dirty_layers = true;
     }
@@ -1742,7 +1899,7 @@ pub const OverlaySession = struct {
         var anno = annotation.Annotation{
             .tool = self.active_tool,
             .color_rgb = self.cfg.palette[self.color_index],
-            .stroke_color_rgb = self.stroke_color,
+            .stroke_color_rgb = if (self.active_tool == .text) self.cfg.text_outline_color else self.stroke_color,
             .custom_size = self.custom_sizes[@backingInt(self.active_tool)],
             .size_index = self.size_index,
             .alpha = if (self.active_tool == .marker) self.marker_alpha else 255,
@@ -1773,12 +1930,12 @@ pub const OverlaySession = struct {
             anno.end = anno.start;
             self.annotations.push(self.allocator, anno) catch return;
             self.begin_typing(self.annotations.items.items.len - 1);
+            self.text_cursor.undo_len = self.annotations.undo_ops.items.len;
             return;
         }
 
         if (self.active_tool == .pen or self.active_tool == .marker) {
-            anno.stroke_points.append(self.allocator, @floatFromInt(self.cursor.x)) catch {};
-            anno.stroke_points.append(self.allocator, @floatFromInt(self.cursor.y)) catch {};
+            anno.append_point(self.allocator, self.cursor);
         }
 
         self.live_anno = anno;
@@ -1788,6 +1945,7 @@ pub const OverlaySession = struct {
 
     // Execute an action triggered by clicking a toolbar button.
     pub fn trigger_toolbar_button(self: *OverlaySession, btn: toolbar.ToolbarButtonId) void {
+        if (self.phase != .editing or self.sliding) return;
         self.set_hover(.{}, false);
         self.recent_brush = null;
         if (toolbar.button_to_tool(btn)) |tool| {
@@ -1796,6 +1954,7 @@ pub const OverlaySession = struct {
             self.active_tool = if (self.active_tool == tool) .none else tool;
             self.emit(.tool, @backingInt(self.active_tool));
             self.picked_anno = null;
+            self.typing_text = false;
             self.dirty_toolbar = true;
             self.dirty_layers = true;
             return;
@@ -1804,6 +1963,7 @@ pub const OverlaySession = struct {
             .action_undo => {
                 if (self.annotations.undo(self.allocator)) {
                     self.picked_anno = null;
+                    self.typing_text = false;
                     self.dirty_canvas = true;
                     self.dirty_toolbar = true;
                     self.dirty_layers = true;
@@ -1812,6 +1972,7 @@ pub const OverlaySession = struct {
             .action_redo => {
                 if (self.annotations.redo(self.allocator)) {
                     self.picked_anno = null;
+                    self.typing_text = false;
                     self.dirty_canvas = true;
                     self.dirty_toolbar = true;
                     self.dirty_layers = true;
@@ -1918,10 +2079,51 @@ pub const OverlaySession = struct {
     const Image = struct { pixels: []u32, width: i32, height: i32 };
 
     pub fn build_output_image(self: *OverlaySession) ?Image {
+        if (self.pin_edit) {
+            if (self.displays.pin_pixels) |pixels| return self.compose_pin(pixels);
+        }
         return self.compose(false);
     }
 
-    fn compose(self: *OverlaySession, transparent: bool) ?Image {
+    // Render scaled pins once at source resolution. Never resample the
+    // preview into the saved image or change the editor's undo snapshots.
+    fn compose_pin(self: *OverlaySession, pixels: [*]const u32) ?Image {
+        const size = self.displays.pin_size;
+        const w = size.width;
+        const h = size.height;
+        const sel = self.selection;
+        const sx = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(sel.width()));
+        const sy = @as(f32, @floatFromInt(h)) / @as(f32, @floatFromInt(sel.height()));
+        const scale = self.displays.displays[0].scale_factor * (if (w >= h) sx else sy);
+        var scaled = annotation.AnnotationList{};
+        defer scaled.deinit(self.allocator);
+        scaled.items.ensureTotalCapacity(self.allocator, self.annotations.items.items.len) catch return null;
+        for (self.annotations.items.items) |*a| {
+            var copy = a.clone(self.allocator) catch return null;
+            copy.translate(-sel.left, -sel.top);
+            copy.start = scale_point(copy.start, sx, sy);
+            copy.end = scale_point(copy.end, sx, sy);
+            if (a.lens_at) |pt| copy.lens_at = scale_point(.{ .x = pt.x - sel.left, .y = pt.y - sel.top }, sx, sy);
+            for (copy.stroke_points.items, 0..) |*v, i| v.* *= if (i % 2 == 0) sx else sy;
+            copy.measure_text(self.platform, scale);
+            scaled.items.appendAssumeCapacity(copy);
+        }
+        const out = self.allocator.dupe(u32, pixels[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h))]) catch return null;
+        var dst = draw.Surface{ .pixels = out.ptr, .stride = w, .clip = .{ .right = w, .bottom = h } };
+        var bg = dst;
+        bg.pixels = @constCast(pixels);
+        scaled.render_all(null, &dst, &bg, scale, self.platform);
+        return .{ .pixels = out, .width = w, .height = h };
+    }
+
+    fn scale_point(p: Point, sx: f32, sy: f32) Point {
+        return .{
+            .x = @intFromFloat(@round(@as(f32, @floatFromInt(p.x)) * sx)),
+            .y = @intFromFloat(@round(@as(f32, @floatFromInt(p.y)) * sy)),
+        };
+    }
+
+    pub fn compose(self: *OverlaySession, transparent: bool) ?Image {
         const disp = self.ensure_cpu_pixels() orelse return null;
         const sel = self.rotation.bounds(self.selection, .{ .left = 0, .top = 0, .right = disp.pixel_width, .bottom = disp.pixel_height });
         const w = sel.width();
@@ -2356,6 +2558,11 @@ pub const OverlaySession = struct {
             return;
         }
 
+        if (self.dirty_canvas) {
+            if (self.platform.ime_set_caret) |ime| {
+                if (self.text_caret(self.active_display)) |caret| ime(self.platform.context, self.active_display, caret);
+            }
+        }
         const layer_get = self.platform.layer_get orelse return;
         const set_box = self.platform.layer_set_box orelse return;
         const upload = self.platform.layer_upload_dirty;
@@ -2377,13 +2584,13 @@ pub const OverlaySession = struct {
             const dim_l = layer_get(self.platform.context, disp_idx, .dim_left);
             const dim_r = layer_get(self.platform.context, disp_idx, .dim_right);
 
-            if (has_sel and !rotated) {
+            if (has_sel and !rotated and !self.pin_edit) {
                 set_box(self.platform.context, dim_t, .{ .left = 0, .top = 0, .right = full.right, .bottom = sel.top }, 255, sel.top > 0);
                 set_box(self.platform.context, dim_b, .{ .left = 0, .top = sel.bottom, .right = full.right, .bottom = full.bottom }, 255, sel.bottom < full.bottom);
                 set_box(self.platform.context, dim_l, .{ .left = 0, .top = sel.top, .right = sel.left, .bottom = sel.bottom }, 255, sel.left > 0);
                 set_box(self.platform.context, dim_r, .{ .left = sel.right, .top = sel.top, .right = full.right, .bottom = sel.bottom }, 255, sel.right < full.right);
             } else {
-                set_box(self.platform.context, dim_t, full, 255, !self.color_pick_only);
+                set_box(self.platform.context, dim_t, full, 255, !self.color_pick_only and !self.pin_edit);
                 set_box(self.platform.context, dim_b, .{}, 255, false);
                 set_box(self.platform.context, dim_l, .{}, 255, false);
                 set_box(self.platform.context, dim_r, .{}, 255, false);
@@ -2484,7 +2691,24 @@ pub const OverlaySession = struct {
                     self.annotations.render_all(live_ptr, &surf, bg_ptr, s, self.platform);
                     if (self.picked_anno) |p_idx| {
                         if (p_idx < self.annotations.items.items.len) {
-                            self.annotations.items.items[p_idx].render_pick_handles(&surf, s);
+                            const picked = &self.annotations.items.items[p_idx];
+                            picked.render_pick_handles(&surf, s);
+                            // Editing feedback belongs only on the preview canvas.
+                            if (self.is_editing_text()) {
+                                const caret = self.caret_rect(p_idx);
+                                if (self.text_cursor.anchor != self.text_cursor.offset) {
+                                    const x = picked.text_x(self.platform, s, self.text_cursor.anchor);
+                                    draw.fill_rect_alpha(&surf, .{
+                                        .left = @min(x, caret.left),
+                                        .right = @max(x, caret.left),
+                                        .top = caret.top,
+                                        .bottom = picked.end.y,
+                                    }, 0x1a8cff, 96);
+                                } else if (self.platform.ime_set_caret != null) {
+                                    // AppKit draws its own caret with the composition layer.
+                                    draw.fill_rect(&surf, caret, 0x1a8cff);
+                                }
+                            }
                         }
                     }
                     const layer = layer_get(self.platform.context, disp_idx, .canvas);
@@ -2717,11 +2941,11 @@ pub const OverlaySession = struct {
     }
 
     // Snapshot annotation before a drag/endpoint edit so the whole drag is 1 undo op.
-    fn capture_edit_snapshot(self: *OverlaySession, idx: usize) void {
+    fn capture_edit_snapshot(self: *OverlaySession, idx: usize) bool {
         self.clear_edit_snapshot();
-        if (idx < self.annotations.items.items.len) {
-            self.edit_snapshot = self.annotations.items.items[idx].clone(self.allocator) catch null;
-        }
+        if (idx >= self.annotations.items.items.len) return false;
+        self.edit_snapshot = self.annotations.items.items[idx].clone(self.allocator) catch return false;
+        return true;
     }
 
     // Commit saved drag snapshot into undo history.
@@ -2729,7 +2953,10 @@ pub const OverlaySession = struct {
         if (self.edit_snapshot) |snap| {
             self.edit_snapshot = null;
             if (self.picked_anno) |idx| {
-                self.annotations.record_edit(self.allocator, idx, snap) catch {};
+                self.annotations.record_edit(self.allocator, idx, snap) catch {
+                    // The list restored the original annotation. Repaint over the drag preview.
+                    self.dirty_canvas = true;
+                };
             } else {
                 var owned = snap;
                 owned.deinit(self.allocator);
@@ -2751,15 +2978,6 @@ pub const OverlaySession = struct {
         }
     }
 };
-
-// Pop one complete UTF-8 codepoint from the end of a byte ArrayList.
-fn pop_utf8_char(list: *std.ArrayList(u8)) void {
-    while (list.items.len > 0) {
-        const b = list.pop().?;
-        // Stop once we remove the leading byte (not a 10xxxxxx continuation byte).
-        if ((b & 0xC0) != 0x80) break;
-    }
-}
 
 fn snap_trampoline(display_index: i32, rects: [*]const Rect, rect_count: i32, user_data: ?*anyopaque) callconv(.c) void {
     const ptr = user_data orelse return;

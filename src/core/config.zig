@@ -293,6 +293,7 @@ pub const Config = struct {
     brush_tool: u8 = 5,
     stroke_choice: u8 = 0,
     text_style: u8 = annotation.TEXT_SHADOW,
+    text_outline_color: u32 = 0,
     capture_gdi: bool = false,
     hdr_output: bool = false,
     uniform_arrow: bool = false,
@@ -431,6 +432,7 @@ pub const Config = struct {
                 self.brush_tool = def.brush_tool;
                 self.stroke_choice = def.stroke_choice;
                 self.text_style = def.text_style;
+                self.text_outline_color = def.text_outline_color;
                 self.palette = def.palette;
                 self.capture_gdi = def.capture_gdi;
                 self.hdr_output = def.hdr_output;
@@ -514,6 +516,7 @@ pub const Config = struct {
         brush_tool: u8,
         stroke_choice: u8,
         text_style: u8,
+        text_outline_color: u32,
     };
 
     pub fn tools(self: *const Config) Tools {
@@ -532,7 +535,7 @@ pub const Config = struct {
     // Only cache the last-used variants when the user opts in.
     pub fn tool_settings_changed(self: *const Config, saved: *const Tools) bool {
         return self.picker_hex_default != saved.picker_hex_default or self.arrow_uniform() != saved.uniform_arrow or
-            !std.mem.eql(u32, &self.palette, &saved.palette) or
+            self.text_outline_color != saved.text_outline_color or !std.mem.eql(u32, &self.palette, &saved.palette) or
             (self.remember_tools and (self.shape_tool != saved.shape_tool or
                 self.brush_tool != saved.brush_tool or self.stroke_choice != saved.stroke_choice or self.text_style != saved.text_style));
     }
@@ -541,7 +544,7 @@ pub const Config = struct {
         ini_file.parse(self, text);
     }
 
-    // Write only changed settings, retaining comments and other sections.
+    // Write changed settings, retaining section contents and other sections.
     pub fn merge_ini(self: *const Config, original: []const u8, out_buf: []u8) ![]const u8 {
         return ini_file.merge(self, null, original, out_buf);
     }

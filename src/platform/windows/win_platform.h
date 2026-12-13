@@ -63,6 +63,7 @@ typedef struct {
     int32_t pixel_width;
     int32_t pixel_height;
     HBITMAP screen_dib;
+    HBITMAP editor_dib;
     uint32_t *screen_pixels;
     int32_t screen_stride;
     struct ID3D11Texture2D *staging;

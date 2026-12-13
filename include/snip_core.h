@@ -159,6 +159,7 @@ int32_t snip_core_record_bar(const snip_record_bar_t *bar, float scale,
 enum { SNIP_PIN_CW = 1, SNIP_PIN_CCW, SNIP_PIN_FLIP_X, SNIP_PIN_FLIP_Y };
 bool snip_core_pin_transform(uint32_t *dst, const uint32_t *src, int32_t width, int32_t height, uint32_t op);
 float snip_core_pin_zoom(float current, int32_t steps, int32_t longest);
+snip_rect_t snip_core_pin_frame(snip_rect_t view, int32_t width, int32_t height);
 bool snip_core_pin_edit(snip_rect_t frame);
 uint32_t snip_core_pin_key(uint32_t key, uint32_t modifiers);
 void snip_core_pin_label(uint32_t command, char label[32]);
@@ -204,6 +205,8 @@ void snip_core_set_pictures(const char *path);
 size_t snip_core_config_snapshot(char *out, size_t capacity);
 void snip_core_reload_config(void);
 const char *snip_core_block_apps(void);
+bool snip_core_set_block_apps(const char *text);
+snip_rect_t snip_core_prefs_apps_rect(void);
 const char *snip_core_last_dir(void);
 void snip_core_set_last_dir(const char *path);
 const char *snip_core_output_dir(bool recording);

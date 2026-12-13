@@ -448,6 +448,8 @@ SYM(snip_avx2_blend_mask_span):
 
 #if defined(__APPLE__)
 .section __TEXT,__const
+#elif WIN64_ABI
+.section .rdata,"dr"
 #else
 .section .rodata
 #endif

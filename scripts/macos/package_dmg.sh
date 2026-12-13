@@ -21,7 +21,9 @@ xcrun clang -fobjc-arc -framework Cocoa scripts/macos/dmg_background.m -o "$stag
 hdiutil create -quiet -size 8m -fs HFS+ -volname sniplite "$stage/install.dmg"
 hdiutil attach -quiet -noautoopen -mountpoint "$volume" "$stage/install.dmg"
 mounted=true
-ditto "$app" "$volume/sniplite.app"
+# Cloud folders can attach Finder metadata after the app is signed.
+ditto --norsrc --noextattr "$app" "$volume/sniplite.app"
+codesign --verify --strict "$volume/sniplite.app"
 ln -s /Applications "$volume/Applications"
 mkdir "$volume/.background"
 "$stage/background" "$volume/.background/install.tiff"

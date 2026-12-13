@@ -237,9 +237,41 @@ bool macos_hdr_output(void *ctx, const uint8_t *png, size_t length, int32_t mode
 
 static SnipPinPanel *editingPin;
 static NSScreen *editingScreen;
+static snip_rect_t editingFrame;
+static id pinMotion, outsideMotion;
+
+/* Layer-hosted panels can intercept clicks even where their alpha is zero.
+ * Limit input to the image and visible controls, keeping drags captured. */
+static void pin_hit_test(macos_display_slot_t *slot, NSPoint pt) {
+    NSPanel *panel = (__bridge NSPanel *)slot->overlay_panel;
+    int x = (int)floor(pt.x * slot->scale_factor), y = (int)floor(pt.y * slot->scale_factor);
+    BOOL hit = x >= editingFrame.left && x < editingFrame.right && y >= editingFrame.top && y < editingFrame.bottom;
+    for (int i = SNIP_LAYER_TOOLBAR; !hit && i < SNIP_LAYER_COUNT; ++i) {
+        CALayer *layer = (__bridge CALayer *)slot->layers[i];
+        hit = !layer.hidden && CGRectContainsPoint(layer.frame, pt);
+    }
+    if (panel.ignoresMouseEvents == hit) panel.ignoresMouseEvents = !hit;
+}
+
+static void track_pin(macos_display_slot_t *slot) {
+    void (^update)(NSEvent *) = ^(NSEvent *event) {
+        (void)event;
+        NSPanel *panel = (__bridge NSPanel *)slot->overlay_panel;
+        if (!editingPin || !panel || macos_dialog_active() || NSEvent.pressedMouseButtons) return;
+        pin_hit_test(slot, [panel.contentView convertPoint:panel.mouseLocationOutsideOfEventStream fromView:nil]);
+    };
+    outsideMotion = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:update];
+    if (!outsideMotion) return;
+    pinMotion = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseUp
+        handler:^NSEvent *(NSEvent *event) {
+            update(event);
+            return event;
+        }];
+    update(nil);
+}
 
 /* Materialize BGRA only for commands that operate on the original pixels. */
-static uint32_t *pin_pixels(CGImageRef image, int w, int h, int x, int y) {
+static uint32_t *pin_pixels(CGImageRef image, int w, int h, snip_rect_t box) {
     if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / sizeof(uint32_t) / (size_t)h) return NULL;
     uint32_t *pixels = calloc((size_t)w * h, sizeof(*pixels));
     if (!pixels) return NULL;
@@ -251,12 +283,7 @@ static uint32_t *pin_pixels(CGImageRef image, int w, int h, int x, int y) {
         free(pixels);
         return NULL;
     }
-    int iw = (int)CGImageGetWidth(image), ih = (int)CGImageGetHeight(image);
-    if (iw != w || ih != h) {
-        CGContextSetRGBFillColor(dc, 0.19, 0.19, 0.19, 1);
-        CGContextFillRect(dc, CGRectMake(0, 0, w, h));
-    }
-    CGContextDrawImage(dc, CGRectMake(x, h - y - ih, iw, ih), image);
+    CGContextDrawImage(dc, CGRectMake(box.left, h - box.bottom, box.right - box.left, box.bottom - box.top), image);
     CGContextRelease(dc);
     return pixels;
 }
@@ -276,8 +303,9 @@ bool macos_pin_capture_begin(void *ctx, snip_display_list_t *list) {
     CGFloat scale = screen.backingScaleFactor;
     int w = (int)llround(screen.frame.size.width * scale), h = (int)llround(screen.frame.size.height * scale);
     int iw = (int)CGImageGetWidth(editingPin.pinImage), ih = (int)CGImageGetHeight(editingPin.pinImage);
-    if (w < iw || h < ih) return false;
-    uint32_t *pixels = pin_pixels(editingPin.pinImage, w, h, (w - iw) / 2, (h - ih) / 2);
+    snip_rect_t box = editingFrame;
+    if (box.right > w || box.bottom > h) return false;
+    uint32_t *pixels = pin_pixels(editingPin.pinImage, w, h, box);
     if (!pixels) return false;
     /* The display borrows the same bytes as the image provider. Only
      * the provider releases them when the editor and layers are done. */
@@ -285,6 +313,15 @@ bool macos_pin_capture_begin(void *ctx, snip_display_list_t *list) {
     if (!image) return false;
     macos_display_slot_t *slot = &mac->slots[0];
     *slot = (macos_display_slot_t){0};
+    if (iw != box.right - box.left || ih != box.bottom - box.top) {
+        slot->cpu_pixels = pin_pixels(editingPin.pinImage, iw, ih, (snip_rect_t){0, 0, iw, ih});
+        if (!slot->cpu_pixels) {
+            CGImageRelease(image);
+            return false;
+        }
+        list->pin_pixels = slot->cpu_pixels;
+        list->pin_size = (snip_size_t){iw, ih};
+    }
     slot->screen = screen;
     slot->cg_display_id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
     slot->captured_image = image;
@@ -306,6 +343,9 @@ bool macos_pin_capture_begin(void *ctx, snip_display_list_t *list) {
 
 void macos_pin_edit_end(void) {
     SnipPinPanel *panel = editingPin;
+    if (pinMotion) [NSEvent removeMonitor:pinMotion];
+    if (outsideMotion) [NSEvent removeMonitor:outsideMotion];
+    pinMotion = outsideMotion = nil;
     editingPin = nil;
     editingScreen = nil;
     if (panel) [panel makeKeyAndOrderFront:nil];
@@ -459,7 +499,7 @@ void macos_pin_edit_end(void) {
 
 - (void)onTransform:(NSMenuItem *)item {
     int w = (int)CGImageGetWidth(self.pinImage), h = (int)CGImageGetHeight(self.pinImage);
-    uint32_t *src = pin_pixels(self.pinImage, w, h, 0, 0);
+    uint32_t *src = pin_pixels(self.pinImage, w, h, (snip_rect_t){0, 0, w, h});
     if (!src) return;
     uint32_t *dst = malloc((size_t)w * h * sizeof(*dst));
     if (snip_core_pin_transform(dst, src, w, h, (uint32_t)item.tag)) {
@@ -479,24 +519,27 @@ void macos_pin_edit_end(void) {
     (void)sender;
     if (editingPin || snip_core_is_capturing()) return;
     NSScreen *screen = self.screen ?: [NSScreen mainScreen];
-    int sw = (int)llround(screen.frame.size.width * screen.backingScaleFactor);
-    int sh = (int)llround(screen.frame.size.height * screen.backingScaleFactor);
-    int w = (int)CGImageGetWidth(self.pinImage), h = (int)CGImageGetHeight(self.pinImage);
-    if (w > sw || h > sh) {
-        [self showBadge:macos_label("Image too large")];
-        return;
-    }
-    int x = (sw - w) / 2, y = (sh - h) / 2;
+    CGFloat scale = screen.backingScaleFactor;
+    NSRect bounds = screen.frame, pin = self.frame;
+    snip_rect_t view = {
+        (int)llround((NSMinX(pin) - NSMinX(bounds)) * scale),
+        (int)llround((NSMaxY(bounds) - NSMaxY(pin)) * scale),
+        (int)llround((NSMaxX(pin) - NSMinX(bounds)) * scale),
+        (int)llround((NSMaxY(bounds) - NSMinY(pin)) * scale)
+    };
+    editingFrame = snip_core_pin_frame(view, (int)llround(NSWidth(bounds) * scale), (int)llround(NSHeight(bounds) * scale));
     editingPin = self;
     editingScreen = screen;
-    [self orderOut:nil];
-    if (!snip_core_pin_edit((snip_rect_t){x, y, x + w, y + h})) macos_pin_edit_end();
+    if (snip_core_pin_edit(editingFrame)) {
+        [self orderOut:nil];
+        track_pin(&self.macContext->slots[0]);
+    } else macos_pin_edit_end();
 }
 
 - (void)onMenuOCR:(id)sender {
     (void)sender;
     int w = (int)CGImageGetWidth(self.pinImage), h = (int)CGImageGetHeight(self.pinImage);
-    uint32_t *src = pin_pixels(self.pinImage, w, h, 0, 0);
+    uint32_t *src = pin_pixels(self.pinImage, w, h, (snip_rect_t){0, 0, w, h});
     if (src) {
         if (!snip_core_pin_ocr(src, w, h)) NSBeep();
         free(src);
@@ -602,6 +645,7 @@ void macos_pin_edit_end(void) {
 }
 
 - (void)closePin {
+    if (editingPin == self) snip_core_cancel_capture();
     [self.badgeTimer invalidate];
     NSMutableArray *pins = (__bridge NSMutableArray *)self.macContext->pin_windows;
     if (pins.count == 1) self.macContext->pins_hidden = NO;
@@ -1527,7 +1571,8 @@ static double prefs_now_ms(void) {
 }
 
 /* Native AppKit host view rendering the shared Zig Preferences canvas + 320ms ink ripple. */
-@interface SnipPrefsCanvasView : NSView <NSWindowDelegate>
+@interface SnipPrefsCanvasView : NSView <NSWindowDelegate, NSTextFieldDelegate>
+@property (nonatomic, strong) NSTextField *apps;
 @property (nonatomic, assign) macos_context_t *macContext;
 @property (nonatomic, strong) NSTimer *rippleTimer;
 @property (nonatomic, strong) NSView *permissionPane;
@@ -1544,6 +1589,36 @@ static double prefs_now_ms(void) {
 
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
+
+- (void)resetApps {
+    self.apps.stringValue = [NSString stringWithUTF8String:snip_core_block_apps()];
+}
+
+- (void)applyApps:(id)sender {
+    (void)sender;
+    if (!self.apps || !snip_core_set_block_apps(self.apps.stringValue.UTF8String)) {
+        NSBeep();
+        return;
+    }
+    [self.window makeFirstResponder:self];
+    [self resetApps];
+    macos_apply_preferences();
+}
+
+- (void)controlTextDidBeginEditing:(NSNotification *)note {
+    (void)note;
+    snip_core_prefs_blur();
+    [self renderFrame];
+}
+
+- (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)command {
+    (void)control;
+    (void)textView;
+    if (command != @selector(cancelOperation:)) return NO;
+    [self.window makeFirstResponder:self];
+    [self resetApps];
+    return YES;
+}
 
 - (void)dealloc {
     [self.rippleTimer invalidate];
@@ -1619,6 +1694,27 @@ static double prefs_now_ms(void) {
             [CATransaction commit];
             CGImageRelease(img);
         }
+    }
+
+    snip_rect_t apps = snip_core_prefs_apps_rect();
+    if (apps.right > apps.left) {
+        if (!self.apps) {
+            self.apps = [NSTextField new];
+            self.apps.bordered = NO;
+            self.apps.drawsBackground = NO;
+            self.apps.usesSingleLineMode = YES;
+            self.apps.lineBreakMode = NSLineBreakByClipping;
+            self.apps.delegate = self;
+            self.apps.target = self;
+            self.apps.action = @selector(applyApps:);
+            [self resetApps];
+            [self addSubview:self.apps];
+        }
+        self.apps.frame = NSMakeRect(apps.left / scale + 6, (apps.top + apps.bottom) / (2 * scale) - 9,
+                                     (apps.right - apps.left) / scale - 12, 18);
+    } else if (self.apps) {
+        [self.apps removeFromSuperview];
+        self.apps = nil;
     }
 
     snip_rect_t slot = snip_core_prefs_permission_rect();
@@ -1707,6 +1803,12 @@ static double prefs_now_ms(void) {
         case 13:
             [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/MrTangLuyao/sniplite/releases/latest"]];
             break;
+        case 16:
+            [self applyApps:nil];
+            break;
+        case 17:
+            [self resetApps];
+            break;
         case 14:
         case 15:
             macos_ocr_change(act == 14);
@@ -1726,6 +1828,7 @@ static double prefs_now_ms(void) {
         [macos_cursor(snip_core_prefs_cursor(px, py), scale, 0) set];
         return;
     }
+    if (kind == SNIP_POINTER_DOWN && self.apps.currentEditor) [self.window makeFirstResponder:self];
     uint32_t act = snip_core_prefs_mouse(kind, px, py, wheel, prefs_now_ms());
     if (kind == SNIP_POINTER_DOWN) macos_apply_preferences();
     [self renderFrame];
@@ -1824,6 +1927,8 @@ static double prefs_now_ms(void) {
     self.rippleTimer = nil;
     [self.permissionPane removeFromSuperview];
     self.permissionPane = nil;
+    [self.apps removeFromSuperview];
+    self.apps = nil;
     snip_core_prefs_blur();
     macos_apply_preferences();
     free(self.pixelBuf);

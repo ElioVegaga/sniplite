@@ -58,7 +58,9 @@ pub const Locale = struct {
 };
 
 const columns = 8;
-var offsets: [catalog.total * columns]u16 = undefined;
+// Keep compact offsets relative to each language, even beyond 64 KiB total.
+var bases: [columns]usize = undefined;
+var offsets: [columns][catalog.total]u16 = undefined;
 var strings: [catalog.size]u8 = undefined;
 var ready = std.atomic.Value(u8).init(0);
 
@@ -82,9 +84,12 @@ fn ensure_catalog() void {
     }
     if (!unpack()) unreachable;
     var i: usize = 0;
-    for (&offsets) |*offset| {
-        offset.* = @intCast(i);
-        i += (std.mem.indexOfScalar(u8, strings[i..], 0) orelse unreachable) + 1;
+    for (&bases, &offsets) |*base, *column| {
+        base.* = i;
+        for (column) |*offset| {
+            offset.* = @intCast(i - base.*);
+            i += (std.mem.indexOfScalar(u8, strings[i..], 0) orelse unreachable) + 1;
+        }
     }
     std.debug.assert(i == strings.len);
     ready.store(2, .release);
@@ -93,7 +98,7 @@ fn ensure_catalog() void {
 fn lookup(row: usize, lang: config.Language) [*:0]const u8 {
     ensure_catalog();
     const col: usize = @intCast(@max(0, @backingInt(lang) - 1));
-    return @ptrCast(&strings[offsets[col * catalog.total + row]]);
+    return @ptrCast(&strings[bases[col] + offsets[col][row]]);
 }
 
 pub fn text(lang: config.Language, id: StringId) [*:0]const u8 {

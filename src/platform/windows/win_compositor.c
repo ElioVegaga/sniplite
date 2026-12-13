@@ -7,6 +7,7 @@
 #include "win_platform.h"
 #include <assert.h>
 #include <commdlg.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windowsx.h>
@@ -71,7 +72,7 @@ static inline uint32_t scale_byte(uint32_t v, uint32_t alpha) {
     return (t + (t >> 8)) >> 8;
 }
 
-/* Premultiplied Porter-Duff Source-Over on an opaque captured background. */
+/* Premultiplied Porter-Duff Source-Over on a captured desktop or transparent editor. */
 static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t opacity) {
     uint32_t a = src >> 24;
     if (!a) return dst;
@@ -90,7 +91,8 @@ static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t opacity)
     b += scale_byte(dst & 255u, inv);
     g += scale_byte((dst >> 8) & 255u, inv);
     r += scale_byte((dst >> 16) & 255u, inv);
-    return 0xFF000000u | (min(r, 255u) << 16) | (min(g, 255u) << 8) | min(b, 255u);
+    a += scale_byte(dst >> 24, inv);
+    return (a << 24) | (min(r, 255u) << 16) | (min(g, 255u) << 8) | min(b, 255u);
 }
 
 static inline snip_rect_t intersect_rect(snip_rect_t a, snip_rect_t b) {
@@ -172,7 +174,7 @@ static void collect_damage(damage_t *damage, win_layer_t *layer) {
 }
 
 /* Restore captured pixels, then composite visible layers in z-order inside one strip. */
-static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty) {
+static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty, uint32_t *output, size_t pitch) {
     size_t stride = (size_t)slot->screen_stride;
     size_t width = (size_t)(dirty.right - dirty.left);
     /* The four disjoint dim masks surround the selection. Any one can cover
@@ -192,7 +194,7 @@ static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty) {
     size_t span = width == stride ? width * rows : width;
     if (width == stride) rows = 1;
     for (size_t i = 0; i < rows; i++) {
-        uint32_t *dst = slot->back_pixels + i * span;
+        uint32_t *dst = output + i * pitch;
         if (first == SNIP_LAYER_CANVAS) snip_core_dim_row(dst, base + i * stride, span);
         else memcpy(dst, base + i * stride, span * sizeof(uint32_t));
     }
@@ -217,7 +219,7 @@ static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty) {
 
         size_t n = (size_t)(r.right - r.left);
         for (int32_t y = r.top; y < r.bottom; y++) {
-            uint32_t *dst = slot->back_pixels + (size_t)(y - dirty.top) * width + (size_t)(r.left - dirty.left);
+            uint32_t *dst = output + (size_t)(y - dirty.top) * pitch + (size_t)(r.left - dirty.left);
             if (layer->is_solid) {
                 uint32_t color = layer->solid_bgra;
                 if (color == 0x70000000u && layer->opacity == 255) {
@@ -251,7 +253,7 @@ static bool present_rect(win_display_slot_t *slot, HDC dc, snip_rect_t rect) {
         band.bottom = min(rect.top + rows, rect.bottom);
         int32_t height = band.bottom - band.top;
         bmi.bmiHeader.biHeight = -height;
-        composite_rect(slot, band);
+        composite_rect(slot, band, slot->back_pixels, width);
         if (!SetDIBitsToDevice(dc, rect.left, rect.top, width, height, 0, 0, 0, height,
                                slot->back_pixels, &bmi, DIB_RGB_COLORS)) return false;
         rect.top = band.bottom;
@@ -295,7 +297,28 @@ static void present_display(win_display_slot_t *slot) {
         layer->dirty = false;
         layer->dirty_rect = (snip_rect_t){ 0 };
     }
-    if (!damage.count || !IsWindowVisible(slot->overlay_hwnd)) return;
+    if (!damage.count) return;
+    if (slot->editor_dib) {
+        /* Keep a premultiplied surface for per-pixel hit testing. A hover
+         * only updates the dirty toolbar, even on a 4K display. */
+        snip_rect_t box = damage.rects[0];
+        for (int i = 0; i < damage.count; ++i) {
+            snip_rect_t r = damage.rects[i];
+            box = union_rect(box, r);
+            composite_rect(slot, r, slot->back_pixels + (size_t)r.top * slot->pixel_width + r.left, slot->pixel_width);
+        }
+        HDC dc = CreateCompatibleDC(NULL);
+        POINT origin = {0};
+        SIZE size = {slot->pixel_width, slot->pixel_height};
+        RECT dirty = {box.left, box.top, box.right, box.bottom};
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UPDATELAYEREDWINDOWINFO info = {sizeof(info), NULL, NULL, &size, dc, &origin, 0, &blend, ULW_ALPHA, &dirty};
+        if (!dc || !SelectObject(dc, slot->editor_dib) || !UpdateLayeredWindowIndirect(slot->overlay_hwnd, &info))
+            PostMessageW(slot->overlay_hwnd, WM_CLOSE, 0, 0);
+        if (dc) DeleteDC(dc);
+        return;
+    }
+    if (!IsWindowVisible(slot->overlay_hwnd)) return;
     HDC dc = GetDC(slot->overlay_hwnd);
     if (dc != NULL) {
         for (int32_t i = 0; i < damage.count; i++) {
@@ -465,6 +488,28 @@ static void show_picker(win_context_t *win) {
     }
 }
 
+/* Release clipboard ownership before an IME commit can repaint the overlay. */
+static void paste_annotation_text(HWND hwnd) {
+    if (!OpenClipboard(hwnd)) return;
+    HANDLE data = GetClipboardData(CF_UNICODETEXT);
+    const WCHAR *text = data ? GlobalLock(data) : NULL;
+    char *utf8 = NULL;
+    int len = 0;
+    if (text) {
+        size_t cap = GlobalSize(data) / sizeof(WCHAR), n = 0;
+        while (n < cap && n < INT_MAX && text[n]) ++n;
+        if (n && n < cap && n < INT_MAX) {
+            int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, (int)n, NULL, 0, NULL, NULL);
+            if (bytes && (utf8 = malloc((size_t)bytes)))
+                len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, (int)n, utf8, bytes, NULL, NULL);
+        }
+        GlobalUnlock(data);
+    }
+    CloseClipboard();
+    if (len) snip_core_on_text_input(utf8, (size_t)len);
+    free(utf8);
+}
+
 /* Dispatch overlay window input messages directly into the shared Zig core. */
 static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     win_display_slot_t *slot = (win_display_slot_t *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -477,6 +522,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT: {
+            if (slot->editor_dib) return DefWindowProcW(hwnd, msg, wparam, lparam);
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(hwnd, &ps);
             RECT r = ps.rcPaint;
@@ -582,6 +628,12 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             if ((wparam == VK_SHIFT || wparam == VK_TAB) && (lparam & (1u << 30))) return 0;
             if (msg == WM_SYSKEYDOWN && wparam == VK_F4) wparam = VK_ESCAPE;
             snip_key_event_t ev = { disp_idx, translate_vk(wparam), query_win_modifiers(), true, (uint32_t)wparam };
+            snip_rect_t caret;
+            if (wparam == 'V' && (ev.modifiers & (SNIP_MOD_CTRL | SNIP_MOD_ALT)) == SNIP_MOD_CTRL &&
+                snip_core_text_caret(disp_idx, &caret)) {
+                paste_annotation_text(hwnd);
+                return 0;
+            }
             snip_core_on_key(&ev);
             refresh_cursor(hwnd, disp_idx);
             return 0;
@@ -594,7 +646,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             }
             wchar_t pair[2] = { slot->high_surrogate, wc };
             slot->high_surrogate = 0;
-            if (wc >= 32) {
+            if (wc >= 32 && wc != 127) {
                 char utf8[8];
                 int units = pair[0] && IS_LOW_SURROGATE(wc) ? 2 : 1;
                 int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, pair + 2 - units, units, utf8, sizeof(utf8), NULL, NULL);
@@ -639,7 +691,7 @@ bool win_overlay_open(win_context_t *win) {
     for (int32_t i = 0; i < win->display_count; i++) {
         win_display_slot_t *slot = &win->slots[i];
         HWND hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | (live ? WS_EX_LAYERED : 0),
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | (live || slot->editor_dib ? WS_EX_LAYERED : 0),
             OVERLAY_CLASS,
             L"sniplite",
             WS_POPUP,

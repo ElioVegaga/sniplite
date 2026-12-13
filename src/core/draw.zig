@@ -29,7 +29,7 @@ pub const Surface = struct {
 };
 
 // Reusable coverage row buffer for scanline rasterization without heap churn.
-const MAX_SCAN_WIDTH = 8192;
+pub const MAX_SCAN_WIDTH = 8192;
 const Vec4 = @Vector(4, f32);
 
 // Convert to the integer scanline boundary directly on baseline x86,
@@ -475,7 +475,7 @@ pub fn draw_convex_polygon(
         const inv = if (len > 1e-6) winding / len else 0.0;
         nx[i] = -ey * inv;
         ny[i] = ex * inv;
-        nd[i] = -(nx[i] * xy[i * 2] + ny[i] * xy[i * 2 + 1]);
+        nd[i] = if (inv == 0) std.math.inf(f32) else -(nx[i] * xy[i * 2] + ny[i] * xy[i * 2 + 1]);
     }
 
     var mask_row: [MAX_SCAN_WIDTH]u8 = undefined;
@@ -497,6 +497,74 @@ pub fn draw_convex_polygon(
     }
 }
 
+pub fn arrow_head_length(len: f32, width: f32) f32 {
+    return @min(len * 0.45, @max(width * 4.5, 16.0));
+}
+
+// Use the same wings, notch and shaft profile for rendering and picking.
+pub const ArrowShape = struct {
+    const slope = 0.46;
+    const back = 0.24 / slope;
+
+    len: f32,
+    notch: f32,
+    shaft: f32,
+    half: f32,
+    tail: f32,
+    taper: f32,
+    uniform: bool,
+    pattern: u8,
+    count: f32,
+    step: f32,
+    dash: f32,
+    pad: f32,
+
+    pub fn init(len: f32, width: f32, uniform: bool, pattern: u8) ArrowShape {
+        const head = arrow_head_length(len, width);
+        const notch = head * 0.76;
+        const shaft = len - notch;
+        const half = @max(width * 0.5, 0.5);
+        const tail = if (uniform) half else @max(width * 0.28, 0.9);
+        const neck = if (uniform or pattern != 0) half else @max(width * 0.78, 2.4);
+        const count = pattern_count(shaft, width, pattern);
+        const step = shaft / @max(1, count);
+        return .{
+            .len = len,
+            .notch = notch,
+            .shaft = shaft,
+            .half = half,
+            .tail = tail,
+            .taper = (neck - tail) / shaft,
+            .uniform = uniform,
+            .pattern = pattern,
+            .count = count,
+            .step = step,
+            .dash = if (pattern == 2) 0 else step * 0.25,
+            .pad = @max(head * slope, neck) + 1,
+        };
+    }
+
+    // Positive inside the painted area, negative outside.
+    pub fn coverage_px(self: *const ArrowShape, along: f32, side: f32) f32 {
+        const tip = self.len - along;
+        const outer = (tip * slope - side) / @sqrt(1 + slope * slope);
+        const inner = (self.notch - tip + side * back) / @sqrt(1 + back * back);
+        var body: f32 = undefined;
+        if (self.pattern != 0 and self.count > 0) {
+            const center = @max(0, @min(self.count, @round(along / self.step))) * self.step;
+            const edge = @max(0, center - self.dash - along, along - @min(self.shaft, center + self.dash), -along);
+            const r = if (self.uniform) self.half else @max(0.5, self.half * (0.55 + 0.45 * center / self.shaft));
+            body = r - @sqrt(edge * edge + side * side);
+        } else if (self.uniform or self.pattern != 0) {
+            const edge = @max(0, -along, along - self.shaft);
+            body = self.half - @sqrt(edge * edge + side * side);
+        } else {
+            body = @min(along, self.shaft + 1.5 - along, self.tail + self.taper * @min(self.shaft, along) - side);
+        }
+        return @max(body, @min(outer, inner));
+    }
+};
+
 // Draw an arrow in either tapered (style 0) or uniform-shaft (style 1) form.
 pub fn draw_arrow(
     surf: *const Surface,
@@ -517,46 +585,45 @@ pub fn draw_arrow(
 
     const ux = dx / len;
     const uy = dy / len;
-    const px = -uy;
-    const py = ux;
+    const shape = ArrowShape.init(len, stroke_width, uniform_shaft, pattern);
 
-    const head_len = @min(len * 0.45, @max(stroke_width * 4.5, 16.0));
-    const head_half_w = head_len * 0.46;
-    const base_x = x1 - ux * head_len;
-    const base_y = y1 - uy * head_len;
-    const notch_x = x1 - ux * (head_len * 0.76);
-    const notch_y = y1 - uy * (head_len * 0.76);
+    // Both sides of the notch share one coverage mask with the shaft. Blending
+    // adjacent triangles separately leaves a translucent line through the tip.
+    const pad = shape.pad;
+    const bounds = (Rect{
+        .left = floor_i32(@min(x0, x1) - pad),
+        .right = ceil_i32(@max(x0, x1) + pad),
+        .top = floor_i32(@min(y0, y1) - pad),
+        .bottom = ceil_i32(@max(y0, y1) + pad),
+    }).intersect(surf.clip);
+    if (bounds.is_empty()) return;
 
-    if (pattern != 0) {
-        const tail = if (uniform_shaft) stroke_width else @max(1, stroke_width * 0.55);
-        patterned_line(surf, x0, y0, notch_x, notch_y, tail, stroke_width, color_rgb, alpha, pattern);
-    } else if (uniform_shaft) {
-        draw_line(surf, x0, y0, notch_x + ux * 1.5, notch_y + uy * 1.5, stroke_width, color_rgb, alpha);
-    } else {
-        const tail_hw = @max(stroke_width * 0.28, 0.9);
-        const neck_hw = @max(stroke_width * 0.78, 2.4);
-        const shaft = [_]f32{
-            x0 + px * tail_hw,                 y0 + py * tail_hw,
-            notch_x + ux * 1.5 + px * neck_hw, notch_y + uy * 1.5 + py * neck_hw,
-            notch_x + ux * 1.5 - px * neck_hw, notch_y + uy * 1.5 - py * neck_hw,
-            x0 - px * tail_hw,                 y0 - py * tail_hw,
-        };
-        draw_convex_polygon(surf, &shaft, color_rgb, alpha);
+    // Bound diagonal strokes to the band around the axis, even on wide desktops.
+    var mask: [512]u8 = undefined;
+    var y = bounds.top;
+    while (y < bounds.bottom) : (y += 1) {
+        const ry = @as(f32, @floatFromInt(y)) + 0.5 - y0;
+        var x = bounds.left;
+        var end = bounds.right;
+        if (@abs(uy) > 0.01) {
+            const mid = x0 + ry * ux / uy;
+            const radius = pad / @abs(uy);
+            x = @max(x, floor_i32(mid - radius));
+            end = @min(end, ceil_i32(mid + radius));
+        }
+        while (x < end) {
+            const n: usize = @intCast(@min(end - x, mask.len));
+            for (mask[0..n], 0..) |*out, i| {
+                const rx = @as(f32, @floatFromInt(x + @as(i32, @intCast(i)))) + 0.5 - x0;
+                const along = rx * ux + ry * uy;
+                const side = @abs(rx * uy - ry * ux);
+                const coverage_px = shape.coverage_px(along, side);
+                out.* = @intFromFloat(@min(1, @max(0, coverage_px + 0.5)) * 255 + 0.5);
+            }
+            pixel.blend_mask_span(surf.pixel_ptr(x, y), &mask, n, color_rgb, alpha);
+            x += @intCast(n);
+        }
     }
-
-    // Draw the arrowhead as two convex half-triangles so the concave notch renders crisply.
-    const tri_left = [_]f32{
-        x1,                        y1,
-        base_x + px * head_half_w, base_y + py * head_half_w,
-        notch_x,                   notch_y,
-    };
-    const tri_right = [_]f32{
-        x1,                        y1,
-        notch_x,                   notch_y,
-        base_x - px * head_half_w, base_y - py * head_half_w,
-    };
-    draw_convex_polygon(surf, &tri_left, color_rgb, alpha);
-    draw_convex_polygon(surf, &tri_right, color_rgb, alpha);
 }
 
 // Pixelate rect on dst using average block colors sampled from src.
@@ -680,6 +747,44 @@ pub fn draw_alpha_mask(
     }
 }
 
+// Expand a glyph mask by a disk, taking the maximum coverage instead of
+// repeatedly compositing edges. Only one clipped scanline needs scratch space.
+pub fn draw_text_outline(dst: *const Surface, x: i32, y: i32, mask: [*]const u8, width: i32, height: i32, radius: i32, rgb: u32, alpha: u8) void {
+    const region = (Rect{ .left = x, .top = y, .right = x + width, .bottom = y + height }).inflate(radius).intersect(dst.clip);
+    if (region.is_empty()) return;
+    var row: [1024]u8 = undefined;
+    var top = region.top;
+    while (top < region.bottom) : (top += 1) {
+        var left = region.left;
+        while (left < region.right) {
+            const right = @min(region.right, left + @as(i32, row.len));
+            const n: usize = @intCast(right - left);
+            @memset(row[0..n], 0);
+            var dy = @max(-radius, top - y - height + 1);
+            while (dy <= @min(radius, top - y)) : (dy += 1) {
+                const src = mask + @as(usize, @intCast((top - y - dy) * width));
+                const half: i32 = @intFromFloat(@sqrt(@as(f32, @floatFromInt(radius * radius - dy * dy + @divTrunc(radius, 2)))));
+                var dx = -half;
+                while (dx <= half) : (dx += 1) {
+                    const from = @max(left, x + dx);
+                    const to = @min(right, x + dx + width);
+                    if (from >= to) continue;
+                    const a = src + @as(usize, @intCast(from - x - dx));
+                    const b = row[@intCast(from - left)..@intCast(to - left)];
+                    var i: usize = 0;
+                    while (i + 16 <= b.len) : (i += 16) {
+                        const v: @Vector(16, u8) = a[i..][0..16].*;
+                        b[i..][0..16].* = @max(v, @as(@Vector(16, u8), b[i..][0..16].*));
+                    }
+                    while (i < b.len) : (i += 1) b[i] = @max(b[i], a[i]);
+                }
+            }
+            pixel.blend_mask_span(dst.pixel_ptr(left, top), &row, n, rgb, alpha);
+            left = right;
+        }
+    }
+}
+
 // Draw a solid (0), dashed (1), or dotted (2) anti-aliased line segment.
 pub fn draw_styled_line(
     surf: *const Surface,
@@ -701,14 +806,18 @@ pub fn draw_styled_line(
 
 // Distribute an integral number of intervals between the endpoints. A tapered
 // arrow interpolates its pen width along the same path as the toolbar preview.
+fn pattern_count(length: f32, width: f32, style: u8) f32 {
+    const spacing = if (style == 2) @max(3, width * 2.5) else @max(8, width * 6);
+    return @round(length / spacing);
+}
+
 pub fn patterned_line(surf: *const Surface, x0: f32, y0: f32, x1: f32, y1: f32, w0: f32, w1: f32, color: u32, alpha: u8, style: u8) void {
     const dx = x1 - x0;
     const dy = y1 - y0;
     const length = @sqrt(dx * dx + dy * dy);
     const width = @max(w0, w1);
     const dotted = style == 2;
-    const spacing = if (dotted) @max(3, width * 2.5) else @max(8, width * 6);
-    const count: usize = @intFromFloat(@round(length / spacing));
+    const count: usize = @intFromFloat(pattern_count(length, width, style));
     if (count == 0) {
         if (dotted) draw_disc(surf, (x0 + x1) * 0.5, (y0 + y1) * 0.5, width * 0.5, color, alpha) else draw_line(surf, x0, y0, x1, y1, width, color, alpha);
         return;
@@ -766,7 +875,8 @@ pub fn fill_ellipse(
             const f = dx * dx * inv_rx2 + dy2_term - 1.0;
             const gx = 2.0 * dx * inv_rx2;
             const grad = @sqrt(gx * gx + gy * gy);
-            const signed_dist = if (grad > 1e-6) f / grad else 2.0;
+            // At the exact center of an odd-sized ellipse the gradient is zero.
+            const signed_dist = if (grad > 1e-6) f / grad else if (f < 0) @as(f32, -1) else 1;
             const cov = @min(@max(0.5 - signed_dist, 0.0), 1.0);
             mask_row[@intCast(x - bounds.left)] = @intFromFloat(cov * 255.0 + 0.5);
         }
@@ -884,53 +994,35 @@ pub fn draw_lens(dst: *const Surface, src: *const Surface, sample: Rect, display
     draw_frame(dst, display, border, color, 255);
 }
 
-// Dim all pixels inside surface clip except the bright spotlight hole rectangles.
-pub fn draw_spotlight(surf: *const Surface, holes: []const Rect) void {
-    const c = surf.clip;
-    if (c.is_empty()) return;
-
-    var y: i32 = c.top;
-    while (y < c.bottom) : (y += 1) {
-        // Compute dimmed spans on scanline y by cutting out active holes.
-        var intervals: [32][2]i32 = undefined;
-        var count: usize = 1;
-        intervals[0] = .{ c.left, c.right };
-
-        for (holes) |h| {
-            if (y < h.top or y >= h.bottom or h.is_empty()) continue;
-            var next: [32][2]i32 = undefined;
-            var next_count: usize = 0;
-            for (0..count) |i| {
-                const a = intervals[i][0];
-                const b = intervals[i][1];
-                if (h.right <= a or h.left >= b) {
-                    if (next_count < next.len) {
-                        next[next_count] = .{ a, b };
-                        next_count += 1;
-                    }
+// Reuse one mask until a hole starts or ends. Each pixel is dimmed at most
+// once, regardless of overlap, the number of holes or the display width.
+pub fn draw_spotlight(surf: *const Surface, holes: anytype) void {
+    const clip = surf.clip;
+    var mask: [MAX_SCAN_WIDTH]u8 = undefined;
+    var x = clip.left;
+    while (x < clip.right) {
+        const right = @min(x + @as(i32, mask.len), clip.right);
+        const n: usize = @intCast(right - x);
+        var y = clip.top;
+        while (y < clip.bottom) {
+            var bottom = clip.bottom;
+            @memset(mask[0..n], 255);
+            var it = holes;
+            while (it.next()) |hole| {
+                const l = @max(x, hole.left);
+                const r = @min(right, hole.right);
+                if (l >= r or hole.bottom <= y) continue;
+                if (hole.top > y) {
+                    bottom = @min(bottom, hole.top);
                 } else {
-                    if (h.left > a and next_count < next.len) {
-                        next[next_count] = .{ a, h.left };
-                        next_count += 1;
-                    }
-                    if (h.right < b and next_count < next.len) {
-                        next[next_count] = .{ h.right, b };
-                        next_count += 1;
-                    }
+                    @memset(mask[@intCast(l - x)..@intCast(r - x)], 0);
+                    bottom = @min(bottom, hole.bottom);
                 }
             }
-            count = next_count;
-            @memcpy(intervals[0..count], next[0..count]);
-            if (count == 0) break;
-        }
-
-        for (0..count) |i| {
-            const x0 = intervals[i][0];
-            const x1 = intervals[i][1];
-            if (x1 > x0) {
-                const row_ptr = surf.pixel_ptr(x0, y);
-                pixel.blend_solid_span(row_ptr, @intCast(x1 - x0), 0x000000, 128);
+            while (y < bottom) : (y += 1) {
+                pixel.blend_mask_span(surf.pixel_ptr(x, y), &mask, n, 0, 128);
             }
         }
+        x = right;
     }
 }

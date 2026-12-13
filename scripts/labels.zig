@@ -106,10 +106,11 @@ pub fn main(init: std.process.Init) !void {
     var encoder = try flate.Compress.init(&compressed.writer, &window, .zlib, .best);
     var size: usize = 0;
     for (0..columns) |col| {
+        const base = size;
         for ([_][]const Row{ shared, native }) |table| {
             for (table) |row| {
                 size += row.text[col].len + 1;
-                if (size > std.math.maxInt(u16)) return error.CatalogTooLarge;
+                if (size - base > std.math.maxInt(u16)) return error.CatalogTooLarge;
                 try encoder.writer.writeAll(row.text[col]);
                 try encoder.writer.writeByte(0);
             }

@@ -20,7 +20,15 @@
 - (BOOL)canBecomeKeyWindow { return self.contentView.acceptsFirstResponder; }
 @end
 
-@interface SnipRecordView : NSView <SCStreamOutput, SCStreamDelegate> {
+/* Only simultaneous capture needs a buffer. Match each PCM frame by host
+ * timestamp, allowing either device to lead by 100 ms. */
+enum { AudioRate = 48000, MixFrames = 16384, MixLead = AudioRate / 10 };
+typedef struct {
+    int64_t head, end[2];
+    float frames[MixFrames][2];
+} AudioMix;
+
+@interface SnipRecordView : NSView <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate> {
     snip_record_bar_t _bar;
     snip_settings_t _prefs;
     NSScreen *_screen;
@@ -40,6 +48,9 @@
 
     /* Writer state and media timing are owned by the serial sample queue. */
     dispatch_queue_t _queue;
+    AVCaptureSession *_mic;
+    AudioMix *_mix;
+    CMAudioFormatDescriptionRef _mixFormat;
     AVAssetWriter *_writer;
     AVAssetWriterInput *_video, *_audio;
     AVAssetWriterInputPixelBufferAdaptor *_adaptor;
@@ -345,7 +356,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     _bar.fps = _bar.format == 1 ? _gifFPS : _videoFPS;
     _bar.cursor = _prefs.rec_cursor;
     _bar.countdown = _prefs.rec_countdown;
-    _bar.audio = _prefs.rec_audio == 1 ? 1 : 0;
+    _bar.audio = _prefs.rec_audio & 3;
     if (@available(macOS 15.0, *)) _bar.clicks = _prefs.rec_click_fx;
     _selection = NSMakeRect(NSMinX(screen.frame) + region.left / _scale,
                          NSMaxY(screen.frame) - region.bottom / _scale,
@@ -431,9 +442,16 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     if (action && action == pressed) [self performAction:action];
 }
 
+- (void)closeInput {
+    _closed = YES;
+    [_mic stopRunning];
+    _mic = nil;
+}
+
 - (void)cleanup {
     [_timer invalidate];
     _timer = nil;
+    if (_starting && !_stream) dispatch_async(_queue, ^{ [self closeInput]; });
     if (_noticesPaused) macos_pause_notices(NO);
     for (int i = 0; i < 4; ++i) [_guide[i] close];
     [_popup close];
@@ -483,11 +501,16 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     [self cleanup];
 }
 
+- (void)dealloc {
+    free(_mix);
+    if (_mixFormat) CFRelease(_mixFormat);
+}
+
 - (BOOL)prepareWriter {
     NSString *extension = _gif ? @"gif" : @"mp4";
     NSString *name = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:extension];
     _file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
-    _origin = _last = kCMTimeInvalid;
+    _last = kCMTimeInvalid;
     _cut = kCMTimeZero;
     if (_gif) {
         if (!snip_core_rec_begin(_bar.width, _bar.height, _bar.fps)) return NO;
@@ -515,7 +538,17 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     _adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:_video
                                                                              sourcePixelBufferAttributes:nil];
     if (_bar.audio) {
-        NSDictionary *audio = @{ AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @48000,
+        if (_bar.audio == 3) {
+            AudioStreamBasicDescription pcm = {
+                .mSampleRate = AudioRate, .mFormatID = kAudioFormatLinearPCM,
+                .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
+                .mChannelsPerFrame = 2, .mBitsPerChannel = 32, .mBytesPerFrame = 8,
+                .mFramesPerPacket = 1, .mBytesPerPacket = 8
+            };
+            _mix = calloc(1, sizeof(*_mix));
+            if (!_mix || CMAudioFormatDescriptionCreate(NULL, &pcm, 0, NULL, 0, NULL, NULL, &_mixFormat)) return NO;
+        }
+        NSDictionary *audio = @{ AVFormatIDKey: @(kAudioFormatMPEG4AAC), AVSampleRateKey: @(AudioRate),
                                  AVNumberOfChannelsKey: @2, AVEncoderBitRateKey: @128000 };
         _audio = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:audio];
         _audio.expectsMediaDataInRealTime = YES;
@@ -558,28 +591,123 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     return result;
 }
 
+/* A single AAC track plays both sources even in players that select only
+ * the first audio track. Emit in timestamp order regardless of callback order. */
+- (BOOL)flushMix:(int64_t)until {
+    AudioMix *m = _mix;
+    if (until <= m->head) return YES;
+    size_t frameBytes = sizeof(m->frames[0]);
+    size_t count = until - m->head;
+    size_t index = m->head & (MixFrames - 1);
+    size_t first = MIN(count, MixFrames - index);
+    CMBlockBufferRef block = NULL;
+    if (count > MixFrames || CMBlockBufferCreateWithMemoryBlock(NULL, NULL, count * frameBytes, NULL,
+        NULL, 0, count * frameBytes, kCMBlockBufferAssureMemoryNowFlag, &block)) return NO;
+    CMSampleTimingInfo timing = {CMTimeMake(1, AudioRate), CMTimeMake(m->head, AudioRate), kCMTimeInvalid};
+    CMSampleBufferRef sample = NULL;
+    char *bytes = NULL;
+    if (!CMBlockBufferGetDataPointer(block, 0, NULL, NULL, &bytes)) {
+        memcpy(bytes, m->frames[index], first * frameBytes);
+        memcpy(bytes + first * frameBytes, m->frames, (count - first) * frameBytes);
+    }
+    BOOL ok = bytes && !CMSampleBufferCreateReady(NULL, block, _mixFormat, count, 1, &timing, 1, &frameBytes, &sample) &&
+        [_audio appendSampleBuffer:sample];
+    if (sample) CFRelease(sample);
+    CFRelease(block);
+    memset(m->frames[index], 0, first * frameBytes);
+    memset(m->frames, 0, (count - first) * frameBytes);
+    m->head = until;
+    return ok;
+}
+
+/* Trim overlapping packets after a pause. A missing source must never hold
+ * the other one back indefinitely or make the buffer grow. */
+- (BOOL)mixAudio:(CMSampleBufferRef)sample at:(CMTime)time mic:(BOOL)mic {
+    AudioMix *m = _mix;
+    int64_t start = CMTimeConvertScale(time, AudioRate, kCMTimeRoundingMethod_Default).value;
+    CMItemCount count = CMSampleBufferGetNumSamples(sample);
+    if (count <= 0 || count > MixFrames || start > INT64_MAX - count) return NO;
+    int64_t end = start + count;
+    if (end <= MAX(m->head, m->end[mic])) return YES;
+    if (end - m->head > MixFrames) {
+        if (!_audio.readyForMoreMediaData) return YES;
+        if (![self flushMix:MAX(m->end[0], m->end[1])]) return NO;
+        m->head = MAX(m->head, start);
+    }
+    if (!_muted) {
+        const AudioStreamBasicDescription *pcm = CMAudioFormatDescriptionGetStreamBasicDescription(
+            CMSampleBufferGetFormatDescription(sample));
+        if (!pcm || pcm->mFormatID != kAudioFormatLinearPCM || pcm->mSampleRate != AudioRate ||
+            !(pcm->mFormatFlags & kAudioFormatFlagIsFloat) || pcm->mBitsPerChannel != 32) return NO;
+        /* ScreenCaptureKit sends planar PCM, AVCapture sends interleaved
+         * PCM. Read contiguous blocks in place, copying only fragmented data. */
+        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+        unsigned channels = pcm->mChannelsPerFrame;
+        unsigned stride = (pcm->mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 1 : channels;
+        if (!block || !channels || channels > 2 || pcm->mBytesPerFrame != stride * sizeof(float)) return NO;
+        size_t bytes = (size_t)count * channels * sizeof(float), contiguous = 0, total = 0;
+        char *data = NULL;
+        void *copy = NULL;
+        if (CMBlockBufferGetDataPointer(block, 0, &contiguous, &total, &data) || total != bytes) return NO;
+        if (contiguous != bytes) {
+            copy = malloc(bytes);
+            if (!copy || CMBlockBufferCopyDataBytes(block, 0, bytes, copy)) {
+                free(copy);
+                return NO;
+            }
+            data = copy;
+        }
+        const float *l = (const float *)data;
+        const float *r = channels == 1 ? l : l + (stride == 1 ? count : 1);
+        for (int64_t i = MAX(start, MAX(m->head, m->end[mic])); i < end; ++i) {
+            float *out = m->frames[i & (MixFrames - 1)];
+            size_t j = (i - start) * stride;
+            out[0] += l[j] * 0.5f;
+            out[1] += r[j] * 0.5f;
+        }
+        free(copy);
+    }
+    m->end[mic] = end;
+    int64_t ready = MAX(MIN(m->end[0], m->end[1]), MAX(m->end[0], m->end[1]) - MixLead);
+    return ready - m->head < 1024 || !_audio.readyForMoreMediaData || [self flushMix:ready];
+}
+
 /* All samples use the host timebase. Removing the same pause interval from
  * both tracks avoids stretching video or drifting away from the audio. */
+- (void)writeAudio:(CMSampleBufferRef)sample mic:(BOOL)mic {
+    if (_closed || _paused || _failed || !CMTIME_IS_VALID(_origin) || !_audio || !CMSampleBufferDataIsReady(sample)) return;
+    CMSampleTimingInfo timing;
+    if (CMSampleBufferGetSampleTimingInfo(sample, 0, &timing) != noErr) return;
+    CMTime pts = timing.presentationTimeStamp;
+    CMClockRef clock = mic ? _mic.synchronizationClock : NULL;
+    if (clock) pts = CMSyncConvertTime(pts, clock, CMClockGetHostTimeClock());
+    if (!CMTIME_IS_NUMERIC(pts)) return;
+    timing.presentationTimeStamp = CMTimeSubtract(CMTimeSubtract(pts, _origin), _cut);
+    if (_mix) {
+        _failed = ![self mixAudio:sample at:timing.presentationTimeStamp mic:mic];
+    } else {
+        if (!_audio.readyForMoreMediaData || CMTimeCompare(timing.presentationTimeStamp, kCMTimeZero) < 0) return;
+        timing.decodeTimeStamp = kCMTimeInvalid;
+        CMSampleBufferRef retimed = [self copyAudio:sample timing:timing];
+        _failed = !retimed || ![_audio appendSampleBuffer:retimed];
+        if (retimed) CFRelease(retimed);
+    }
+    if (_failed) dispatch_async(dispatch_get_main_queue(), ^{ [self finish:NO]; });
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)sample
+       fromConnection:(AVCaptureConnection *)connection {
+    (void)output;
+    (void)connection;
+    [self writeAudio:sample mic:YES];
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
     (void)stream;
+    if (type == SCStreamOutputTypeAudio) return [self writeAudio:sample mic:NO];
     if (_closed || _paused || _failed || !CMSampleBufferDataIsReady(sample)) return;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
     if (!CMTIME_IS_NUMERIC(pts)) return;
-    if (type == SCStreamOutputTypeAudio) {
-        if (!_audio || !CMTIME_IS_VALID(_origin) || !_audio.readyForMoreMediaData) return;
-        CMSampleTimingInfo timing;
-        if (CMSampleBufferGetSampleTimingInfo(sample, 0, &timing) != noErr) return;
-        timing.presentationTimeStamp = CMTimeSubtract(CMTimeSubtract(pts, _origin), _cut);
-        if (CMTimeCompare(timing.presentationTimeStamp, kCMTimeZero) < 0) return;
-        timing.decodeTimeStamp = kCMTimeInvalid;
-        CMSampleBufferRef retimed = [self copyAudio:sample timing:timing];
-        if (!retimed || ![_audio appendSampleBuffer:retimed]) {
-            _failed = YES;
-            dispatch_async(dispatch_get_main_queue(), ^{ [self finish:NO]; });
-        }
-        if (retimed) CFRelease(retimed);
-        return;
-    }
     CFArrayRef info = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     if (info && CFArrayGetCount(info)) {
         NSDictionary *item = (__bridge NSDictionary *)CFArrayGetValueAtIndex(info, 0);
@@ -623,6 +751,56 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     });
 }
 
+- (void)missingAudio:(int)source {
+    if (!(_bar.audio & source)) return;
+    _bar.missing_audio |= source;
+    _bar.audio &= ~source;
+    if (_bar.live) {
+        _bar.audio_lost = true;
+        _bar.hover = _bar.pressed = 0;
+        [self updatePopup];
+        [self positionBar];
+    }
+}
+
+- (void)micStopped:(NSNotification *)notification {
+    (void)notification;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self == g_recording && !self->_bar.finishing && (self->_bar.audio & 2)) {
+            [self missingAudio:2];
+            dispatch_async(self->_queue, ^{ [self->_mic stopRunning]; });
+        }
+    });
+}
+
+/* AVCaptureSession also works on macOS 14. Configure and start the device
+ * off the main thread and deliver both audio sources to the writer queue. */
+- (BOOL)openMicrophone {
+    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    if (!device) return NO;
+    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:nil];
+    AVCaptureSession *session = [[AVCaptureSession alloc] init];
+    if (!input || ![session canAddInput:input]) return NO;
+    [session addInput:input];
+    AVCaptureAudioDataOutput *output = [[AVCaptureAudioDataOutput alloc] init];
+    if (![session canAddOutput:output]) return NO;
+    [session addOutput:output];
+    output.audioSettings = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @(AudioRate), AVNumberOfChannelsKey: @2,
+        AVLinearPCMBitDepthKey: @32, AVLinearPCMIsFloatKey: @YES, AVLinearPCMIsBigEndianKey: @NO,
+        AVLinearPCMIsNonInterleaved: @NO
+    };
+    [output setSampleBufferDelegate:self queue:_queue];
+    [session startRunning];
+    if (!session.running) return NO;
+    _mic = session;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(micStopped:)
+        name:AVCaptureSessionDidStopRunningNotification object:session];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(micStopped:)
+        name:AVCaptureDeviceWasDisconnectedNotification object:device];
+    return YES;
+}
+
 - (void)startStream:(SCShareableContent *)content {
     if (self != g_recording || _bar.finishing) return;
     NSNumber *screenID = _screen.deviceDescription[@"NSScreenNumber"];
@@ -659,16 +837,38 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         _config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
     _config.showsCursor = _bar.cursor;
     if (@available(macOS 15.0, *)) _config.showMouseClicks = _bar.clicks && _bar.cursor;
-    if (_bar.audio) {
+    if (_bar.audio & 1) {
         _config.capturesAudio = YES;
-        _config.sampleRate = 48000;
+        _config.sampleRate = AudioRate;
         _config.channelCount = 2;
         _config.excludesCurrentProcessAudio = YES;
     }
+    /* A single-file development build has no purpose string. Accessing the
+     * microphone without it would cause macOS to terminate the process. */
+    if ((_bar.audio & 2) && [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            dispatch_async(self->_queue, ^{
+                if (self->_closed) return;
+                BOOL active = granted && [self openMicrophone];
+                dispatch_async(dispatch_get_main_queue(), ^{ [self beginCapture:filter microphone:active]; });
+            });
+        }];
+    } else [self beginCapture:filter microphone:NO];
+}
+
+- (void)beginCapture:(SCContentFilter *)filter microphone:(BOOL)active {
+    if (self != g_recording || _bar.finishing) return;
+    if (!active) [self missingAudio:2];
     _stream = [[SCStream alloc] initWithFilter:filter configuration:_config delegate:self];
+    if ((_bar.audio & 1) && ![_stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:_queue error:nil]) {
+        [self missingAudio:1];
+        _config.capturesAudio = NO;
+        _stream = [[SCStream alloc] initWithFilter:filter configuration:_config delegate:self];
+    }
     if (![_stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:_queue error:nil] ||
-        (_bar.audio && ![_stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:_queue error:nil]) ||
         ![self prepareWriter]) {
+        _bar.finishing = true;
+        dispatch_async(_queue, ^{ [self closeInput]; });
         [self saveRecording:NO];
         return;
     }
@@ -756,10 +956,19 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 }
 
 - (void)finalizeFile:(CMTime)end {
-    _closed = YES;
-    if (_silence) CFRelease(_silence);
+    [self closeInput];
     BOOL valid = !_failed && CMTIME_IS_VALID(_last) && !_discard;
     CMTime stop = CMTimeSubtract(CMTimeSubtract(_paused ? _pauseTime : end, _origin), _cut);
+    if (valid && _mix) {
+        int64_t last = CMTimeConvertScale(stop, AudioRate, kCMTimeRoundingMethod_Default).value;
+        last = MIN(last, MAX(_mix->end[0], _mix->end[1]));
+        if (last > _mix->head && !_audio.readyForMoreMediaData && _writer.status == AVAssetWriterStatusWriting) {
+            [_audio requestMediaDataWhenReadyOnQueue:_queue usingBlock:^{ [self finalizeFile:end]; }];
+            return;
+        }
+        valid = [self flushMix:last];
+    }
+    if (_silence) CFRelease(_silence);
     if (_gif) {
         if (valid) valid = [self flushGIF:stop final:YES];
         else snip_core_rec_cancel();
@@ -792,7 +1001,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 
 - (BOOL)requestQuit {
     _quitting = YES;
-    if (!_starting) [self finish:NO];
+    if (!_starting || !_stream) [self finish:NO];
     return YES;
 }
 
@@ -818,7 +1027,9 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             else _videoFPS = _bar.fps;
             break;
         }
-        case SNIP_REC_AUDIO: _bar.audio = _bar.audio ? 0 : 1; break;
+        case SNIP_REC_AUDIO:
+            if (_bar.format == 0) _bar.audio = (_bar.audio + 1) & 3;
+            break;
         case SNIP_REC_CURSOR:
             _bar.cursor = !_bar.cursor;
             _config.showsCursor = _bar.cursor;

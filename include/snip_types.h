@@ -62,6 +62,9 @@ typedef struct {
     /* Optional desktop coordinates for the first selection, before activation. */
     snip_point_t cursor;
     bool has_cursor;
+    /* Original pixels when the pin preview is scaled, valid until capture_end. */
+    const uint32_t *pin_pixels;
+    snip_size_t pin_size;
 } snip_display_list_t;
 
 /* Global hotkey actions dispatched from platform to core. */

@@ -6,6 +6,7 @@
 
 #import "macos_platform.h"
 #import <ApplicationServices/ApplicationServices.h>
+#include <sys/stat.h>
 
 bool macos_has_screen_permission(macos_context_t *mac) {
     (void)mac;
@@ -43,48 +44,112 @@ static NSButton *button(NSView *parent, NSRect frame, NSString *title, id target
     return btn;
 }
 
-/* The whole tile is the drag source, including its icon and labels. */
+static NSImageView *image(NSView *parent, NSRect rect, NSImage *icon) {
+    NSImageView *view = [[NSImageView alloc] initWithFrame:rect];
+    view.image = icon;
+    view.imageScaling = NSImageScaleProportionallyUpOrDown;
+    [parent addSubview:view];
+    return view;
+}
+
+/* Finder can replace the bundle while the old process is still running.
+ * Remember the launch file before the first capture or permission check. */
+static struct stat launched;
+
+void macos_permissions_init(void) {
+    stat(NSBundle.mainBundle.executablePath.fileSystemRepresentation, &launched);
+}
+
+bool macos_app_replaced(void) {
+    struct stat disk;
+    return launched.st_ino && (stat(NSBundle.mainBundle.executablePath.fileSystemRepresentation, &disk) ||
+        disk.st_dev != launched.st_dev || disk.st_ino != launched.st_ino ||
+        disk.st_mtimespec.tv_sec != launched.st_mtimespec.tv_sec ||
+        disk.st_mtimespec.tv_nsec != launched.st_mtimespec.tv_nsec);
+}
+
+static BOOL temporary_copy(NSURL *url) {
+    NSNumber *readOnly = nil;
+    [url getResourceValue:&readOnly forKey:NSURLVolumeIsReadOnlyKey error:nil];
+    return readOnly.boolValue || [url.pathComponents containsObject:@"AppTranslocation"];
+}
+
+/* The whole blue area, including its icon and text, starts a file drag.
+ * A drop only delivers a URL. Only the system checks can confirm access. */
 @interface SnipAppTile : NSView <NSDraggingSource>
+@property (nonatomic, weak) NSTextField *hint;
 @end
 
 @implementation SnipAppTile
 - (NSView *)hitTest:(NSPoint)p { return [super hitTest:p] ? self : nil; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
-- (void)mouseDown:(NSEvent *)event { (void)event; [NSCursor.closedHandCursor set]; }
-- (void)mouseUp:(NSEvent *)event { (void)event; [NSCursor.openHandCursor set]; }
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    self.alphaValue = 0.75;
+    [NSCursor.closedHandCursor set];
+}
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    self.alphaValue = 1;
+    [NSCursor.openHandCursor set];
+}
 - (NSDragOperation)draggingSession:(NSDraggingSession *)session sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
     (void)session;
-    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy | NSDragOperationLink : NSDragOperationNone;
+    return context == NSDraggingContextOutsideApplication ? NSDragOperationCopy | NSDragOperationLink | NSDragOperationGeneric : NSDragOperationNone;
+}
+- (void)draggingSession:(NSDraggingSession *)session endedAtPoint:(NSPoint)p operation:(NSDragOperation)op {
+    (void)session;
+    (void)p;
+    self.alphaValue = 1;
+    self.hint.stringValue = op ? macos_label("Turn on sniplite and follow the system prompts.") :
+                                 macos_label("Already listed? Turn on sniplite.");
 }
 - (void)mouseDragged:(NSEvent *)event {
     NSURL *url = NSBundle.mainBundle.bundleURL;
-    if (![url.pathExtension isEqualToString:@"app"]) return;
+    if (![url.pathExtension isEqualToString:@"app"] || macos_app_replaced()) return;
     NSDraggingItem *item = [[NSDraggingItem alloc] initWithPasteboardWriter:url];
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    [item setDraggingFrame:NSMakeRect(p.x - 24, p.y - 24, 48, 48) contents:NSApp.applicationIconImage];
+    [item setDraggingFrame:NSMakeRect(p.x - 32, p.y - 32, 64, 64) contents:NSApp.applicationIconImage];
+    self.hint.stringValue = macos_label("Drop in the app list.");
     [self beginDraggingSessionWithItems:@[item] event:event source:self];
 }
 @end
 
-/* Core Graphics uses the top left of the first display as its origin. */
-static NSRect settings_window(pid_t pid) {
-    NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+/* Enumerate only when acquiring the window. The cached ID is also checked
+ * against its owner, layer and visibility after a close or a Space change. */
+static CGRect settings_window(pid_t pid, CGWindowID *window) {
+    CGWindowListOption options = *window ? kCGWindowListOptionIncludingWindow :
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements;
+    NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(options, *window));
     for (NSDictionary *w in list) {
         if ([w[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
-            [w[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+            [w[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
+            ![w[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) continue;
         CGRect rect;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &rect) ||
             rect.size.width < 480 || rect.size.height < 300) continue;
-        rect.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - CGRectGetMaxY(rect);
+        *window = [w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
         return rect;
     }
-    return NSZeroRect;
+    *window = kCGNullWindowID;
+    return CGRectZero;
 }
 
-/* Prefer the space under the list, then the sides, then its lower edge. */
-static NSRect guide_frame(NSRect box, NSSize size) {
+/* Stay on the chosen side until it runs out of space. On narrow displays
+ * use the sidebar, leaving the app list and add/remove controls uncovered. */
+static NSPoint guide_origin(NSRect box, NSSize size, NSRect area, BOOL *right) {
+    CGFloat leftX = NSMinX(box) - size.width - 10;
+    CGFloat rightX = NSMaxX(box) + 10;
+    if (rightX + size.width > NSMaxX(area)) *right = NO;
+    else if (leftX < NSMinX(area)) *right = YES;
+    CGFloat x = *right ? rightX : leftX;
+    CGFloat y = NSMaxY(box) - MIN(220, NSHeight(box) * 0.5) - size.height * 0.5;
+    return NSMakePoint(round(MAX(NSMinX(area), MIN(x, NSMaxX(area) - size.width))),
+                       round(MAX(NSMinY(area), MIN(y, NSMaxY(area) - size.height))));
+}
+
+static NSRect work_area(NSRect box) {
     NSRect area = NSScreen.mainScreen.visibleFrame;
     CGFloat largest = 0;
     for (NSScreen *screen in NSScreen.screens) {
@@ -95,28 +160,21 @@ static NSRect guide_frame(NSRect box, NSSize size) {
             area = screen.visibleFrame;
         }
     }
-    CGFloat x = NSMidX(box) + 110 - size.width / 2;
-    CGFloat y = NSMinY(box) - 10 - size.height;
-    if (y < NSMinY(area)) {
-        y = NSMidY(box) - size.height / 2;
-        if (NSMaxX(box) + 10 + size.width <= NSMaxX(area)) x = NSMaxX(box) + 10;
-        else if (NSMinX(box) - 10 - size.width >= NSMinX(area)) x = NSMinX(box) - 10 - size.width;
-        else y = NSMinY(box) + 10;
-    }
-    return NSMakeRect(round(MAX(NSMinX(area), MIN(x, NSMaxX(area) - size.width))),
-                      round(MAX(NSMinY(area), MIN(y, NSMaxY(area) - size.height))), size.width, size.height);
+    return NSInsetRect(area, 6, 6);
 }
 
 @interface SnipPermissions : NSView {
-    NSTextField *status[2];
-    NSButton *allow[2];
-    NSButton *restart;
-    NSTimer *watch;
+    NSTextField *status[2], *help, *detail;
+    NSButton *allow[2], *restart;
     NSPanel *guide;
+    NSImageView *arrow;
+    NSTimer *watch, *follow;
+    CGWindowID windowID;
+    pid_t owner;
+    double lastSeen, nextSample, movingUntil;
+    CGRect previous;
     NSInteger target;
-    double lastSeen;
-    BOOL attempted[2];
-    BOOL granted[2];
+    BOOL attempted[2], granted[2], temporary, stale, right, confirmed;
 }
 - (void)stop;
 @end
@@ -127,107 +185,200 @@ static NSRect guide_frame(NSRect box, NSSize size) {
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     CGFloat width = NSWidth(frame);
-    label(self, NSMakeRect(0, 1, width, 38),
-          macos_label("Allow screen recording to capture your screen. You can change access in System Settings at any time."), 13, NO);
+    NSBox *box = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, width, 198)];
+    box.boxType = NSBoxCustom;
+    box.titlePosition = NSNoTitle;
+    box.contentViewMargins = NSZeroSize;
+    box.cornerRadius = 12;
+    box.borderColor = NSColor.separatorColor;
+    box.fillColor = NSColor.controlBackgroundColor;
+    [self addSubview:box];
+    NSView *row = box.contentView;
+    NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(60, 98, width - 76, 1)];
+    line.boxType = NSBoxSeparator;
+    [row addSubview:line];
     for (int i = 0; i < 2; i++) {
-        NSBox *box = [[NSBox alloc] initWithFrame:NSMakeRect(0, 47 + 121 * i, width, 108)];
-        box.boxType = NSBoxCustom;
-        box.titlePosition = NSNoTitle;
-        box.contentViewMargins = NSZeroSize;
-        box.cornerRadius = 12;
-        box.borderColor = NSColor.separatorColor;
-        box.fillColor = NSColor.controlBackgroundColor;
-        [self addSubview:box];
-        NSView *row = box.contentView;
+        CGFloat y = i ? 0 : 98;
         NSString *title = i ? access_title() : macos_label("Screen Recording");
-        NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(16, 61, 28, 28)];
-        icon.image = [NSImage imageWithSystemSymbolName:i ? @"accessibility" : @"rectangle.dashed.badge.record" accessibilityDescription:nil];
-        if (!icon.image) icon.image = [NSImage imageWithSystemSymbolName:@"display" accessibilityDescription:nil];
-        icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:22 weight:NSFontWeightRegular];
-        icon.contentTintColor = NSColor.controlAccentColor;
-        [row addSubview:icon];
-        label(row, NSMakeRect(56, 67, width - 70, 23), title, 15, YES);
-        NSString *purpose = i ?
-            macos_label("Optional for top row keys, control detection and automatic scrolling.") :
+        NSImage *symbol = [NSImage imageWithSystemSymbolName:i ? @"accessibility" : @"rectangle.dashed.badge.record" accessibilityDescription:nil];
+        NSImageView *icon = image(row, NSMakeRect(16, y + 34, 30, 30), symbol);
+        icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightMedium];
+        icon.contentTintColor = i ? NSColor.systemIndigoColor : NSColor.systemBlueColor;
+        CGFloat textWidth = width - 198;
+        NSString *purpose = i ? macos_label("Optional for top row keys, control detection and automatic scrolling.") :
             macos_label("Required for screenshots, color picking, scrolling capture and recording.");
-        label(row, NSMakeRect(56, 30, width - 175, 36), purpose, 12, NO);
-        status[i] = label(row, NSMakeRect(56, 9, width - 175, 20), @"", 12, YES);
-        allow[i] = button(row, NSMakeRect(width - 116, 30, 104, 32), @"", self, @selector(open:));
+        NSTextField *name = label(row, NSZeroRect, title, 14, YES);
+        NSTextField *desc = label(row, NSZeroRect, purpose, 12, NO);
+        CGFloat h = ceil([name.cell cellSizeForBounds:NSMakeRect(0, 0, textWidth, 48)].height);
+        CGFloat d = ceil([desc.cell cellSizeForBounds:NSMakeRect(0, 0, textWidth, 48)].height);
+        CGFloat baseline = y + floor((98 - h - d - 5) / 2);
+        name.frame = NSMakeRect(60, baseline + d + 5, textWidth, h);
+        desc.frame = NSMakeRect(60, baseline, textWidth, d);
+        status[i] = label(row, NSMakeRect(width - 138, y + 56, 124, 18), @"", 12, YES);
+        status[i].alignment = NSTextAlignmentCenter;
+        allow[i] = button(row, NSMakeRect(width - 134, y + 18, 116, 32), @"", self, @selector(open:));
         allow[i].tag = i;
         allow[i].accessibilityLabel = title;
     }
-    label(self, NSMakeRect(0, 300, width, 48),
-          macos_label("Follow the floating guide in System Settings. If the app is already listed, turn on its switch. If a previous build is listed, remove it and add this copy."), 12, NO);
-    button(self, NSMakeRect(0, 359, 184, 32), macos_label("Show in Finder"), self, @selector(reveal:));
-    restart = button(self, NSMakeRect(width - 192, 359, 192, 32), macos_label("Restart to recheck"), self, @selector(relaunch:));
-    restart.hidden = YES;
+
+    NSURL *url = NSBundle.mainBundle.bundleURL;
+    temporary = temporary_copy(url);
+    image(self, NSMakeRect(0, 224, 40, 40), NSApp.applicationIconImage);
+    label(self, NSMakeRect(48, 223, width - 222, 20), url.lastPathComponent, 13, YES);
+    NSTextField *path = label(self, NSMakeRect(48, 245, width - 222, 18), url.path.stringByAbbreviatingWithTildeInPath, 12, NO);
+    path.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    path.toolTip = url.path;
+    button(self, NSMakeRect(width - 166, 228, 166, 32), macos_label("Show in Finder"), self, @selector(reveal:));
+    help = label(self, NSMakeRect(0, 296, width, 22), @"", 13, YES);
+    detail = label(self, NSMakeRect(0, 324, width, 54), @"", 12, NO);
+    restart = button(self, NSMakeRect(0, 375, 178, 32), macos_label("Restart to recheck"), self, @selector(relaunch:));
     [self refresh];
     return self;
 }
 
 - (void)refresh {
+    BOOL changed = macos_app_replaced();
+    BOOL dirty = changed != stale;
+    stale = changed;
     for (int i = 0; i < 2; i++) {
         BOOL ok = i ? macos_has_accessibility_permission() : macos_has_screen_permission(NULL);
-        if (status[i].stringValue.length && granted[i] == ok) continue;
+        if (!dirty && status[i].stringValue.length && granted[i] == ok) continue;
         if (granted[i] && !ok) attempted[i] = YES;
         granted[i] = ok;
-        status[i].textColor = ok ? NSColor.systemGreenColor : i ? NSColor.secondaryLabelColor : NSColor.systemOrangeColor;
-        status[i].stringValue = ok ? macos_label("Allowed") :
-            macos_label("Not allowed");
-        allow[i].title = ok ? macos_label("Manage…") : attempted[i] ?
-            macos_label("Try again…") : macos_label("Allow…");
-        allow[i].bezelColor = ok || i ? nil : NSColor.controlAccentColor;
+        dirty = YES;
+        status[i].textColor = stale || temporary ? NSColor.secondaryLabelColor :
+            ok ? NSColor.systemGreenColor : i ? NSColor.secondaryLabelColor : NSColor.systemOrangeColor;
+        status[i].stringValue = stale ? macos_label("Restart needed") : temporary ? macos_label("Install first") :
+            ok ? macos_label("Allowed") : macos_label("Inactive");
+        allow[i].enabled = !temporary && !stale;
+        allow[i].title = ok ? macos_label("Manage…") : attempted[i] ? macos_label("Try again…") : macos_label("Allow…");
+        allow[i].bezelColor = ok || i || !allow[i].enabled ? nil : NSColor.controlAccentColor;
         if (i) macos_sync_event_tap();
     }
+    if (!dirty) return;
+    BOOL ready = granted[0] && granted[1];
+    help.hidden = detail.hidden = ready && !temporary && !stale;
+    restart.hidden = temporary || (ready && !stale);
+    help.stringValue = temporary ? macos_label("Install first") :
+        stale ? macos_label("Restart needed") : macos_label("Switch already on?");
+    detail.stringValue = temporary ? macos_label("Move sniplite to Applications and open it there before granting access.") :
+        stale ? macos_label("The app was replaced. Restart to check the installed version.") :
+        macos_label("Restart first. If access still fails, remove the old entry in System Settings and add this copy.");
 }
 
-- (void)schedule {
-    [watch invalidate];
-    watch = [NSTimer timerWithTimeInterval:guide ? 0.3 : 1.5 target:self selector:@selector(check:) userInfo:nil repeats:YES];
-    watch.tolerance = guide ? 0.05 : 0.4;
-    [NSRunLoop.mainRunLoop addTimer:watch forMode:NSRunLoopCommonModes];
-}
-
+/* The permissions page is event driven. Poll for changes only during a trip
+ * to Settings. Never run permission checks at the animation frame rate. */
 - (void)viewDidMoveToWindow {
     [super viewDidMoveToWindow];
-    if (self.window) [self schedule];
-    else [self stop];
+    NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
+    [center removeObserver:self];
+    [self stop];
+    if (self.window) {
+        [center addObserver:self selector:@selector(activated:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+        [self activated:nil];
+    }
 }
 
 - (void)stop {
     [watch invalidate];
-    watch = nil;
+    [follow invalidate];
+    watch = follow = nil;
+    owner = 0;
+    windowID = 0;
     [guide orderOut:nil];
     guide = nil;
+    arrow = nil;
 }
 
 - (void)cancel:(id)sender {
-    (void)sender;
     [self stop];
-    [self schedule];
     [self refresh];
+    if (sender && !snip_core_is_capturing()) {
+        [self.window makeKeyAndOrderFront:nil];
+        [NSApp activate];
+    }
+}
+
+- (void)activated:(NSNotification *)note {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    pid_t pid = [front.bundleIdentifier isEqualToString:@"com.apple.systempreferences"] ? front.processIdentifier : 0;
+    if (front.processIdentifier == getpid() && (note || !guide)) {
+        [self cancel:nil];
+        return;
+    }
+    [self observeSettings:pid];
+}
+
+- (void)observeSettings:(pid_t)pid {
+    if (owner != pid) {
+        owner = pid;
+        windowID = 0;
+        [follow invalidate];
+        follow = nil;
+        if (!pid) [guide orderOut:nil];
+    }
+    if (!pid && !guide) {
+        [watch invalidate];
+        watch = nil;
+        return;
+    }
+    if (!watch) {
+        watch = [NSTimer timerWithTimeInterval:0.65 target:self selector:@selector(check:) userInfo:nil repeats:YES];
+        watch.tolerance = 0.1;
+        [NSRunLoop.mainRunLoop addTimer:watch forMode:NSRunLoopCommonModes];
+    }
+    if (pid && guide && !follow) {
+        nextSample = movingUntil = 0;
+        previous = CGRectZero;
+        follow = [NSTimer timerWithTimeInterval:1.0 / 60 target:self selector:@selector(track:) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:follow forMode:NSRunLoopCommonModes];
+        [self track:follow];
+    }
 }
 
 - (void)check:(NSTimer *)timer {
     (void)timer;
     [self refresh];
     if (!guide) return;
-    if (granted[target]) {
-        [self cancel:nil];
-        if (!snip_core_is_capturing()) [self.window orderFront:nil];
+    if (granted[target] && guide.visible && !stale && !confirmed) {
+        confirmed = YES;
+        for (NSView *view in guide.contentView.subviews) view.hidden = YES;
+        NSImage *check = [NSImage imageWithSystemSymbolName:@"checkmark.circle.fill" accessibilityDescription:nil];
+        image(guide.contentView, NSMakeRect(85, 80, 52, 52), check).contentTintColor = NSColor.systemGreenColor;
+        label(guide.contentView, NSMakeRect(10, 42, 202, 24), macos_label("Allowed"), 15, YES).alignment = NSTextAlignmentCenter;
         return;
     }
-    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-    NSRect box = [front.bundleIdentifier isEqualToString:@"com.apple.systempreferences"] ?
-        settings_window(front.processIdentifier) : NSZeroRect;
-    if (NSIsEmptyRect(box)) {
+    if (confirmed || stale || CACurrentMediaTime() - lastSeen > 6) {
+        BOOL show = owner && granted[target] && guide.visible && !snip_core_is_capturing();
+        [self stop];
+        if (show) [self.window orderFront:nil];
+    }
+}
+
+/* Keep the single-window read and frame update on the same run loop.
+ * Concurrent window queries can block AppKit's own transaction commit. */
+- (void)track:(NSTimer *)timer {
+    double now = CACurrentMediaTime();
+    if (NSEvent.pressedMouseButtons & 1) movingUntil = now + 0.15;
+    if (now < nextSample && (now > movingUntil || !windowID)) {
+        timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:MIN(nextSample - now, 1.0 / 30)];
+        return;
+    }
+    nextSample = now + (!windowID && now - lastSeen < 0.5 ? 0.05 : 0.2);
+    CGRect rect = settings_window(owner, &windowID);
+    if (!windowID) {
         [guide orderOut:nil];
-        if (CACurrentMediaTime() - lastSeen > 5) [self cancel:nil];
         return;
     }
-    lastSeen = CACurrentMediaTime();
-    NSRect rect = guide_frame(box, guide.frame.size);
-    if (!NSEqualRects(guide.frame, rect)) [guide setFrame:rect display:YES];
+    lastSeen = now;
+    if (!CGRectEqualToRect(rect, previous)) movingUntil = now + 0.15;
+    previous = rect;
+    rect.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - CGRectGetMaxY(rect);
+    BOOL wasRight = right;
+    NSPoint origin = guide_origin(rect, guide.frame.size, work_area(rect), &right);
+    if (wasRight != right || !arrow.image)
+        arrow.image = [NSImage imageWithSystemSymbolName:right ? @"arrow.left" : @"arrow.right" accessibilityDescription:nil];
+    if (!NSEqualPoints(origin, guide.frame.origin)) [guide setFrameOrigin:origin];
     if (!guide.visible) [guide orderFrontRegardless];
 }
 
@@ -244,7 +395,6 @@ static NSRect guide_frame(NSRect box, NSSize size) {
         [alert beginSheetModalForWindow:self.window completionHandler:nil];
         return;
     }
-
     NSError *error = nil;
     if (macos_relaunch(@"--recheck-permissions", &error)) {
         [NSApp terminate:nil];
@@ -254,8 +404,63 @@ static NSRect guide_frame(NSRect box, NSSize size) {
     }
 }
 
+- (void)showGuide:(BOOL)prompt {
+    guide = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 222, 180)
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    guide.level = NSFloatingWindowLevel;
+    guide.opaque = NO;
+    guide.hasShadow = YES;
+    guide.backgroundColor = NSColor.clearColor;
+    guide.hidesOnDeactivate = NO;
+    guide.animationBehavior = NSWindowAnimationBehaviorNone;
+    guide.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    NSView *card = guide.contentView;
+    card.wantsLayer = YES;
+    card.layer.cornerRadius = 16;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        card.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+    }];
+    guide.appearance = self.effectiveAppearance;
+    NSTextField *title = label(card, NSMakeRect(14, 135, 172, 42), target ? access_title() : macos_label("Screen Recording"), 12, YES);
+    CGFloat height = ceil([title.cell cellSizeForBounds:title.bounds].height);
+    title.frame = NSMakeRect(14, 157 - floor(height / 2), 172, height);
+    NSButton *close = button(card, NSMakeRect(186, 145, 26, 26), @"", self, @selector(cancel:));
+    close.bordered = NO;
+    close.image = [NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:macos_label("Close")];
+    if (prompt) {
+        image(card, NSMakeRect(84, 82, 54, 54), NSApp.applicationIconImage);
+        label(card, NSMakeRect(14, 8, 194, 70),
+              macos_label("Turn on sniplite in the list. If missing, ask again from Preferences."), 12, NO);
+    } else {
+        SnipAppTile *tile = [[SnipAppTile alloc] initWithFrame:NSMakeRect(10, 59, 202, 76)];
+        tile.wantsLayer = YES;
+        tile.layer.cornerRadius = 11;
+        tile.layer.backgroundColor = [NSColor colorWithSRGBRed:0.04 green:0.36 blue:0.82 alpha:1].CGColor;
+        [card addSubview:tile];
+        NSImage *grip = [NSImage imageWithSize:NSMakeSize(10, 16) flipped:NO drawingHandler:^BOOL(NSRect rect) {
+            (void)rect;
+            [NSColor.whiteColor setFill];
+            for (int i = 0; i < 6; i++)
+                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(1 + i % 2 * 5, 1 + i / 2 * 5, 3, 3)] fill];
+            return YES;
+        }];
+        image(tile, NSMakeRect(6, 30, 10, 16), grip);
+        image(tile, NSMakeRect(16, 17, 42, 42), NSApp.applicationIconImage);
+        label(tile, NSMakeRect(60, 44, 113, 20), @"sniplite.app", 13, YES).textColor = NSColor.whiteColor;
+        label(tile, NSMakeRect(60, 6, 112, 36), macos_label("Drag to the list"), 12, YES).textColor = NSColor.whiteColor;
+        arrow = image(tile, NSMakeRect(172, 26, 22, 24), nil);
+        arrow.contentTintColor = NSColor.whiteColor;
+        tile.hint = label(card, NSMakeRect(14, 5, 194, 44), macos_label("Already listed? Turn on sniplite."), 12, NO);
+    }
+    right = confirmed = NO;
+    lastSeen = CACurrentMediaTime();
+    [self activated:nil];
+}
+
 - (void)open:(NSButton *)sender {
     [self cancel:nil];
+    if (temporary || stale) return;
     target = sender.tag;
     BOOL prompt = target && prompt_only();
     if (!granted[target]) {
@@ -265,49 +470,18 @@ static NSRect guide_frame(NSRect box, NSSize size) {
         }
         attempted[target] = YES;
         status[target].stringValue = @"";
-        if (!target) restart.hidden = NO;
         [self refresh];
     }
     NSString *url = target ?
         @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility" :
         @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture";
     if (![NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]]) {
-        status[target].stringValue = macos_label("Could not open System Settings");
+        detail.stringValue = macos_label("Could not open System Settings");
+        detail.hidden = NO;
         return;
     }
-    if (granted[target]) return;
-    guide = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 360, 98)
-        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-        backing:NSBackingStoreBuffered defer:NO];
-    guide.level = NSFloatingWindowLevel;
-    guide.opaque = NO;
-    guide.hasShadow = YES;
-    guide.backgroundColor = NSColor.clearColor;
-    guide.hidesOnDeactivate = NO;
-    guide.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:guide.contentView.bounds];
-    glass.material = NSVisualEffectMaterialPopover;
-    glass.state = NSVisualEffectStateActive;
-    glass.wantsLayer = YES;
-    glass.layer.cornerRadius = 16;
-    glass.layer.masksToBounds = YES;
-    guide.contentView = glass;
-    NSView *tile = prompt ? [NSView new] : [SnipAppTile new];
-    tile.frame = NSMakeRect(0, 0, 332, 98);
-    [glass addSubview:tile];
-    NSImageView *icon = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 21, 56, 56)];
-    icon.image = NSApp.applicationIconImage;
-    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
-    [tile addSubview:icon];
-    label(tile, NSMakeRect(78, 60, 250, 22), @"sniplite.app", 14, YES);
-    NSString *tip = prompt ? macos_label("Turn on sniplite in the list. If missing, ask again from Preferences.") :
-        macos_label("Drag this app into the list and switch it on. Already listed? Just turn it on.");
-    label(tile, NSMakeRect(78, 11, 250, 47), tip, 12, NO);
-    NSButton *close = button(glass, NSMakeRect(330, 67, 24, 24), @"", self, @selector(cancel:));
-    close.bordered = NO;
-    close.image = [NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:macos_label("Close")];
-    lastSeen = CACurrentMediaTime();
-    [self schedule];
+    [self.window orderBack:nil];
+    if (!granted[target]) [self showGuide:prompt];
 }
 @end
 
