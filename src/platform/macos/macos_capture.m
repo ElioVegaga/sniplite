@@ -1,0 +1,659 @@
+/*
+ * macos_capture.m
+ *
+ * Multi-display screen capture via ScreenCaptureKit and async window snap.
+ */
+
+#import "macos_platform.h"
+#import <ApplicationServices/ApplicationServices.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* A ScreenCaptureKit result can arrive on either queue. A run loop source
+ * wakes the main thread without polling or blocking AppKit callbacks. */
+static void wake_capture(void *ctx) { (void)ctx; }
+
+static void capture_ready(volatile int32_t *done) {
+    static CFRunLoopSourceRef wake;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CFRunLoopSourceContext context = {.perform = wake_capture};
+        wake = CFRunLoopSourceCreate(NULL, 0, &context);
+        CFRunLoopAddSource(CFRunLoopGetMain(), wake, kCFRunLoopDefaultMode);
+    });
+    __atomic_store_n(done, 1, __ATOMIC_RELEASE);
+    CFRunLoopSourceSignal(wake);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
+static bool wait_for_flag(volatile int32_t *done, double deadline) {
+    while (!__atomic_load_n(done, __ATOMIC_ACQUIRE)) {
+        double left = deadline - CACurrentMediaTime();
+        if (left <= 0) return false;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, left, true);
+    }
+    return true;
+}
+
+/* Start all screens before waiting on any one. Each reader owns only its
+ * image. A late completion releases that image even after a timeout. */
+typedef CGImageRef (^ShotReader)(void);
+typedef struct {
+    CGDirectDisplayID display;
+    CGFloat scale;
+    int width, height;
+    ShotReader read;
+} PendingShot;
+
+static ShotReader request_shot(const PendingShot *shot, SCDisplay *target, bool hdr) {
+    /* Only capture values in the blocks. The caller's array is stack-owned. */
+    int w = shot->width, h = shot->height;
+    __block volatile int32_t done = 0;
+    __block id result = nil;
+    void (^receive)(CGImageRef, NSError *) = ^(CGImageRef image, NSError *error) {
+        if (!error && image) result = (__bridge id)image;
+        capture_ready(&done);
+    };
+    if (target) {
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+        SCStreamConfiguration *cfg = nil;
+        if (@available(macOS 15.0, *)) {
+            if (hdr) cfg = [SCStreamConfiguration streamConfigurationWithPreset:SCStreamConfigurationPresetCaptureHDRScreenshotCanonicalDisplay];
+        }
+        if (!cfg) {
+            cfg = [[SCStreamConfiguration alloc] init];
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.colorSpaceName = kCGColorSpaceSRGB;
+        }
+        cfg.width = w;
+        cfg.height = h;
+        cfg.showsCursor = NO;
+        cfg.captureResolution = SCCaptureResolutionBest;
+        cfg.scalesToFit = NO;
+        [SCScreenshotManager captureImageWithFilter:filter configuration:cfg completionHandler:receive];
+    } else if (@available(macOS 15.2, *)) {
+        [SCScreenshotManager captureImageInRect:CGDisplayBounds(shot->display) completionHandler:receive];
+    } else {
+        return nil;
+    }
+
+    double deadline = CACurrentMediaTime() + 1.5;
+    return ^CGImageRef(void) {
+        if (!wait_for_flag(&done, deadline) || !result) return NULL;
+        CGImageRef image = (__bridge CGImageRef)result;
+        if (CGImageGetWidth(image) != (size_t)w || CGImageGetHeight(image) != (size_t)h) return NULL;
+        return CGImageRetain(image);
+    };
+}
+
+static SCShareableContent *fetch_shareable_content(void) {
+    __block volatile int32_t done = 0;
+    __block SCShareableContent *content = nil;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+        completionHandler:^(SCShareableContent *c, NSError *err) {
+            if (!err) content = c;
+            capture_ready(&done);
+        }];
+    return wait_for_flag(&done, CACurrentMediaTime() + 1.5) ? content : nil;
+}
+
+static SCDisplay *match_display(SCShareableContent *content, CGDirectDisplayID display) {
+    for (SCDisplay *sc in content.displays)
+        if (sc.displayID == display) return sc;
+    return nil;
+}
+
+/* The canonical screenshot preset may supply extended Display P3 or PQ.
+ * Let ColorSync preserve both highlights and negative components. The core
+ * uses scRGB at 80 nits per unit, with SDR white at 203 nits. */
+static bool has_hdr_pixels(CGImageRef image) {
+    CGColorSpaceRef source = CGImageGetColorSpace(image);
+    return source && CGImageGetBitsPerComponent(image) >= 10 &&
+           (CGColorSpaceUsesExtendedRange(source) || CGColorSpaceUsesITUR_2100TF(source));
+}
+
+static uint16_t *copy_hdr_pixels(CGImageRef image) {
+    if (!has_hdr_pixels(image)) return NULL;
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    if (!w || !h || w > SIZE_MAX / h / 8) return NULL;
+    __fp16 *pixels = malloc(w * h * 8);
+    if (!pixels) return NULL;
+    CGColorSpaceRef linear = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB);
+    CGBitmapInfo info = kCGBitmapByteOrder16Little | kCGImageAlphaPremultipliedLast | kCGBitmapFloatComponents;
+    CGContextRef cg = CGBitmapContextCreate(pixels, w, h, 16, w * 8, linear, info);
+    CGColorSpaceRelease(linear);
+    if (!cg) {
+        free(pixels);
+        return NULL;
+    }
+    CGContextSetBlendMode(cg, kCGBlendModeCopy);
+    CGContextDrawImage(cg, CGRectMake(0, 0, w, h), image);
+    CGContextRelease(cg);
+    for (size_t i = 0; i < w * h * 4; i += 4) {
+        pixels[i] *= 203.0f / 80.0f;
+        pixels[i + 1] *= 203.0f / 80.0f;
+        pixels[i + 2] *= 203.0f / 80.0f;
+    }
+    return (uint16_t *)pixels;
+}
+
+/* Keep only one tiny live readback in flight. Until the matching tile arrives,
+ * the original screenshot remains available for fast cursor movement. */
+static SCContentFilter *picker_filter[SNIP_MAX_DISPLAYS];
+static NSTimer *picker_timer;
+static struct {
+    int generation, display;
+    bool pending;
+    snip_rect_t rect;
+    uint32_t bytes[25 * 19];
+    CFTimeInterval next;
+} picker;
+
+static CGContextRef srgb_bitmap(uint32_t *pixels, int w, int h) {
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGBitmapInfo info = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+    CGContextRef dc = CGBitmapContextCreate(pixels, w, h, 8, w * 4, cs, info);
+    CGColorSpaceRelease(cs);
+    if (dc) CGContextSetBlendMode(dc, kCGBlendModeCopy);
+    return dc;
+}
+
+static bool draw_srgb(CGImageRef image, uint32_t *pixels, int w, int h) {
+    if (!image) return false;
+    CGContextRef dc = srgb_bitmap(pixels, w, h);
+    if (!dc) return false;
+    CGContextDrawImage(dc, CGRectMake(0, 0, w, h), image);
+    CGContextRelease(dc);
+    return true;
+}
+
+bool macos_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *pixels) {
+    macos_context_t *mac = ctx;
+    int w = rect.right - rect.left, h = rect.bottom - rect.top;
+    if (display < 0 || display >= mac->display_count || w < 1 || h < 1 || w > 25 || h > 19) return false;
+    macos_display_slot_t *slot = &mac->slots[display];
+    if (rect.left < 0 || rect.top < 0 || rect.right > slot->pixel_width || rect.bottom > slot->pixel_height) return false;
+    SCContentFilter *filter = picker_filter[display];
+    bool match = picker.display == display && !memcmp(&picker.rect, &rect, sizeof(rect));
+    if (@available(macOS 14.0, *)) {
+        if (filter && !picker.pending && (!match || CACurrentMediaTime() >= picker.next)) {
+            picker.pending = true;
+            int generation = picker.generation;
+            CGFloat scale = slot->scale_factor;
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.sourceRect = CGRectMake(rect.left / scale, rect.top / scale, w / scale, h / scale);
+            cfg.width = w;
+            cfg.height = h;
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.colorSpaceName = kCGColorSpaceSRGB;
+            cfg.showsCursor = NO;
+            [SCScreenshotManager captureImageWithFilter:filter configuration:cfg
+                completionHandler:^(CGImageRef image, NSError *error) {
+                    id result = error ? nil : (__bridge id)image;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (generation != picker.generation) return;
+                        picker.pending = false;
+                        picker.next = CACurrentMediaTime() + 0.04;
+                        if (draw_srgb((__bridge CGImageRef)result, picker.bytes, w, h)) {
+                            picker.rect = rect;
+                            picker.display = display;
+                        } else {
+                            picker_filter[display] = nil;
+                            CALayer *bg = (__bridge CALayer *)slot->layers[SNIP_LAYER_BACKGROUND];
+                            bg.contents = (__bridge id)slot->captured_image;
+                        }
+                        snip_core_tick(CACurrentMediaTime() * 1000);
+                    });
+                }];
+        }
+    }
+    if (filter && match) {
+        memcpy(pixels, picker.bytes, (size_t)w * h * 4);
+        return true;
+    }
+    /* Cache only immutable pixels. Nearby 25 x 19 samples can share one
+     * ColorSync conversion, even at a clipped edge of the display. */
+    if (!slot->captured_image) return false;
+    snip_rect_t tile = mac->frozen.rect;
+    enum { tile_width = 40, tile_height = 28 };
+    if (mac->frozen.display != display || rect.left < tile.left || rect.top < tile.top ||
+        rect.right > tile.right || rect.bottom > tile.bottom) {
+        if (!mac->frozen.bitmap) {
+            mac->frozen.bitmap = srgb_bitmap(NULL, tile_width, tile_height);
+            if (!mac->frozen.bitmap) return false;
+        }
+        int tw = MIN(tile_width, slot->pixel_width);
+        int th = MIN(tile_height, slot->pixel_height);
+        int x = MAX(0, MIN(rect.left - (tw - w) / 2, slot->pixel_width - tw));
+        int y = MAX(0, MIN(rect.top - (th - h) / 2, slot->pixel_height - th));
+        CGImageRef img = CGImageCreateWithImageInRect(slot->captured_image, CGRectMake(x, y, tw, th));
+        if (!img) return false;
+        CGContextDrawImage(mac->frozen.bitmap, CGRectMake(0, tile_height - th, tw, th), img);
+        CGImageRelease(img);
+        mac->frozen.display = display;
+        tile = (snip_rect_t){x, y, x + tw, y + th};
+        mac->frozen.rect = tile;
+    }
+    const uint32_t *data = CGBitmapContextGetData(mac->frozen.bitmap);
+    if (!data) return false;
+    data += (rect.top - tile.top) * tile_width + rect.left - tile.left;
+    for (int row = 0; row < h; row++)
+        memcpy(pixels + row * w, data + row * tile_width, (size_t)w * 4);
+    return true;
+}
+
+/* Frozen content only needs a wakeup to clear the copy confirmation. */
+void macos_picker_copied(void) {
+    [picker_timer invalidate];
+    picker_timer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:NO block:^(NSTimer *timer) {
+        (void)timer;
+        snip_core_tick(CACurrentMediaTime() * 1000);
+    }];
+}
+
+/* Capture every active display and open per-display borderless overlays. */
+bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
+    assert(ctx != NULL);
+    assert(out_displays != NULL);
+    macos_context_t *mac = (macos_context_t *)ctx;
+
+    if (mac->capture_pending || mac->display_count > 0) return false;
+    if (!macos_has_screen_permission(mac)) {
+        macos_settings_show_page(mac, 7);
+        return false;
+    }
+
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count == 0) {
+        return false;
+    }
+
+    mac->capture_pending = true;
+    int picker_mode = snip_core_picker_mode();
+    bool hdr = false;
+#if defined(__arm64__) || defined(__aarch64__)
+    if (@available(macOS 15.0, *)) {
+        /* Display headroom describes playback, not the captured format. */
+        hdr = !picker_mode && snip_core_settings().hdr_output;
+    }
+#endif
+    bool filtered = true;
+    if (@available(macOS 15.2, *)) filtered = hdr;
+    SCShareableContent *sc_content = filtered || picker_mode == 2 ? fetch_shareable_content() : nil;
+    PendingShot shots[SNIP_MAX_DISPLAYS] = {0};
+    int n = MIN(screens.count, SNIP_MAX_DISPLAYS);
+    for (int i = 0; i < n; i++) {
+        NSScreen *screen = screens[i];
+        PendingShot *shot = &shots[i];
+        shot->display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        shot->scale = fmax(screen.backingScaleFactor, 1.0);
+        shot->width = (int)llround(NSWidth(screen.frame) * shot->scale);
+        shot->height = (int)llround(NSHeight(screen.frame) * shot->scale);
+        SCDisplay *target = filtered ? match_display(sc_content, shot->display) : nil;
+        shot->read = request_shot(shot, target, hdr);
+    }
+
+    int32_t count = 0;
+    for (int i = 0; i < n; i++) {
+        PendingShot *shot = &shots[i];
+        CGDirectDisplayID disp_id = shot->display;
+        CGFloat scale = shot->scale;
+        CGImageRef img = shot->read ? shot->read() : NULL;
+        shot->read = nil;
+        if (!img && (!filtered || hdr)) {
+            if (!sc_content) sc_content = fetch_shareable_content();
+            SCDisplay *target = match_display(sc_content, disp_id);
+            if (target) {
+                ShotReader retry = request_shot(shot, target, false);
+                img = retry();
+            }
+            if (!img && hdr) {
+                ShotReader retry = request_shot(shot, nil, false);
+                if (retry) img = retry();
+            }
+        }
+        if (!img) continue;
+
+        macos_display_slot_t *slot = &mac->slots[count];
+        *slot = (macos_display_slot_t){0};
+        slot->screen = screens[i];
+        slot->cg_display_id = disp_id;
+        slot->captured_image = img;
+        slot->pixel_width = shot->width;
+        slot->pixel_height = shot->height;
+        slot->scale_factor = (float)scale;
+
+        snip_display_t *out = &out_displays->displays[count];
+        memset(out, 0, sizeof(*out));
+        out->display_id = (int32_t)disp_id;
+        CGRect bounds = CGDisplayBounds(disp_id);
+        out->bounds.left = (int32_t)llround(bounds.origin.x * scale);
+        out->bounds.top = (int32_t)llround(bounds.origin.y * scale);
+        out->bounds.right = out->bounds.left + slot->pixel_width;
+        out->bounds.bottom = out->bounds.top + slot->pixel_height;
+        out->scale_factor = slot->scale_factor;
+        out->pixel_width = slot->pixel_width;
+        out->pixel_height = slot->pixel_height;
+        out->stride_pixels = slot->pixel_width;
+        out->native_texture = (void *)img;
+        if (picker_mode == 2) {
+            for (SCDisplay *target in sc_content.displays) {
+                if (target.displayID != disp_id) continue;
+                for (SCRunningApplication *app in sc_content.applications) {
+                    if (app.processID != getpid()) continue;
+                    picker_filter[count] = [[SCContentFilter alloc] initWithDisplay:target
+                        excludingApplications:@[app] exceptingWindows:@[]];
+                    if (picker_filter[count]) out->native_texture = NULL;
+                    break;
+                }
+            }
+        }
+        out->pixels_bgra = NULL;
+        out->is_hdr = hdr && has_hdr_pixels(img);
+
+        count++;
+    }
+
+    mac->capture_pending = false;
+    if (count == 0) {
+        macos_settings_show_page(mac, 7);
+        return false;
+    }
+
+    mac->display_count = count;
+    /* Waiting for the screenshot may have processed a display change. */
+    for (int i = 0; i < count; i++) {
+        macos_display_slot_t *slot = &mac->slots[i];
+        NSScreen *current = macos_capture_screen(mac, i);
+        if (!current || current.backingScaleFactor != slot->scale_factor ||
+            llround(NSWidth(current.frame) * slot->scale_factor) != slot->pixel_width ||
+            llround(NSHeight(current.frame) * slot->scale_factor) != slot->pixel_height) {
+            macos_capture_end(mac);
+            return false;
+        }
+        slot->screen = current;
+    }
+    out_displays->count = count;
+    if (picker_mode == 2) {
+        picker.display = -1;
+        picker_timer = [NSTimer scheduledTimerWithTimeInterval:0.10 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            snip_core_tick(CACurrentMediaTime() * 1000);
+        }];
+    }
+    if (macos_overlay_open(mac)) return true;
+    macos_capture_end(mac);
+    return false;
+}
+
+/* A failed display can leave a gap in NSScreen order. The core starts
+ * pinning, scrolling or recording after it has closed the capture. */
+NSScreen *macos_capture_screen(void *ctx, int32_t display) {
+    macos_context_t *mac = ctx;
+    if (!mac || display < 0 || display >= SNIP_MAX_DISPLAYS) return nil;
+    CGDirectDisplayID target = mac->slots[display].cg_display_id;
+    for (NSScreen *screen in NSScreen.screens) {
+        if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == target) return screen;
+    }
+    return nil;
+}
+
+/* Materialize a CPU-readable top-down BGRA buffer for the specified display. */
+bool macos_capture_map_cpu(void *ctx, int32_t display_index, snip_display_t *display) {
+    assert(ctx != NULL);
+    assert(display != NULL);
+    macos_context_t *mac = (macos_context_t *)ctx;
+
+    if (display_index < 0 || display_index >= mac->display_count) {
+        return false;
+    }
+    macos_display_slot_t *slot = &mac->slots[display_index];
+    if (slot->cpu_pixels == NULL && slot->captured_image != NULL) {
+        size_t pixel_count = (size_t)slot->pixel_width * (size_t)slot->pixel_height;
+        uint32_t *buf = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
+        if (buf == NULL) {
+            return false;
+        }
+        if (!draw_srgb(slot->captured_image, buf, slot->pixel_width, slot->pixel_height)) {
+            free(buf);
+            return false;
+        }
+        slot->cpu_pixels = buf;
+        if (display->is_hdr) {
+            slot->hdr_pixels = copy_hdr_pixels(slot->captured_image);
+            display->is_hdr = slot->hdr_pixels != NULL;
+            display->hdr_rgba16f = slot->hdr_pixels;
+            display->hdr_stride_pixels = slot->hdr_pixels ? slot->pixel_width : 0;
+        }
+    }
+
+    display->pixels_bgra = slot->cpu_pixels;
+    display->stride_pixels = slot->pixel_width;
+    return slot->cpu_pixels != NULL;
+}
+
+/* Close all overlay panels and release captured display images and CPU buffers. */
+void macos_capture_end(void *ctx) {
+    assert(ctx != NULL);
+    macos_context_t *mac = (macos_context_t *)ctx;
+    __atomic_add_fetch(&mac->snap_generation, 1, __ATOMIC_RELEASE);
+    /* This serial queue owns the snapshot. Discard it after older queries
+     * and before any query for the next capture, without waiting for AX. */
+    if (mac->snap_queue) dispatch_async(mac->snap_queue, ^{
+        if (mac->snap_windows) CFRelease(mac->snap_windows);
+        mac->snap_windows = NULL;
+    });
+    macos_overlay_close(mac);
+    [picker_timer invalidate];
+    picker_timer = nil;
+    if (mac->frozen.bitmap) CGContextRelease(mac->frozen.bitmap);
+    mac->frozen.bitmap = NULL;
+    mac->frozen.rect = (snip_rect_t){0};
+    picker.generation++;
+    picker.pending = false;
+
+    for (int32_t i = 0; i < mac->display_count; i++) {
+        macos_display_slot_t *slot = &mac->slots[i];
+        picker_filter[i] = nil;
+        slot->screen = nil;
+        free(slot->hdr_pixels);
+        slot->hdr_pixels = NULL;
+        if (slot->captured_image != NULL) {
+            CGImageRelease(slot->captured_image);
+            slot->captured_image = NULL;
+        }
+        if (slot->cpu_pixels != NULL) {
+            free(slot->cpu_pixels);
+            slot->cpu_pixels = NULL;
+        }
+    }
+    mac->display_count = 0;
+}
+
+/* Convert a CoreGraphics global rect into display-local physical pixel coordinates. */
+static snip_rect_t cg_rect_to_display_pixels(CGRect global_rect,
+                                             CGRect screen_frame,
+                                             CGFloat primary_height,
+                                             float scale,
+                                             int32_t max_w,
+                                             int32_t max_h) {
+    CGFloat screen_top_cg = primary_height - (screen_frame.origin.y + screen_frame.size.height);
+    CGFloat local_x = global_rect.origin.x - screen_frame.origin.x;
+    CGFloat local_y = global_rect.origin.y - screen_top_cg;
+
+    snip_rect_t r;
+    r.left = (int32_t)llround(local_x * scale);
+    r.top = (int32_t)llround(local_y * scale);
+    r.right = (int32_t)llround((local_x + global_rect.size.width) * scale);
+    r.bottom = (int32_t)llround((local_y + global_rect.size.height) * scale);
+
+    if (r.left < 0) r.left = 0;
+    if (r.top < 0) r.top = 0;
+    if (r.right > max_w) r.right = max_w;
+    if (r.bottom > max_h) r.bottom = max_h;
+    return r;
+}
+
+/* Read an AXUIElement's global CGRect if position and size attributes exist. */
+static bool ax_element_rect(AXUIElementRef el, CGRect *out_rect) {
+    CFTypeRef pos_val = NULL;
+    CFTypeRef size_val = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &pos_val) != kAXErrorSuccess || pos_val == NULL) {
+        return false;
+    }
+    if (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &size_val) != kAXErrorSuccess || size_val == NULL) {
+        CFRelease(pos_val);
+        return false;
+    }
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    bool ok = CFGetTypeID(pos_val) == AXValueGetTypeID() && CFGetTypeID(size_val) == AXValueGetTypeID() &&
+              AXValueGetValue((AXValueRef)pos_val, kAXValueTypeCGPoint, &pt) &&
+              AXValueGetValue((AXValueRef)size_val, kAXValueTypeCGSize, &sz) &&
+              sz.width >= 8.0 && sz.height >= 8.0;
+    CFRelease(pos_val);
+    CFRelease(size_val);
+    if (ok) {
+        *out_rect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    }
+    return ok;
+}
+
+/* Limit controls mode to interactive elements. Smart mode also targets text,
+ * images and groups that are not native controls. */
+static bool ax_is_control(AXUIElementRef element) {
+    CFTypeRef role = NULL;
+    if (AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &role) != kAXErrorSuccess || !role) return false;
+    bool control = !CFEqual(role, kAXStaticTextRole) && !CFEqual(role, kAXImageRole) &&
+                   !CFEqual(role, kAXGroupRole) && !CFEqual(role, kAXApplicationRole);
+    CFRelease(role);
+    return control;
+}
+
+static bool snap_current(macos_context_t *mac, int32_t generation) {
+    return generation == __atomic_load_n(&mac->snap_generation, __ATOMIC_ACQUIRE);
+}
+
+/* Append a candidate rect if it is valid and unique. */
+static void push_unique_rect(snip_rect_t *results, int32_t *count, snip_rect_t r) {
+    if (*count >= SNIP_MAX_SNAP_RECTS || r.right <= r.left || r.bottom <= r.top) {
+        return;
+    }
+    for (int32_t i = 0; i < *count; i++) {
+        if (results[i].left == r.left && results[i].top == r.top &&
+            results[i].right == r.right && results[i].bottom == r.bottom) {
+            return;
+        }
+    }
+    results[(*count)++] = r;
+}
+
+/* Query UI controls (via AXUIElement) and windows under cursor off the main thread. */
+void macos_snap_query_async(void *ctx,
+                            int32_t display_index,
+                            snip_point_t point,
+                            snip_snap_callback_t callback,
+                            void *user_data) {
+    assert(ctx != NULL);
+    assert(callback != NULL);
+    macos_context_t *mac = (macos_context_t *)ctx;
+    if (display_index < 0 || display_index >= mac->display_count) {
+        return;
+    }
+
+    macos_display_slot_t *slot = &mac->slots[display_index];
+    CGRect screen_frame = slot->screen.frame;
+    CGFloat primary_h = [NSScreen screens].firstObject.frame.size.height;
+    float scale = slot->scale_factor;
+    int32_t max_w = slot->pixel_width;
+    int32_t max_h = slot->pixel_height;
+
+    int32_t mode = snip_core_settings().detect_mode;
+    int32_t gen = __atomic_add_fetch(&mac->snap_generation, 1, __ATOMIC_RELEASE);
+    dispatch_async(mac->snap_queue, ^{
+        if (!snap_current(mac, gen)) {
+            return;
+        }
+
+        if (!mac->snap_windows) {
+            mac->snap_windows = CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+            if (!snap_current(mac, gen)) return;
+        }
+        NSArray *windows = (__bridge NSArray *)mac->snap_windows;
+        CGFloat screen_top_cg = primary_h - (screen_frame.origin.y + screen_frame.size.height);
+        CGPoint cg_pt = CGPointMake(screen_frame.origin.x + (CGFloat)point.x / scale,
+                                    screen_top_cg + (CGFloat)point.y / scale);
+
+        snip_rect_t results[SNIP_MAX_SNAP_RECTS];
+        int32_t out_count = 0;
+        pid_t front_pid = 0;
+
+        /* 1. Walk visible windows front-to-back to find top owning app and window bounds. */
+        CGRect front = CGRectZero;
+        for (NSDictionary *info in windows) {
+            pid_t pid = [info[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+            if (pid == getpid() || [info[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
+            CGRect bounds = CGRectZero;
+            CGRectMakeWithDictionaryRepresentation(
+                (__bridge CFDictionaryRef)info[(__bridge NSString *)kCGWindowBounds], &bounds);
+            if (CGRectContainsPoint(bounds, cg_pt) && bounds.size.width >= 16 && bounds.size.height >= 16) {
+                front_pid = pid;
+                front = bounds;
+                break;
+            }
+        }
+
+        /* 2. Query leaf-to-parent UI controls via AXUIElement when Accessibility is trusted. */
+        if (mode != 1 && front_pid > 0 && AXIsProcessTrusted() && snap_current(mac, gen)) {
+            AXUIElementRef app_el = AXUIElementCreateApplication(front_pid);
+            if (app_el) AXUIElementSetMessagingTimeout(app_el, 0.2f);
+            AXUIElementRef hit_el = NULL;
+            if (app_el && AXUIElementCopyElementAtPosition(app_el, (float)cg_pt.x, (float)cg_pt.y, &hit_el) == kAXErrorSuccess && hit_el != NULL) {
+                AXUIElementRef cur = hit_el;
+                for (int depth = 0; depth < 12 && cur != NULL && snap_current(mac, gen); depth++) {
+                    AXUIElementSetMessagingTimeout(cur, 0.2f);
+                    CGRect ax_r;
+                    if ((mode == 2 || ax_is_control(cur)) && ax_element_rect(cur, &ax_r) && CGRectContainsPoint(ax_r, cg_pt)) {
+                        ax_r = CGRectIntersection(front, ax_r);
+                        snip_rect_t local_r = cg_rect_to_display_pixels(ax_r, screen_frame, primary_h, scale, max_w, max_h);
+                        push_unique_rect(results, &out_count, local_r);
+                    }
+                    CFTypeRef parent = NULL;
+                    if (AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parent) != kAXErrorSuccess || parent == NULL) {
+                        break;
+                    }
+                    if (cur != hit_el) CFRelease(cur);
+                    cur = (AXUIElementRef)parent;
+                }
+                if (cur != NULL && cur != hit_el) CFRelease(cur);
+                CFRelease(hit_el);
+            }
+            if (app_el) CFRelease(app_el);
+        }
+
+        /* 3. Append whole windows and full display as progressively larger snap targets. */
+        if (front_pid) push_unique_rect(results, &out_count, cg_rect_to_display_pixels(front, screen_frame, primary_h, scale, max_w, max_h));
+        push_unique_rect(results, &out_count, (snip_rect_t){ 0, 0, max_w, max_h });
+
+        if (!snap_current(mac, gen) || out_count == 0) {
+            return;
+        }
+
+        snip_rect_t *heap_copy = (snip_rect_t *)malloc((size_t)out_count * sizeof(snip_rect_t));
+        if (heap_copy == NULL) {
+            return;
+        }
+        memcpy(heap_copy, results, (size_t)out_count * sizeof(snip_rect_t));
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (snap_current(mac, gen)) {
+                callback(display_index, heap_copy, out_count, user_data);
+            }
+            free(heap_copy);
+        });
+    });
+}

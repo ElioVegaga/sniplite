@@ -1,4 +1,13 @@
+zig-out/
+.zig-cache/
 build/
+*.app/
+*.dmg
+*.zip
+*.exe
+*.o
+*.obj
+*.pdb
+.DS_Store
 *.ini
-# local tests against earlier versions of the code, not part of the repository
 tests/

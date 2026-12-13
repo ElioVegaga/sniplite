@@ -1,0 +1,82 @@
+Accessibility	辅助功能	輔助使用	アクセシビリティ	손쉬운 사용	Accessibilité	Bedienungshilfen	Accesibilidad
+All pins on top	所有贴图置顶	所有貼圖置頂	すべてのピンを最前面に表示	모든 고정 이미지를 맨 위에	Toutes les épingles au premier plan	Alle Pins im Vordergrund	Todas las imágenes fijadas en primer plano
+Allow screen recording to capture your screen. You can change access in System Settings at any time.	截图需要屏幕录制权限。你可以随时在系统设置中更改授权。	截圖需要螢幕錄製權限。你可以隨時在系統設定中更改授權。	スクリーンショットには画面収録の許可が必要です。システム設定でいつでも変更できます。	화면을 캡처하려면 화면 기록을 허용하세요. 시스템 설정에서 언제든 변경할 수 있습니다.	Autorisez l’enregistrement de l’écran pour les captures. Vous pouvez modifier cet accès dans Réglages Système.	Für Screenshots ist die Bildschirmaufnahme erforderlich. Sie können den Zugriff in den Systemeinstellungen ändern.	Permite la grabación de pantalla para hacer capturas. Puedes cambiar el acceso en Ajustes del Sistema.
+Allowed	已授权	已授權	許可済み	허용됨	Autorisé	Erlaubt	Permitido
+Allow…	去授权…	前往授權…	許可…	허용…	Autoriser…	Erlauben…	Permitir…
+Cancel	取消	取消	キャンセル	취소	Annuler	Abbrechen	Cancelar
+Cannot save the image. Check the destination folder.	无法保存图片，请检查保存目录。	無法儲存圖片，請檢查儲存目錄。	画像を保存できません。保存先を確認してください。	이미지를 저장할 수 없습니다. 저장 폴더를 확인하세요.	Impossible d’enregistrer l’image. Vérifiez le dossier de destination.	Bild konnte nicht gesichert werden. Prüfen Sie den Zielordner.	No se pudo guardar la imagen. Comprueba la carpeta de destino.
+Capture	截图	截圖	キャプチャ	캡처	Capture	Aufnahme	Captura
+Check screen recording access and available space.	请检查屏幕录制权限及可用空间。	請檢查螢幕錄製權限及可用空間。	画面収録の許可と空き容量を確認してください。	화면 기록 권한과 여유 공간을 확인하세요.	Vérifiez l’autorisation d’enregistrer l’écran et l’espace disponible.	Prüfen Sie die Berechtigung zur Bildschirmaufnahme und den freien Speicherplatz.	Comprueba el permiso de grabación de pantalla y el espacio disponible.
+Choose a color	选择颜色	選擇顏色	色を選択	색상 선택	Choisir une couleur	Farbe auswählen	Elegir un color
+Close	关闭	關閉	閉じる	닫기	Fermer	Schließen	Cerrar
+Close (Esc)	关闭 (Esc)	關閉 (Esc)	閉じる (Esc)	닫기 (Esc)	Fermer (Esc)	Schließen (Esc)	Cerrar (Esc)
+Close All Pins	关闭所有贴图	關閉所有貼圖	すべてのピンを閉じる	고정 이미지 모두 닫기	Fermer les épingles	Alle Pins schließen	Cerrar las fijadas
+Color Picker	取色器	取色器	カラーピッカー	색상 추출기	Pipette	Farbwähler	Cuentagotas
+Copied	已复制	已複製	コピーしました	복사됨	Copié	Kopiert	Copiado
+Copy	复制	複製	コピー	복사	Copier	Kopieren	Copiar
+Copy failed	复制失败	複製失敗	コピーできません	복사 실패	Échec de la copie	Kopieren fehlgeschlagen	No se pudo copiar
+Could not change the configuration folder. The original file was kept.	无法切换配置目录，原配置已保留。	無法切換設定目錄，原設定已保留。	設定フォルダーを変更できませんでした。元の設定は保持されます。	설정 폴더를 변경할 수 없습니다. 원래 설정을 유지합니다.	Impossible de changer de dossier de configuration. Le fichier d’origine a été conservé.	Konfigurationsordner konnte nicht geändert werden. Die ursprüngliche Datei bleibt erhalten.	No se pudo cambiar la carpeta de configuración. Se conservó el archivo original.
+Could not copy the HDR image.	无法复制 HDR 图片。	無法複製 HDR 圖片。	HDR 画像をコピーできませんでした。	HDR 이미지를 복사할 수 없습니다.	Impossible de copier l’image HDR.	Das HDR-Bild konnte nicht kopiert werden.	No se pudo copiar la imagen HDR.
+Could not encode the HDR image.	HDR 图片编码失败。	HDR 圖片編碼失敗。	HDR 画像をエンコードできませんでした。	HDR 이미지를 인코딩할 수 없습니다.	Impossible d’encoder l’image HDR.	Das HDR-Bild konnte nicht codiert werden.	No se pudo codificar la imagen HDR.
+Could not open System Settings	无法打开系统设置	無法開啟系統設定	システム設定を開けません	시스템 설정을 열 수 없습니다	Ouverture des réglages impossible	Systemeinstellungen nicht verfügbar	No se pudo abrir Ajustes del Sistema
+Could not save the HDR image.	无法保存 HDR 图片。	無法儲存 HDR 圖片。	HDR 画像を保存できませんでした。	HDR 이미지를 저장할 수 없습니다.	Impossible d’enregistrer l’image HDR.	Das HDR-Bild konnte nicht gespeichert werden.	No se pudo guardar la imagen HDR.
+Device Control and Data Access	设备控制与数据访问	裝置控制與資料取用	デバイス制御とデータアクセス	기기 제어 및 데이터 접근	Contrôle des appareils et accès aux données	Gerätesteuerung und Datenzugriff	Control de dispositivos y acceso a datos
+Disable Hotkeys	禁用快捷键	停用快速鍵	ホットキーを無効化	단축키 비활성화	Désactiver les raccourcis	Tastenkürzel deaktivieren	Desactivar atajos
+Drag this app into the list and switch it on. Already listed? Just turn it on.	将此应用拖入权限列表并开启。若已在列表中，直接打开开关即可。	將此 App 拖入權限清單並啟用。若已在清單中，直接打開開關即可。	このアプリをリストにドラッグしてオンにします。すでにある場合はオンにするだけです。	이 앱을 목록으로 드래그해 켜세요. 이미 목록에 있다면 켜기만 하면 됩니다.	Glissez l’app dans la liste et activez-la. Si elle y figure déjà, activez-la simplement.	Ziehen Sie die App in die Liste und aktivieren Sie sie. Schon gelistet? Einfach aktivieren.	Arrastra la app a la lista y actívala. Si ya aparece en ella, basta con activarla.
+Edit	编辑	編輯	編集	편집	Modifier	Bearbeiten	Editar
+Enable sniplite in System Settings to finish setup.	请在系统设置中允许 sniplite 登录时启动。	請到系統設定允許 sniplite 在登入時啟動。	システム設定でsnipliteのログイン時の起動を許可してください。	시스템 설정에서 로그인 시 sniplite 실행을 허용하세요.	Autorisez l’ouverture de sniplite à la connexion dans Réglages Système.	Erlauben Sie in den Systemeinstellungen, dass sniplite bei der Anmeldung startet.	Permite que sniplite se abra al iniciar sesión en Ajustes del Sistema.
+Finish the current capture before restarting.	请先结束当前截图、滚动截图或录屏，再重启。	請先結束目前的截圖、捲動截圖或錄影，再重新啟動。	現在のキャプチャや録画を終了してから再起動してください。	캡처나 녹화를 마친 후 다시 시작하세요.	Terminez la capture ou l’enregistrement avant de redémarrer.	Beenden Sie die laufende Aufnahme vor dem Neustart.	Finaliza la captura o la grabación antes de reiniciar.
+Flip horizontally	水平翻转	水平翻轉	左右反転	좌우 반전	Retourner horizontalement	Horizontal spiegeln	Voltear horizontalmente
+Flip vertically	垂直翻转	垂直翻轉	上下反転	상하 반전	Retourner verticalement	Vertikal spiegeln	Voltear verticalmente
+Follow the floating guide in System Settings. If the app is already listed, turn on its switch. If a previous build is listed, remove it and add this copy.	打开系统设置后，按照浮动提示操作。列表中已有此应用时直接打开开关。若旧版本授权失效，请移除旧条目，再添加当前应用。	開啟系統設定後，依照浮動提示操作。若清單中已有此 App，請打開開關。若舊版本授權失效，請移除舊項目後再加入目前的 App。	システム設定でガイドに従ってください。リストにある場合はオンにします。古いバージョンは削除してから、このアプリを追加してください。	시스템 설정에서 안내를 따르세요. 목록에 앱이 있으면 켜세요. 이전 버전이 있다면 삭제한 다음 현재 앱을 추가하세요.	Suivez le guide dans Réglages Système. Si l’app figure déjà dans la liste, activez-la. Si une ancienne version y figure, retirez-la et ajoutez celle-ci.	Folgen Sie dem Hinweis in den Systemeinstellungen. Steht die App in der Liste, aktivieren Sie sie. Entfernen Sie ältere Versionen und fügen Sie diese App hinzu.	Sigue la guía en Ajustes del Sistema. Si la app ya aparece en la lista, actívala. Si aparece una versión anterior, elimínala y añade esta.
+Hide All Pins	隐藏所有贴图	隱藏所有貼圖	すべてのピンを隠す	고정 이미지 모두 숨기기	Masquer les épingles	Alle Pins ausblenden	Ocultar las fijadas
+Image too large	图片过大	圖片過大	画像が大きすぎます	이미지가 너무 큽니다	Image trop grande	Bild zu groß	Imagen demasiado grande
+Keep capturing	继续截图	繼續截圖	撮影を続ける	캡처 계속	Continuer la capture	Aufnahme fortsetzen	Seguir capturando
+Keep this pin on top	置顶这个贴图	置頂這張貼圖	このピンを手前に表示	이 고정 이미지를 위에	Cette épingle au premier plan	Diesen Pin im Vordergrund	Esta imagen siempre visible
+Keyboard Shortcuts	快捷键	快速鍵	ショートカットキー	단축키	Raccourcis clavier	Tastenkürzel	Atajos de teclado
+Leave	退出	結束	終了	종료	Quitter	Verlassen	Salir
+Leave this capture?	确认退出本次截图？	確定要結束這次截圖嗎？	今回のキャプチャを終了しますか？	이번 캡처를 종료할까요?	Quitter cette capture ?	Diese Aufnahme beenden?	¿Salir de esta captura?
+Login Items	登录项	登入項目	ログイン項目	로그인 항목	Ouverture	Anmeldeobjekte	Ítems de inicio
+Manage…	管理…	管理…	管理…	관리…	Gérer…	Verwalten…	Gestionar…
+No HDR frame was available. This image will be exported in SDR.	未获取到 HDR 画面，本次将输出 SDR 图片。	未取得 HDR 畫面，本次將輸出 SDR 圖片。	HDR フレームが取得できないため、SDR 画像として出力します。	HDR 프레임을 가져올 수 없어 SDR 이미지로 저장합니다.	Aucune image HDR disponible. L’image sera exportée en SDR.	Kein HDR-Bild verfügbar. Das Bild wird in SDR exportiert.	No hay fotogramas HDR disponibles. La imagen se exportará en SDR.
+No text recognized	没有识别到文字	沒有辨識到文字	文字が見つかりません	텍스트를 찾지 못했습니다	Aucun texte trouvé	Kein Text gefunden	No se encontró texto
+Not allowed	未授权	尚未授權	未許可	허용 안 됨	Non autorisé	Nicht erlaubt	No permitido
+OK	确定	確定	OK	확인	OK	OK	Aceptar
+Open Settings	打开设置	開啟設定	設定を開く	설정 열기	Ouvrir les réglages	Einstellungen öffnen	Abrir ajustes
+Optional for top row keys, control detection and automatic scrolling.	可选。用于顶排快捷键、控件吸附和自动滚动。	選用。用於頂排快速鍵、控制項吸附及自動捲動。	任意。ファンクションキー、項目検出、自動スクロールに使用します。	선택 사항. 기능 키, 컨트롤 감지, 자동 스크롤에 사용합니다.	Facultatif pour les touches F, les contrôles et le défilement automatique.	Optional für F-Tasten, Elementerkennung und automatisches Scrollen.	Opcional para teclas F, detección de controles y desplazamiento automático.
+Pause Recording	暂停录屏	暫停錄影	録画を一時停止	녹화 일시 정지	Mettre l’enregistrement en pause	Aufnahme pausieren	Pausar la grabación
+Permissions…	系统权限…	系統權限…	システム権限…	시스템 권한…	Autorisations…	Berechtigungen…	Permisos…
+Pin Clipboard	剪贴板贴图	剪貼簿貼圖	クリップボードをピン留め	클립보드 내용 고정	Épingler le presse-papiers	Zwischenablage anheften	Fijar el portapapeles
+Pins	贴图	貼圖	ピン留め画像	고정 이미지	Images épinglées	Angeheftete Bilder	Imágenes fijadas
+Preferences…	首选项…	偏好設定…	設定…	설정…	Préférences…	Einstellungen…	Ajustes…
+Quit sniplite	退出 sniplite	結束 sniplite	snipliteを終了	sniplite 종료	Quitter sniplite	sniplite beenden	Salir de sniplite
+Recognize Text	识别文字	辨識文字	文字を読み取る	텍스트 인식	Reconnaître le texte	Text erkennen	Reconocer texto
+Recognize and copy	识别并复制	辨識並複製	文字を認識してコピー	텍스트 인식 및 복사	Reconnaître et copier	Text erkennen und kopieren	Reconocer y copiar
+Recognizing text…	正在识别…	正在辨識…	読み取り中…	인식 중…	Lecture du texte…	Text wird erkannt…	Leyendo el texto…
+Record GIF	录制 GIF	錄製 GIF	GIF 録画	GIF 녹화	Enregistrer en GIF	GIF aufnehmen	Grabar GIF
+Record Screen	录屏	螢幕錄影	画面録画	화면 녹화	Enregistrer l’écran	Bildschirm aufnehmen	Grabar pantalla
+Recording failed	录屏失败	螢幕錄影失敗	録画に失敗しました	녹화 실패	Échec de l'enregistrement	Aufnahme fehlgeschlagen	Error al grabar
+Required for screenshots, color picking, scrolling capture and recording.	必需。用于截图、取色、滚动截图和录屏。	必要。用於截圖、取色、捲動截圖及錄影。	必須。スクリーンショット、色の取得、スクロールキャプチャ、画面収録に使用します。	필수. 캡처, 색상 추출, 스크롤 캡처, 화면 녹화에 사용합니다.	Requis pour les captures, la pipette, le défilement et l’enregistrement.	Für Screenshots, Pipette, Scrollaufnahmen und Videos erforderlich.	Necesario para capturas, cuentagotas, capturas largas y grabaciones.
+Reset zoom (100%)	重置缩放 (100%)	重設縮放 (100%)	ズームをリセット (100%)	확대 비율 초기화 (100%)	Réinitialiser le zoom (100 %)	Zoom zurücksetzen (100 %)	Restablecer el zoom (100 %)
+Restart to recheck	重启并重新检测	重新啟動並檢查	再起動して確認	재시작 후 확인	Relancer et vérifier	Neu starten und prüfen	Reiniciar y verificar
+Resume Recording	继续录屏	繼續錄影	録画を再開	녹화 재개	Reprendre l’enregistrement	Aufnahme fortsetzen	Reanudar la grabación
+Rotate and flip	旋转与翻转	旋轉與翻轉	回転と反転	회전 및 반전	Rotation et retournement	Drehen und spiegeln	Girar y voltear
+Rotate left 90°	向左旋转 90°	向左旋轉 90°	左に 90° 回転	왼쪽으로 90° 회전	Tourner de 90° à gauche	90° nach links drehen	Girar 90° a la izquierda
+Rotate right 90°	向右旋转 90°	向右旋轉 90°	右に 90° 回転	오른쪽으로 90° 회전	Tourner de 90° à droite	90° nach rechts drehen	Girar 90° a la derecha
+Save failed	保存失败	儲存失敗	保存できません	저장 실패	Échec	Fehlgeschlagen	Error al guardar
+Saved	已保存	已儲存	保存しました	저장됨	Enregistré	Gespeichert	Guardado
+Save…	保存…	儲存…	保存…	저장…	Enregistrer…	Speichern…	Guardar…
+Screen Recording	屏幕录制	螢幕錄製	画面収録	화면 기록	Enregistrement de l’écran	Bildschirmaufnahme	Grabación de pantalla
+Scrolling Capture	长截图	長截圖	スクロールキャプチャ	스크롤 캡처	Capture défilante	Scrollaufnahme	Captura con desplazamiento
+Scrolling capture stopped	滚动截图已停止	捲動截圖已停止	スクロールキャプチャを停止しました	스크롤 캡처 중지됨	Capture défilante arrêtée	Scrollaufnahme beendet	Captura con desplazamiento detenida
+Show All Pins	显示所有贴图	顯示所有貼圖	すべてのピンを表示	고정 이미지 모두 표시	Afficher les épingles	Alle Pins einblenden	Mostrar las fijadas
+Show in Finder	在访达中显示	在 Finder 顯示	Finderで表示	Finder에서 보기	Afficher dans le Finder	Im Finder zeigen	Mostrar en Finder
+Stop Recording	结束录屏	結束錄影	録画を終了	녹화 종료	Arrêter l’enregistrement	Aufnahme beenden	Finalizar la grabación
+System & App Protection Override	系统与应用保护覆盖	系統與 App 保護覆寫	システムとアプリの保護を上書き	시스템 및 앱 보호 재정의	Dérogation à la protection du système et des apps	System- und App-Schutz übergehen	Omitir protección del sistema y apps
+Table	表格	表格	表	표	Tableau	Tabelle	Tabla
+Text Recognition	文字识别	文字辨識	テキスト認識	텍스트 인식	Reconnaissance de texte	Texterkennung	Reconocimiento de texto
+Text copied	文字已复制	文字已複製	テキストをコピーしました	텍스트 복사됨	Texte copié	Text kopiert	Texto copiado
+Try again…	重新授权…	重新授權…	再試行…	다시 시도…	Réessayer…	Erneut…	Reintentar…
+Turn on sniplite in the list. If missing, ask again from Preferences.	请在列表中启用 sniplite。若未找到，回到首选项重新授权。	請在清單中啟用 sniplite。若找不到，請回到偏好設定重新授權。	リストでsnipliteをオンにします。見つからない場合は設定で再度許可を求めてください。	목록에서 sniplite를 켜세요. 없다면 설정에서 권한을 다시 요청하세요.	Activez sniplite dans la liste. Si l’app n’y est pas, redemandez l’accès dans les préférences.	Aktivieren Sie sniplite in der Liste. Fehlt die App, fragen Sie in den Einstellungen erneut an.	Activa sniplite en la lista. Si no aparece, vuelve a solicitar acceso en los ajustes.
+You can still copy or save the captured image.	仍可复制或保存已截取的长图。	仍可複製或儲存已截取的長圖。	撮影済みの画像は引き続きコピーまたは保存できます。	이미 캡처한 이미지는 복사하거나 저장할 수 있습니다.	Vous pouvez toujours copier ou enregistrer l’image capturée.	Sie können das aufgenommene Bild weiterhin kopieren oder sichern.	Aún puedes copiar o guardar la imagen capturada.
+sniplite Preferences	sniplite 首选项	sniplite 偏好設定	sniplite 環境設定	sniplite 환경설정	Préférences de sniplite	sniplite Einstellungen	Preferencias de sniplite

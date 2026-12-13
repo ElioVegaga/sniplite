@@ -1,0 +1,486 @@
+//
+// icons.zig
+//
+// Pixel-exact 20x20 vector toolbar and recording icons ported directly from
+// original sniplite's draw_icons.inc float programs.
+//
+
+const std = @import("std");
+const draw = @import("draw.zig");
+const types = @import("types.zig");
+
+pub const IconKind = enum(u8) {
+    rect,
+    ellipse,
+    line,
+    arrow,
+    pen,
+    marker,
+    mosaic,
+    text,
+    number,
+    spot,
+    lens,
+    star,
+    undo,
+    redo,
+    long_shot,
+    ocr,
+    ocr_copy,
+    rec,
+    gif,
+    pin,
+    save,
+    close,
+    ok,
+    front,
+    back,
+    sampler,
+    fill_outline,
+    fill_solid,
+    fill_bordered,
+    arrow_uniform,
+    random_mosaic,
+    more,
+    play,
+    pause,
+    stop,
+    trash,
+    cursor,
+    volume,
+    volume_off,
+    mic,
+    mic_off,
+};
+
+const OpKind = enum {
+    polyline,
+    polygon,
+    ellipse,
+};
+
+const WidthMode = enum {
+    normal,
+    wide15,
+    wide10,
+    marker5u,
+};
+
+const IconOp = struct {
+    kind: OpKind,
+    width: WidthMode = .normal,
+    alpha: u8 = 255,
+    pts: []const f32,
+};
+
+const PROG_RECT = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.0, 4.5, 17.0, 4.5, 17.0, 15.5, 3.0, 15.5, 3.0, 4.5 } },
+};
+
+const PROG_ELLIPSE = [_]IconOp{
+    .{ .kind = .ellipse, .pts = &.{ 10.0, 10.0, 7.0, 5.5 } },
+};
+
+const PROG_LINE = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 4.5, 15.5, 15.5, 4.5 } },
+};
+
+const PROG_ARROW = [_]IconOp{
+    .{ .kind = .polygon, .pts = &.{ 3.0, 17.0, 10.5, 6.5, 13.5, 9.5 } },
+    .{ .kind = .polygon, .pts = &.{ 17.0, 3.0, 9.0, 5.0, 15.0, 11.0 } },
+};
+
+const PROG_ARROW_UNIFORM = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 4.5, 15.5, 12.5, 7.5 } },
+    .{ .kind = .polygon, .pts = &.{ 16.5, 3.5, 9.8, 5.8, 14.2, 10.2 } },
+};
+
+const PROG_PEN = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.0, 13.0, 5.0, 10.5, 7.0, 9.6, 9.0, 11.0, 11.0, 13.0, 13.0, 12.6, 15.0, 9.6, 17.0, 7.0 } },
+};
+
+const PROG_MARKER = [_]IconOp{
+    .{ .kind = .polyline, .width = .marker5u, .alpha = 110, .pts = &.{ 5.5, 13.5, 14.5, 4.5 } },
+    .{ .kind = .polyline, .pts = &.{ 3.0, 17.2, 17.0, 17.2 } },
+};
+
+const PROG_TEXT = [_]IconOp{
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 4.5, 4.2, 15.5, 4.2 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 10.0, 4.2, 10.0, 16.5 } },
+};
+
+const PROG_NUMBER = [_]IconOp{
+    .{ .kind = .ellipse, .pts = &.{ 10.0, 10.0, 7.4, 7.4 } },
+    .{ .kind = .polyline, .pts = &.{ 8.2, 7.6, 10.6, 5.9, 10.6, 14.3 } },
+};
+
+const PROG_SPOT = [_]IconOp{
+    .{ .kind = .polyline, .width = .marker5u, .alpha = 110, .pts = &.{ 3.5, 3.5, 16.5, 3.5, 16.5, 16.5, 3.5, 16.5, 3.5, 3.5 } },
+    .{ .kind = .polyline, .pts = &.{ 6.5, 6.5, 13.5, 6.5, 13.5, 13.5, 6.5, 13.5, 6.5, 6.5 } },
+};
+
+const PROG_LENS = [_]IconOp{
+    .{ .kind = .ellipse, .pts = &.{ 8.5, 8.5, 5.5, 5.5 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 12.6, 12.6, 17.0, 17.0 } },
+};
+
+const PROG_STAR = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{
+        10.0, 2.1,  12.3, 7.5,  18.1, 8.0,  13.7, 11.9, 15.0, 17.6,
+        10.0, 14.6, 5.0,  17.6, 6.3,  11.9, 1.9,  8.0,  7.7,  7.5,
+        10.0, 2.1,
+    } },
+};
+
+const PROG_UNDO = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{
+        6.5,   7.0,   12.0,  7.0,   13.63, 7.324, 15.01, 8.245,
+        15.93, 9.624, 16.25, 11.25, 15.93, 12.88, 15.01, 14.26,
+        13.63, 15.18, 12.0,  15.5,  7.0,   15.5,
+    } },
+    .{ .kind = .polygon, .pts = &.{ 3.0, 7.0, 7.0, 3.6, 7.0, 10.4 } },
+};
+
+const PROG_REDO = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{
+        13.5,  7.0,   8.0,  7.0,   6.374, 7.324, 4.995, 8.245,
+        4.074, 9.624, 3.75, 11.25, 4.074, 12.88, 4.995, 14.26,
+        6.374, 15.18, 8.0,  15.5,  13.0,  15.5,
+    } },
+    .{ .kind = .polygon, .pts = &.{ 17.0, 7.0, 13.0, 3.6, 13.0, 10.4 } },
+};
+
+const PROG_LONG = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 4.0, 9.0, 4.0, 3.0, 16.0, 3.0, 16.0, 9.0 } },
+    .{ .kind = .polyline, .pts = &.{ 10.0, 7.5, 10.0, 17.0 } },
+    .{ .kind = .polyline, .pts = &.{ 6.5, 13.5, 10.0, 17.0, 13.5, 13.5 } },
+};
+
+const PROG_OCR = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.0, 7.5, 3.0, 3.0, 7.5, 3.0 } },
+    .{ .kind = .polyline, .pts = &.{ 12.5, 3.0, 17.0, 3.0, 17.0, 7.5 } },
+    .{ .kind = .polyline, .pts = &.{ 17.0, 12.5, 17.0, 17.0, 12.5, 17.0 } },
+    .{ .kind = .polyline, .pts = &.{ 7.5, 17.0, 3.0, 17.0, 3.0, 12.5 } },
+    .{ .kind = .polyline, .pts = &.{ 7.0, 7.5, 13.0, 7.5 } },
+    .{ .kind = .polyline, .pts = &.{ 10.0, 7.5, 10.0, 13.5 } },
+};
+
+const PROG_OCR_COPY = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 2.0, 3.0, 9.0, 3.0 } },
+    .{ .kind = .polyline, .pts = &.{ 5.5, 3.0, 5.5, 11.5 } },
+    .{ .kind = .polyline, .pts = &.{ 9.0, 8.5, 17.5, 8.5, 17.5, 17.5, 9.0, 17.5, 9.0, 8.5 } },
+    .{ .kind = .polygon, .pts = &.{ 11.25, 6.5, 15.25, 6.5, 15.25, 10.0, 11.25, 10.0 } },
+};
+
+const PROG_REC = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.5, 5.0, 11.5, 5.0, 12.5, 6.0, 12.5, 14.0, 11.5, 15.0, 3.5, 15.0, 2.5, 14.0, 2.5, 6.0, 3.5, 5.0 } },
+    .{ .kind = .polyline, .pts = &.{ 12.5, 8.5, 17.75, 5.5, 17.75, 14.5, 12.5, 11.5 } },
+};
+
+const PROG_GIF = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 7.5, 6.8, 6.7, 6.0, 3.0, 6.0, 2.0, 7.0, 2.0, 13.0, 3.0, 14.0, 6.5, 14.0, 7.5, 13.0, 7.5, 10.2, 5.0, 10.2 } },
+    .{ .kind = .polyline, .pts = &.{ 10.2, 6.0, 10.2, 14.0 } },
+    .{ .kind = .polyline, .pts = &.{ 18.0, 6.0, 13.0, 6.0, 13.0, 14.0 } },
+    .{ .kind = .polyline, .pts = &.{ 13.0, 10.0, 17.2, 10.0 } },
+};
+
+const PROG_PIN = [_]IconOp{
+    .{ .kind = .polygon, .pts = &.{ 7.0, 2.5, 13.0, 2.5, 13.0, 4.6, 7.0, 4.6 } },
+    .{ .kind = .polygon, .pts = &.{ 8.2, 4.6, 11.8, 4.6, 12.8, 10.6, 7.2, 10.6 } },
+    .{ .kind = .polygon, .pts = &.{ 4.5, 10.6, 15.5, 10.6, 15.5, 12.4, 4.5, 12.4 } },
+    .{ .kind = .polyline, .pts = &.{ 10.0, 12.4, 10.0, 17.8 } },
+};
+
+const PROG_SAVE = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.5, 3.5, 13.5, 3.5, 16.5, 6.5, 16.5, 16.5, 3.5, 16.5, 3.5, 3.5 } },
+    .{ .kind = .polyline, .pts = &.{ 6.5, 3.5, 6.5, 7.5, 12.5, 7.5, 12.5, 3.5 } },
+    .{ .kind = .polyline, .pts = &.{ 6.0, 16.5, 6.0, 11.5, 14.0, 11.5, 14.0, 16.5 } },
+};
+
+const PROG_CLOSE = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 5.5, 5.5, 14.5, 14.5 } },
+    .{ .kind = .polyline, .pts = &.{ 14.5, 5.5, 5.5, 14.5 } },
+};
+
+const PROG_OK = [_]IconOp{
+    .{ .kind = .polyline, .width = .wide10, .pts = &.{ 4.0, 10.5, 8.2, 14.7, 16.0, 5.8 } },
+};
+
+const PROG_FRONT = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 4.0, 4.5, 16.0, 4.5 } },
+    .{ .kind = .polyline, .pts = &.{ 10.0, 16.5, 10.0, 8.5 } },
+    .{ .kind = .polyline, .pts = &.{ 6.0, 12.5, 10.0, 8.5, 14.0, 12.5 } },
+};
+
+const PROG_BACK = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 4.0, 15.5, 16.0, 15.5 } },
+    .{ .kind = .polyline, .pts = &.{ 10.0, 3.5, 10.0, 11.5 } },
+    .{ .kind = .polyline, .pts = &.{ 6.0, 7.5, 10.0, 11.5, 14.0, 7.5 } },
+};
+
+const PROG_SAMPLER = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 9.7, 6.6, 4.6, 11.7, 4.35, 13.0, 4.8, 14.2, 5.8, 15.2, 7.2, 15.05, 13.35, 8.9 } },
+    .{ .kind = .polyline, .pts = &.{ 5.2, 14.8, 2.7, 17.3 } },
+    .{ .kind = .polyline, .width = .marker5u, .pts = &.{ 12.65, 7.35, 15.6, 4.4 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 8.8, 5.4, 14.6, 11.2 } },
+};
+
+const PROG_RANDOM_MOSAIC = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 4.5, 2.5, 15.5, 2.5, 17.5, 4.5, 17.5, 15.5, 15.5, 17.5, 4.5, 17.5, 2.5, 15.5, 2.5, 4.5, 4.5, 2.5 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 6.25, 6.25, 6.25, 6.55 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 6.25, 13.45, 6.25, 13.75 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 13.75, 6.25, 13.75, 6.55 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 13.75, 13.45, 13.75, 13.75 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 10.0, 9.85, 10.0, 10.15 } },
+};
+
+const PROG_MORE = [_]IconOp{
+    .{ .kind = .polygon, .pts = &.{ 3.4, 10.0, 4.2, 8.6, 5.8, 8.6, 6.6, 10.0, 5.8, 11.4, 4.2, 11.4 } },
+    .{ .kind = .polygon, .pts = &.{ 8.4, 10.0, 9.2, 8.6, 10.8, 8.6, 11.6, 10.0, 10.8, 11.4, 9.2, 11.4 } },
+    .{ .kind = .polygon, .pts = &.{ 13.4, 10.0, 14.2, 8.6, 15.8, 8.6, 16.6, 10.0, 15.8, 11.4, 14.2, 11.4 } },
+};
+
+const PROG_FILL_OUTLINE = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 4.0, 5.0, 16.0, 5.0, 16.0, 15.0, 4.0, 15.0, 4.0, 5.0 } },
+};
+
+const PROG_FILL_SOLID = [_]IconOp{
+    .{ .kind = .polygon, .pts = &.{ 4.0, 5.0, 16.0, 5.0, 16.0, 15.0, 4.0, 15.0 } },
+};
+
+const PROG_FILL_BORDERED = [_]IconOp{
+    .{ .kind = .polygon, .alpha = 110, .pts = &.{ 4.5, 5.5, 15.5, 5.5, 15.5, 14.5, 4.5, 14.5 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 4.0, 5.0, 16.0, 5.0, 16.0, 15.0, 4.0, 15.0, 4.0, 5.0 } },
+};
+
+const PROG_PLAY = [_]IconOp{
+    .{ .kind = .polygon, .pts = &.{ 5.5, 3.5, 16.5, 10.0, 5.5, 16.5 } },
+};
+
+const PROG_PAUSE = [_]IconOp{
+    .{ .kind = .polygon, .pts = &.{ 4.5, 4.0, 8.2, 4.0, 8.2, 16.0, 4.5, 16.0 } },
+    .{ .kind = .polygon, .pts = &.{ 11.8, 4.0, 15.5, 4.0, 15.5, 16.0, 11.8, 16.0 } },
+};
+
+const PROG_STOP = [_]IconOp{
+    .{ .kind = .polygon, .pts = &.{ 4.8, 4.8, 15.2, 4.8, 15.2, 15.2, 4.8, 15.2 } },
+};
+
+const PROG_TRASH = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.5, 5.5, 16.5, 5.5 } },
+    .{ .kind = .polyline, .pts = &.{ 7.5, 5.5, 7.5, 3.3, 12.5, 3.3, 12.5, 5.5 } },
+    .{ .kind = .polyline, .pts = &.{ 5.0, 5.5, 6.0, 16.5, 14.0, 16.5, 15.0, 5.5 } },
+    .{ .kind = .polyline, .pts = &.{ 8.3, 8.2, 8.6, 13.8 } },
+    .{ .kind = .polyline, .pts = &.{ 11.7, 8.2, 11.4, 13.8 } },
+};
+
+const PROG_CURSOR = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 5.0, 2.5, 5.0, 15.8, 8.4, 12.2, 11.3, 17.5, 13.3, 16.4, 10.4, 11.2, 15.2, 11.2, 5.0, 2.5 } },
+};
+
+const PROG_VOLUME = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.0, 8.0, 6.2, 8.0, 10.5, 4.5, 10.5, 15.5, 6.2, 12.0, 3.0, 12.0, 3.0, 8.0 } },
+    .{ .kind = .polyline, .pts = &.{ 13.2, 7.2, 14.3, 8.4, 14.7, 10.0, 14.3, 11.6, 13.2, 12.8 } },
+    .{ .kind = .polyline, .pts = &.{ 15.5, 5.2, 17.1, 7.2, 17.6, 10.0, 17.1, 12.8, 15.5, 14.8 } },
+};
+
+const PROG_VOLUME_OFF = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 3.0, 8.0, 6.2, 8.0, 10.5, 4.5, 10.5, 15.5, 6.2, 12.0, 3.0, 12.0, 3.0, 8.0 } },
+    .{ .kind = .polyline, .pts = &.{ 13.3, 7.5, 17.7, 12.5 } },
+    .{ .kind = .polyline, .pts = &.{ 17.7, 7.5, 13.3, 12.5 } },
+};
+
+const PROG_MIC = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 7.6, 5.2, 8.4, 3.2, 11.6, 3.2, 12.4, 5.2, 12.4, 9.8, 11.6, 11.8, 8.4, 11.8, 7.6, 9.8, 7.6, 5.2 } },
+    .{ .kind = .polyline, .pts = &.{ 5.0, 9.5, 5.5, 12.4, 7.6, 14.2, 10.0, 14.5, 12.4, 14.2, 14.5, 12.4, 15.0, 9.5 } },
+    .{ .kind = .polyline, .pts = &.{ 10.0, 14.5, 10.0, 17.5 } },
+    .{ .kind = .polyline, .pts = &.{ 6.8, 17.5, 13.2, 17.5 } },
+};
+
+const PROG_MIC_OFF = [_]IconOp{
+    .{ .kind = .polyline, .pts = &.{ 7.6, 5.2, 8.4, 3.2, 11.6, 3.2, 12.4, 5.2, 12.4, 9.8, 11.6, 11.8, 8.4, 11.8, 7.6, 9.8, 7.6, 5.2 } },
+    .{ .kind = .polyline, .pts = &.{ 5.0, 9.5, 5.5, 12.4, 7.6, 14.2, 10.0, 14.5, 12.4, 14.2, 14.5, 12.4, 15.0, 9.5 } },
+    .{ .kind = .polyline, .pts = &.{ 10.0, 14.5, 10.0, 17.5 } },
+    .{ .kind = .polyline, .pts = &.{ 6.8, 17.5, 13.2, 17.5 } },
+    .{ .kind = .polyline, .width = .wide15, .pts = &.{ 3.2, 3.2, 16.8, 16.8 } },
+};
+
+// Look up the exact 20x20 vector program for a toolbar icon.
+fn program_for(kind: IconKind) []const IconOp {
+    return switch (kind) {
+        .rect => &PROG_RECT,
+        .ellipse => &PROG_ELLIPSE,
+        .line => &PROG_LINE,
+        .arrow => &PROG_ARROW,
+        .arrow_uniform => &PROG_ARROW_UNIFORM,
+        .pen => &PROG_PEN,
+        .marker => &PROG_MARKER,
+        .text => &PROG_TEXT,
+        .number => &PROG_NUMBER,
+        .spot => &PROG_SPOT,
+        .lens => &PROG_LENS,
+        .star => &PROG_STAR,
+        .undo => &PROG_UNDO,
+        .redo => &PROG_REDO,
+        .long_shot => &PROG_LONG,
+        .ocr => &PROG_OCR,
+        .ocr_copy => &PROG_OCR_COPY,
+        .rec => &PROG_REC,
+        .gif => &PROG_GIF,
+        .pin => &PROG_PIN,
+        .save => &PROG_SAVE,
+        .close => &PROG_CLOSE,
+        .ok => &PROG_OK,
+        .front => &PROG_FRONT,
+        .back => &PROG_BACK,
+        .sampler => &PROG_SAMPLER,
+        .random_mosaic => &PROG_RANDOM_MOSAIC,
+        .more => &PROG_MORE,
+        .fill_outline => &PROG_FILL_OUTLINE,
+        .fill_solid => &PROG_FILL_SOLID,
+        .fill_bordered => &PROG_FILL_BORDERED,
+        .play => &PROG_PLAY,
+        .pause => &PROG_PAUSE,
+        .stop => &PROG_STOP,
+        .trash => &PROG_TRASH,
+        .cursor => &PROG_CURSOR,
+        .volume => &PROG_VOLUME,
+        .volume_off => &PROG_VOLUME_OFF,
+        .mic => &PROG_MIC,
+        .mic_off => &PROG_MIC_OFF,
+        .mosaic => &.{},
+    };
+}
+
+// Rasterize a 20x20 vector icon at (ox, oy) with size and exact original sniplite weights.
+pub fn draw_icon(
+    surf: *const draw.Surface,
+    kind: IconKind,
+    ox: f32,
+    oy: f32,
+    side: f32,
+    color_rgb: u32,
+    global_alpha: u8,
+) void {
+    if (side < 6.0 or global_alpha == 0) return;
+
+    const u = side / 20.0;
+    const sw = @max(1.35 * u, 1.35);
+
+    // Special-case exact 4x4 checkerboard mosaic grid from draw_icons.inc (.Lic_mosaic_grid).
+    if (kind == .mosaic) {
+        const g = [_]f32{ 3.0, 6.5, 10.0, 13.5, 17.0 };
+        for (0..4) |ry| {
+            for (0..4) |rx| {
+                if (((rx + ry) & 1) == 0) {
+                    const cell = types.Rect{
+                        .left = @intFromFloat(@round(ox + g[rx] * u)),
+                        .top = @intFromFloat(@round(oy + g[ry] * u)),
+                        .right = @intFromFloat(@round(ox + g[rx + 1] * u)),
+                        .bottom = @intFromFloat(@round(oy + g[ry + 1] * u)),
+                    };
+                    draw.fill_rect_alpha(surf, cell, color_rgb, global_alpha);
+                }
+            }
+        }
+        return;
+    }
+
+    var scaled: [32]f32 = undefined;
+    for (program_for(kind)) |op| {
+        const stroke = switch (op.width) {
+            .normal => sw,
+            .wide15 => sw * 1.15,
+            .wide10 => sw * 1.10,
+            .marker5u => 5.0 * u,
+        };
+        const eff_a: u8 = @intCast((@as(u32, op.alpha) * @as(u32, global_alpha) + 128) / 255);
+        switch (op.kind) {
+            .ellipse => {
+                draw.draw_ellipse(
+                    surf,
+                    ox + op.pts[0] * u,
+                    oy + op.pts[1] * u,
+                    op.pts[2] * u,
+                    op.pts[3] * u,
+                    stroke,
+                    color_rgb,
+                    eff_a,
+                );
+            },
+            .polyline => {
+                const n = @min(op.pts.len, scaled.len);
+                var i: usize = 0;
+                while (i + 1 < n) : (i += 2) {
+                    scaled[i] = ox + op.pts[i] * u;
+                    scaled[i + 1] = oy + op.pts[i + 1] * u;
+                }
+                draw.draw_polyline(surf, scaled[0..n], stroke, color_rgb, eff_a, false);
+            },
+            .polygon => {
+                const n = @min(op.pts.len, scaled.len);
+                var i: usize = 0;
+                while (i + 1 < n) : (i += 2) {
+                    scaled[i] = ox + op.pts[i] * u;
+                    scaled[i + 1] = oy + op.pts[i + 1] * u;
+                }
+                draw.draw_convex_polygon(surf, scaled[0..n], color_rgb, eff_a);
+            },
+        }
+    }
+}
+
+// The original 24 px rotation cursor stores four shades in two bits per pixel.
+pub fn rotation_cursor(pixels: []u32, side: usize) void {
+    const rows = [_]u48{
+        0x000000055000,
+        0x00000007d000,
+        0x00001557e400,
+        0x00016bbee400,
+        0x0016ffffe400,
+        0x005ffefff400,
+        0x007f96fff400,
+        0x01be41aa9400,
+        0x01f900540000,
+        0x06f400000000,
+        0x06f400000000,
+        0x07e400000000,
+        0x07e400000000,
+        0x06f400000000,
+        0x06f400000000,
+        0x01f954000000,
+        0x01bef9000000,
+        0x007ffe400000,
+        0x005fff900000,
+        0x0016ffd00000,
+        0x00017f900000,
+        0x0001fe400000,
+        0x0006f9000000,
+        0x000194000000,
+    };
+    const palette = [_]u32{ 0, 0xffffffff, 0xff686868, 0xff141414 };
+    for (0..side) |y| {
+        const row = rows[y * 24 / side];
+        for (0..side) |x| {
+            const shift: u6 = @intCast(x * 24 / side * 2);
+            pixels[y * side + x] = palette[(row >> shift) & 3];
+        }
+    }
+}
+
+// A two-tone ring centered on the hotspot shows the actual stroke diameter.
+pub fn marker_cursor(pixels: []u32, side: usize) void {
+    const center: f32 = @floatFromInt(side / 2);
+    const radius = @max(1.0, @as(f32, @floatFromInt(side - 4)) * 0.5);
+    for (0..side) |y| {
+        const dy = @as(f32, @floatFromInt(y)) - center;
+        for (0..side) |x| {
+            const dx = @as(f32, @floatFromInt(x)) - center;
+            const inner = radius - @sqrt(dx * dx + dy * dy);
+            const ring = std.math.clamp(1.5 - @abs(inner), 0, 1);
+            const alpha: u32 = @intFromFloat(255 * ring + 0.5);
+            const light: u32 = @intFromFloat(@as(f32, @floatFromInt(alpha)) * std.math.clamp(inner + 0.5, 0, 1) + 0.5);
+            pixels[y * side + x] = (alpha << 24) | (light * 0x010101);
+        }
+    }
+}
