@@ -32,6 +32,8 @@ pub const HostAction = enum(u32) {
     choose_config_dir = 11,
     install_update = 12,
     manual_update = 13,
+    install_ocr = 14,
+    remove_ocr = 15,
 };
 
 // Exact palette computed by pref_palette() in preferences_style.inc.
@@ -134,6 +136,8 @@ const WidgetId = enum(u16) {
     // OCR
     ocr_enabled = 600,
     ocr_table = 601,
+    ocr_install,
+    ocr_remove,
     // Hotkeys
     hk_slot_0 = 700,
     hk_slot_1 = 701,
@@ -228,6 +232,7 @@ pub const PrefsUi = struct {
     rate_len: usize = 0,
     config_path: [1024]u8 = @splat(0),
     ripple: RippleState = .{},
+    ocr_state: c_int = 0,
     include_permissions_page: bool = (builtin.os.tag == .macos),
     click_effects_available: bool = true,
     last_width: i32 = 740,
@@ -362,6 +367,7 @@ pub const PrefsUi = struct {
                 self.add_check(x0, &y, split - gap, row_h, gap, .app_name, locale.tr(.prefix_file_name_with), cfg.app_name_prefix);
                 y -= row_h + gap;
                 self.add_combo(x0, &y, split, field_w, row_h, gap, .app_title, "", self.options(locale, &.{ .app_name, .window_title }), @intCast(cfg.app_title_mode));
+                self.widgets[self.widget_count - 1].enabled = cfg.app_name_prefix;
 
                 y += dip(scale, 10);
                 self.add_heading(x0, &y, pane_w, scale, locale.tr(.capture_behavior));
@@ -370,10 +376,8 @@ pub const PrefsUi = struct {
                 self.add_check(x0, &y, pane_w, row_h, gap, .rotate_sel, locale.tr(.allow_rotating_capture_selection), cfg.rotate_selection);
                 self.add_check(x0, &y, pane_w, row_h, gap, .remember_tools, locale.tr(.remember_last_annotation_tool_styles), cfg.remember_tools);
 
-                y += dip(scale, 10);
-                if (self.include_permissions_page) {
-                    self.add_text(x0, &y, pane_w, scale, "ScreenCaptureKit");
-                } else {
+                if (!self.include_permissions_page) {
+                    y += dip(scale, 10);
                     self.add_heading_help(platform, x0, &y, pane_w, scale, locale.tr(.mode), locale.tr(.use_fast_dxgi_by_default));
                     self.add_radio_pair(x0, &y, pane_w, row_h, gap, scale, .engine_primary, locale.tr(.fast_dxgi), !cfg.capture_gdi, .engine_gdi, locale.tr(.low_memory_gdi), cfg.capture_gdi);
                 }
@@ -392,7 +396,7 @@ pub const PrefsUi = struct {
 
                 if (!cfg.rec_follow_save_dir) self.add_path(x0, &y, pane_w, row_h, gap, scale, .choose_rec_dir, cfg.output_dir(true), locale);
                 y += dip(scale, 8);
-                self.add_combo(x0, &y, split, field_w, row_h, gap, .rec_format, locale.tr(.format), if (self.include_permissions_page) fmt_opts[0..2] else &fmt_opts, @intCast(@backingInt(cfg.rec_format)));
+                self.add_combo(x0, &y, split, field_w, row_h, gap, .rec_format, locale.tr(.recording_format), if (self.include_permissions_page) fmt_opts[0..2] else &fmt_opts, @intCast(@backingInt(cfg.rec_format)));
                 self.add_combo(x0, &y, split, field_w, row_h, gap, .rec_fps, locale.tr(.frame_rate), if (cfg.rec_format == .gif) fps_opts[0 .. fps_opts.len - 1] else &fps_opts, cfg.frame_rate_index());
                 if (cfg.rec_format != .gif) {
                     self.add_combo(x0, &y, split, field_w, row_h, gap, .rec_quality, locale.tr(.quality), self.options(locale, &.{ .ui_auto_other, .compact, .high, .custom_bitrate }), @intCast(@backingInt(cfg.rec_quality)));
@@ -433,20 +437,33 @@ pub const PrefsUi = struct {
             5 => {
                 // PG_OCR
                 self.add_heading_help(platform, x0, &y, pane_w, scale, locale.tr(.on_device_ocr_engine), locale.tr(.the_system_reads_text_and));
-                if (platform.ocr_recognize_async == null) {
-                    self.add_text(x0, &y, pane_w, scale, locale.tr(.on_device_text_recognition_is));
-                } else {
-                    self.add_text(x0, &y, pane_w, scale, if (self.include_permissions_page) "Apple Vision" else "Windows OCR");
-                    y += dip(scale, 6);
-                    self.add_check(x0, &y, pane_w, row_h, gap, .ocr_enabled, locale.tr(.enable_ocr_recognition_and_quick), cfg.ocr_enabled);
-                    self.add_check(x0, &y, pane_w, row_h, gap, .ocr_table, locale.tr(.preserve_table_columns_automatically_tab), cfg.ocr_preserve_table);
+                self.add_text(x0, &y, pane_w, scale, switch (self.ocr_state) {
+                    1, 4 => locale.tr(.ocr_ready),
+                    2 => locale.tr(.ocr_downloading),
+                    3 => locale.tr(.ocr_failure),
+                    else => locale.tr(.ocr_missing),
+                });
+                y += dip(scale, 6);
+                if (self.ocr_state == 1) {
+                    self.add_button(x0, &y, btn_w, row_h, gap, .ocr_remove, locale.tr(.ocr_uninstall));
+                } else if (self.ocr_state != 2 and self.ocr_state != 4) {
+                    self.add_button(x0, &y, btn_w, row_h, gap, .ocr_install, locale.tr(.ocr_get));
                 }
+                y += dip(scale, 6);
+                self.add_check(x0, &y, pane_w, row_h, gap, .ocr_enabled, locale.tr(.enable_ocr_recognition_and_quick), cfg.ocr_enabled);
+                self.add_check(x0, &y, pane_w, row_h, gap, .ocr_table, locale.tr(.preserve_table_columns_automatically_tab), cfg.ocr_preserve_table);
             },
             6 => {
                 // PG_HOTKEYS
                 self.add_heading_help(platform, x0, &y, pane_w, scale, locale.tr(.global_hotkeys), locale.tr(.click_to_record_esc_or));
                 const hk_labels: [config.HOTKEY_COUNT]i18n.StringId = .{ .page_capture, .capture_and_copy, .save_full_screen, .pin_clipboard, .toggle_pins, .color_picker, .record_screen, .ocr_text, .ocr_copy, .long_screenshot, .save_active_window };
-                for (0..config.HOTKEY_COUNT + config.EDITOR_COUNT) |i| {
+                for (0..config.HOTKEY_COUNT + config.EDITOR_COUNT) |row| {
+                    // Preserve the 1.x display order without changing persisted slot numbers.
+                    const i = switch (row) {
+                        9 => 10,
+                        10 => 9,
+                        else => row,
+                    };
                     const global = i < config.HOTKEY_COUNT;
                     if (i == config.HOTKEY_COUNT) {
                         y += dip(scale, 10);
@@ -519,7 +536,7 @@ pub const PrefsUi = struct {
         // Bottom "恢复默认 / Restore Defaults" button matching preferences_pages.inc line 370.
         if (self.active_page <= 6 or self.active_page == 8) {
             y += dip(scale, 16);
-            self.add_button(x0, &y, btn_w, row_h, gap, .restore_defaults, locale.tr(.restore_defaults));
+            self.add_button(x0, &y, btn_w, row_h, 0, .restore_defaults, locale.tr(.restore_defaults));
         }
 
         const content_bottom = y + self.scroll_y + pad;
@@ -855,7 +872,7 @@ pub const PrefsUi = struct {
                 self.hovered_help_idx = @intCast(idx);
                 return .none;
             }
-            if (w.id == .none or (w.kind == .button and !w.enabled)) continue;
+            if (w.id == .none or ((w.kind == .button or w.kind == .combo) and !w.enabled)) continue;
             self.hovered_help_idx = -1;
 
             // Keep feedback local to the clicked control.
@@ -1058,6 +1075,8 @@ pub const PrefsUi = struct {
             },
             .upd_check => return .check_update,
             .upd_install => return .install_update,
+            .ocr_install => return .install_ocr,
+            .ocr_remove => return .remove_ocr,
             .upd_manual => return .manual_update,
             .about_github => return .open_github,
             .restore_defaults => {
@@ -1247,7 +1266,7 @@ pub const PrefsUi = struct {
                         .bottom = w.rect.bottom,
                     }, pal.ink, false);
                     // Right flat rounded dropdown face matching combo_face() in preferences_style.inc
-                    const bg = if (is_hover or self.open_combo_id == w.id) glyphs.tone_rgb(pal.field, pal.ink, 14) else pal.field;
+                    const bg = if (w.enabled and (is_hover or self.open_combo_id == w.id)) glyphs.tone_rgb(pal.field, pal.ink, 14) else pal.field;
                     draw.fill_rounded_rect(target, w.rect, 5.0 * scale, bg, 255);
                     if (has_ripple) {
                         self.paint_ripple(target, w.rect, pal.ink, ripple_progress, scale);
@@ -1257,7 +1276,7 @@ pub const PrefsUi = struct {
                         .top = w.rect.top,
                         .right = w.rect.right - dip(scale, 24),
                         .bottom = w.rect.bottom,
-                    }, pal.ink, false);
+                    }, if (w.enabled) pal.ink else pal.muted, false);
                     // Crisp chevron arrow
                     const cx: f32 = @floatFromInt(w.rect.right - dip(scale, 14));
                     const cy: f32 = @floatFromInt(@divTrunc(w.rect.top + w.rect.bottom, 2));

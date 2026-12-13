@@ -425,6 +425,16 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
     }
     if (msg == WM_COPYDATA) return win_cli_receive(&g_win_ctx,(const COPYDATASTRUCT *)lparam);
     if (msg == WM_CLI_RESULT) return win_cli_result((DWORD)wparam);
+    if (msg == WM_CLOSE) {
+        if (!g_win_ctx.pin_count && !g_win_ctx.ocr_job && !g_win_ctx.ocr_downloading &&
+            !IsWindowVisible(g_win_ctx.prefs_hwnd) && !snip_core_is_capturing() && !win_record_state() && !win_long_active())
+            PostQuitMessage(0);
+        return 0;
+    }
+    if (msg == WM_OCR_INSTALLED) {
+        win_ocr_refresh(&g_win_ctx);
+        return 0;
+    }
     if (msg == WM_OCR_READY) {
         win_ocr_complete(&g_win_ctx);
         return 0;
@@ -445,6 +455,7 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         uint32_t slot = (uint32_t)wparam - 1;
         if (!g_registered[slot].key || win_pin_hotkey(&g_win_ctx, g_registered[slot])) return 0;
         if (slot != SNIP_HOTKEY_RECORD || !win_record_state()) snip_core_on_hotkey(slot);
+        if (slot == SNIP_HOTKEY_OCR || slot == SNIP_HOTKEY_OCR_COPY) win_ocr_prepare(&g_win_ctx);
         if (slot == SNIP_HOTKEY_PIN) win_pin_clipboard(&g_win_ctx);
         else if (slot == SNIP_HOTKEY_QUICK || slot == SNIP_HOTKEY_WINDOW) win_quick_save(slot == SNIP_HOTKEY_WINDOW);
         return 0;
@@ -461,9 +472,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     (void)prev;
     (void)show;
 
-#ifdef SNIP_OFFLINE_OCR
     if (cmdline && !strncmp(cmdline, "--ocr-worker=", 13)) return win_ocr_child(cmdline + 13);
-#endif
     bool login = cmdline && *cmdline ? !_stricmp(cmdline, "--login") : startup_launch();
     bool command = cmdline && *cmdline && !login;
     int rc = command ? win_cli_parse() : -1;
@@ -528,18 +537,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     plat.config_read = snip_config_read;
     plat.config_replace = snip_config_replace;
     plat.request_quit = win_request_quit;
-#ifdef SNIP_OFFLINE_OCR
     plat.ocr_recognize_async = win_ocr_recognize_async;
-#else
-    /* A PE image can retain the activation key without the OCR runtime. */
-    wchar_t ocr_path[MAX_PATH];
-    DWORD capacity = sizeof(ocr_path);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE,
-            L"SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId\\Windows.Media.Ocr.OcrEngine",
-            L"DllPath", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, NULL, ocr_path, &capacity) == ERROR_SUCCESS &&
-        GetFileAttributesW(ocr_path) != INVALID_FILE_ATTRIBUTES)
-        plat.ocr_recognize_async = win_ocr_recognize_async;
-#endif
     plat.ocr_show_result = win_ocr_show_result;
     plat.ocr_panel = win_ocr_panel;
     plat.long_capture_start = win_long_capture_start;
@@ -588,6 +586,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     if (g_foreground_hook) UnhookWinEvent(g_foreground_hook);
     if (g_size_hook) UnhookWinEvent(g_size_hook);
     sync_hotkeys(true);
+    if (!g_win_ctx.ocr_job) win_ocr_stop();
     win_record_shutdown();
     win_long_cancel();
     snip_core_shutdown();

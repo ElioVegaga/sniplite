@@ -499,6 +499,7 @@ bool win_capture_begin(void *ctx, snip_display_list_t *out_displays) {
     assert(out_displays != NULL);
     win_context_t *win = (win_context_t *)ctx;
     if (win->display_count != 0) return false;
+    win_notice_clear();
     win->snap_count = -1;
     win->snap_mode = snip_core_settings().detect_mode;
     if (snip_core_picker_mode() == 2 && open_picker()) {

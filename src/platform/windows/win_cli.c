@@ -115,7 +115,7 @@ static int parse(int argc, wchar_t **av) {
         else if (client.verb == OCR && eq(arg,L"--copy")) client.verb = COPY_OCR;
         else if (client.verb == SETTINGS && i == 2) {
             static const wchar_t *pages[] = {L"general", L"capture", L"pin", L"record", L"picker",
-                                              L"ocr", L"hotkeys", L"advanced", L"update", L"about"};
+                                              L"ocr", L"hotkeys", L"advanced", L"update", L"about", L"ocr-install"};
             DWORD j = 0;
             while (j < ARRAYSIZE(pages) && !eq(arg,pages[j])) ++j;
             if (j == ARRAYSIZE(pages)) return BAD_ARGUMENT;
@@ -221,9 +221,10 @@ static int dispatch(win_context_t *win, const request_t *req) {
     case STATUS: case START: return OK;
     case QUIT: PostQuitMessage(0); return OK;
     case SETTINGS:
-        if (req->page>9) return BAD_ARGUMENT;
-        snip_core_prefs_set_page(req->page);
+        if (req->page>10) return BAD_ARGUMENT;
+        snip_core_prefs_set_page(req->page == 10 ? 5 : req->page);
         snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
+        if (req->page == 10) win_ocr_manage(win, true);
         return OK;
     case PIN:
         return win_pin_clipboard(win) ? OK : FAILED_REQUEST;
@@ -231,6 +232,7 @@ static int dispatch(win_context_t *win, const request_t *req) {
         if (snip_core_is_capturing()) return FAILED_REQUEST;
         snip_core_on_action(req->verb == PICK ? SNIP_ACTION_COLOR_PICK :
                             req->verb == OCR ? SNIP_ACTION_OCR_SHOW : SNIP_ACTION_OCR_COPY);
+        if (req->verb != PICK) win_ocr_prepare(win);
         return snip_core_is_capturing() ? OK : FAILED_REQUEST;
     case CAPTURE:
         if (pending.pid || snip_core_is_capturing()) return FAILED_REQUEST;

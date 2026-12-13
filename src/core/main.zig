@@ -880,6 +880,11 @@ pub export fn snip_core_stitch_cancel() callconv(.c) void {
     }
 }
 
+pub export fn snip_core_ocr_state(status: c_int) callconv(.c) void {
+    const state = &(core_state orelse return);
+    state.prefs.ocr_state = status;
+}
+
 // Switch active page in the shared custom-drawn Preferences UI.
 pub export fn snip_core_prefs_set_page(page_index: u32) callconv(.c) void {
     const state = &(core_state orelse return);
@@ -978,6 +983,20 @@ pub export fn snip_core_ocr_dismiss() callconv(.c) void {
 pub export fn snip_core_ocr_copied() callconv(.c) void {
     const state = &(core_state orelse return);
     if (state.session.ocr_open) state.session.cancel();
+}
+
+// Capture the anchor before an asynchronous copy releases the selection.
+pub export fn snip_core_selection_center(out: *types.Point) callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    const s = &state.session;
+    const r = s.selection;
+    if (!s.is_active() or r.is_empty() or s.active_display < 0 or s.active_display >= s.displays.count) return false;
+    const d = s.displays.displays[@intCast(s.active_display)].bounds;
+    out.* = .{
+        .x = d.left + r.left + @divTrunc(r.width(), 2),
+        .y = d.top + r.top + @divTrunc(r.height(), 2),
+    };
+    return true;
 }
 
 pub export fn snip_core_ocr_pending() callconv(.c) bool {
@@ -1142,7 +1161,40 @@ comptime {
 // Share recording controls across native window hosts.
 pub export fn snip_core_record_bar(bar: *const toolbar.RecordBar, scale: f32, x: i32, y: i32, pixels: ?[*]u32) callconv(.c) i32 {
     const state = &(core_state orelse return 0);
-    return bar.layout(scale, x, y, pixels, &state.platform, &state.cfg, state.prefs.click_effects_available);
+    return bar.layout(scale, x, y, pixels, &state.platform, &state.cfg, state.prefs.click_effects_available, null);
+}
+
+pub export fn snip_core_record_hint(bar: *const toolbar.RecordBar, scale: f32, center: *i32) callconv(.c) ?[*:0]const u8 {
+    const state = &(core_state orelse return null);
+    var hint = toolbar.RecordBar.Hint{};
+    _ = bar.layout(scale, -1, -1, null, &state.platform, &state.cfg, state.prefs.click_effects_available, &hint);
+    center.* = hint.center;
+    return hint.text;
+}
+
+// Only a deliberate format change replaces the preferred container. A dedicated
+// GIF capture must not silently downgrade the next 60 fps video.
+pub export fn snip_core_record_remember(bar: *const toolbar.RecordBar, format_changed: bool) callconv(.c) void {
+    const state = &(core_state orelse return);
+    const cfg = &state.cfg;
+    const format: config.RecFormat = if (format_changed and bar.format >= 0 and bar.format <= 2) @fromBackingInt(bar.format) else cfg.rec_format;
+    const audio = if (bar.format == 0) bar.audio else cfg.rec_audio;
+    const clicks = if (state.prefs.click_effects_available) bar.clicks else cfg.rec_click_fx;
+    var index = cfg.rec_fps_index;
+    if (bar.format != 1 or bar.fps != @min(config.RECORD_FPS[cfg.rec_fps_index], 50)) {
+        for (config.RECORD_FPS, 0..) |fps, i| {
+            if (fps == bar.fps) index = i;
+        }
+    }
+    if (cfg.rec_format == format and cfg.rec_fps_index == index and cfg.rec_countdown == bar.countdown and
+        cfg.rec_cursor == bar.cursor and cfg.rec_click_fx == clicks and cfg.rec_audio == audio) return;
+    cfg.rec_format = format;
+    cfg.rec_fps_index = index;
+    cfg.rec_countdown = bar.countdown;
+    cfg.rec_cursor = bar.cursor;
+    cfg.rec_click_fx = clicks;
+    cfg.rec_audio = audio;
+    state.store();
 }
 
 // A host drains metadata on its own schedule. Images require a separate,

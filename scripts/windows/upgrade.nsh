@@ -34,6 +34,37 @@
     ${EndIf}
 !macroend
 
+!macro CheckPath
+    ; The NSIS instruction tries to expand short names and can fail when
+    ; the user has not created the destination (or Programs) yet.
+    System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
+    StrCmp $1 0 failed
+    StrCmp $0 "$INSTDIR" 0 failed
+    StrCpy $0 "$INSTDIR" 2 1
+    StrCmp $0 ":\" 0 failed
+    StrLen $0 "$INSTDIR"
+    IntCmp $0 3 failed failed
+    IntCmp $0 200 failed 0 failed
+    IfFileExists "$INSTDIR\sniplite.setup-txn" failed
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
+    IntCmp $0 -1 +3
+    IntOp $0 $0 & 0x400
+    StrCmp $0 0 0 failed
+    ${If} $Original != 1
+        !insertmacro Check "${MAIN}"
+        !insertmacro Check "sniplite.com"
+    ${Else}
+        IfFileExists "$INSTDIR\${MAIN}" 0 failed
+        StrCmp $Unregistered 1 +2
+        IfFileExists "$INSTDIR\${UNINST}" 0 failed
+        IfFileExists "$INSTDIR\sniplite.exe.old" failed
+        IfFileExists "$INSTDIR\sniplite.com.old" failed
+    ${EndIf}
+    !insertmacro Check "${UNINST}"
+    !insertmacro CleanRetired "${MAIN}" "RetiredImage"
+    !insertmacro CleanRetired "sniplite.com" "RetiredConsole"
+!macroend
+
 ; 1.x passes /update "/D=the installed directory". Treat the directory
 ; only as a consistency check. No command line can select an unrelated tree.
 !macro Prepare prefix
@@ -113,11 +144,17 @@ verified:
         StrCmp $Instance $1 0 failed
         MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "$(Remove)" /SD IDYES IDYES confirmed
     !else
-        StrCpy $INSTDIR "${HOME}"
-        StrCmp $Previous "" +2
-        StrCpy $INSTDIR "$Previous"
+        ${If} $Previous != ""
+            StrCpy $INSTDIR "$Previous"
+        ${Else}
+            StrCmp $Updating 1 failed
+            StrCpy $0 "$INSTDIR"
+            setup-ui::Destination
+            StrCmp $0 "" failed
+            StrCpy $INSTDIR "$0"
+            StrCpy $AutoStart 1
+        ${EndIf}
         ${If} $Updating == 1
-            StrCmp $Previous "" failed
             StrCmp $R0 '/update "/D=$Previous"' confirmed
             StrCmp $R0 '/update /D=$Previous' confirmed
             StrCmp $R0 '/update' confirmed
@@ -144,34 +181,34 @@ parentExited:
             StrCpy $Restart 1
             Goto confirmed
         ${EndIf}
-        MessageBox MB_YESNO|MB_ICONQUESTION "$(Install)" /SD IDYES IDYES confirmed
+        StrLen $0 "$INSTDIR"
+        IntCmp $0 200 failed 0 failed
+        IfSilent confirmed
+        StrCpy $Interactive 1
+        Call ReadStartup
+        ; Show calls InstallChoice when Install is pressed. On failure the
+        ; same dialog stays open and the user can pick another destination.
+        GetFunctionAddress $0 InstallChoice
+        StrCpy $1 "$INSTDIR"
+        StrCpy $2 "${VERSION}"
+        StrCpy $3 "$Previous"
+        StrCpy $4 "$AutoStart"
+        setup-ui::Show
+        StrCmp $0 1 +3
+        SetErrorLevel 1
+        Quit
+        ${If} $GetOCR == 1
+            Exec '"$INSTDIR\${MAIN}" settings ocr-install'
+        ${EndIf}
+        SetErrorLevel 0
+        Quit
     !endif
     SetErrorLevel 1
     Abort
 confirmed:
-    IfFileExists "$INSTDIR\sniplite.setup-txn" failed
-    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r0'
-    IntCmp $0 -1 +3
-    IntOp $0 $0 & 0x400
-    StrCmp $0 0 0 failed
-    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\ocr") i.r0'
-    IntCmp $0 -1 +3
-    IntOp $0 $0 & 0x400
-    StrCmp $0 0 0 failed
-    ${If} $Original != 1
-        !insertmacro Check "${MAIN}"
-        !insertmacro Check "sniplite.com"
-    ${Else}
-        IfFileExists "$INSTDIR\${MAIN}" 0 failed
-        StrCmp $Unregistered 1 +2
-        IfFileExists "$INSTDIR\${UNINST}" 0 failed
-        IfFileExists "$INSTDIR\sniplite.exe.old" failed
-        IfFileExists "$INSTDIR\sniplite.com.old" failed
-    ${EndIf}
-    !insertmacro Check "${UNINST}"
-    !insertmacro OCRFiles CheckOCR
-    !insertmacro CleanRetired "${MAIN}" "RetiredImage"
-    !insertmacro CleanRetired "sniplite.com" "RetiredConsole"
+    !if "${prefix}" == "un."
+        !insertmacro CheckPath
+    !endif
     Return
 failed:
     !if "${prefix}" == "."
@@ -201,8 +238,13 @@ FunctionEnd
 ; The old CLI waits for setup while its executable is still mapped. Only
 ; request a normal exit from the registered daemon, and never discard work
 ; in its visible windows (pins, an active selection, recorder or OCR panel).
-Function ClosePrevious
-    FindWindow $0 "sniplite.daemon"
+!macro ClosePrevious prefix
+Function ${prefix}ClosePrevious
+    ${If} $Original == 1
+        FindWindow $0 "sniplite.daemon"
+    ${Else}
+        System::Call 'user32::FindWindowExW(p -3, p 0, w "sniplite_next.daemon", p 0) p.r0'
+    ${EndIf}
     StrCmp $0 0 done
     System::Call 'user32::GetWindowThreadProcessId(p r0, *i.r1)'
     System::Call 'kernel32::OpenProcess(i 0x101000, i 0, i r1) p.r2'
@@ -226,8 +268,15 @@ next:
 close:
     System::Call 'user32::GetWindowThreadProcessId(p r0, *i.r4)'
     StrCmp $4 $1 0 failed
-    System::Call 'user32::PostMessageW(p r0, i 16, p 0, p 0) i.r3'
-    StrCmp $3 0 failed
+    ${If} $Original == 1
+        System::Call 'user32::PostMessageW(p r0, i 16, p 0, p 0) i.r3'
+        StrCmp $3 0 failed
+    ${Else}
+        ClearErrors
+        ExecWait '"$INSTDIR\${MAIN}" quit' $3
+        IfErrors failed
+        StrCmp $3 0 0 failed
+    ${EndIf}
     System::Call 'kernel32::WaitForSingleObject(p r2, i 5000) i.r3'
     StrCmp $3 0 0 failed
     StrCpy $Restart 1
@@ -241,6 +290,9 @@ failed:
     System::Call 'kernel32::CloseHandle(p r2)'
     SetErrors
 FunctionEnd
+!macroend
+!insertmacro ClosePrevious ""
+!insertmacro ClosePrevious "un."
 
 ; Compare the actual target, not the name of a shortcut that could have
 ; been replaced by the user or a portable copy.
@@ -314,5 +366,55 @@ Function un.RemoveLinks
     ${Loop}
     FindClose $R2
     RMDir "$SMPROGRAMS\sniplite"
+done:
+FunctionEnd
+
+; Handle both the Startup shortcut from 1.x and the Run entry from 2.x.
+; Keep unrelated shortcuts and registry values intact.
+Function ReadStartup
+    StrCmp $Previous "" done
+    StrCpy $AutoStart 1
+    StrCpy $R4 "$SMSTARTUP\sniplite.lnk"
+    Call LinkTarget
+    StrCmp $R5 "$INSTDIR\${MAIN}" done
+    ReadRegStr $0 HKCU "${RUN}" "sniplite"
+    StrCmp $0 '"$INSTDIR\${MAIN}" --login' done
+    ReadRegStr $0 HKCU "${RUN}" "sniplite-next"
+    StrCmp $0 '"$INSTDIR\${MAIN}" --login' done
+    StrCpy $AutoStart 0
+done:
+FunctionEnd
+
+Function ApplyStartup
+    ClearErrors
+    StrCmp $AutoStart "" done
+    StrCpy $R4 "$SMSTARTUP\sniplite.lnk"
+    Call LinkTarget
+    ReadRegStr $0 HKCU "${RUN}" "sniplite"
+    ReadRegStr $1 HKCU "${RUN}" "sniplite-next"
+    ClearErrors
+    ${If} $AutoStart == 1
+        StrCmp $0 '"$INSTDIR\${MAIN}" --login' done
+        StrCmp $1 '"$INSTDIR\${MAIN}" --login' done
+        StrCmp $R5 "$INSTDIR\${MAIN}" done
+        ${If} ${FileExists} "$R4"
+            ; A different copy owns the shortcut. Do not replace its link.
+            ReadRegStr $0 HKCU "${RUN}" "sniplite"
+            IfErrors +3
+            SetErrors
+            Return
+            ClearErrors
+            WriteRegStr HKCU "${RUN}" "sniplite" '"$INSTDIR\${MAIN}" --login'
+        ${Else}
+            CreateShortcut "$R4" "$INSTDIR\${MAIN}" "--login"
+        ${EndIf}
+    ${Else}
+        StrCmp $R5 "$INSTDIR\${MAIN}" 0 +2
+        Delete "$R4"
+        StrCmp $0 '"$INSTDIR\${MAIN}" --login' 0 +2
+        DeleteRegValue HKCU "${RUN}" "sniplite"
+        StrCmp $1 '"$INSTDIR\${MAIN}" --login' 0 +2
+        DeleteRegValue HKCU "${RUN}" "sniplite-next"
+    ${EndIf}
 done:
 FunctionEnd

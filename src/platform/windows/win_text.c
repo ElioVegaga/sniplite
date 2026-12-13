@@ -25,15 +25,20 @@ const wchar_t *win_ui_face(void) {
     }
 }
 
-/* Create a GDI font handle matching snip_font_t. */
+/* Small CJK faces can contain monochrome bitmap strikes. Measure and
+ * sample the same outline, keeping GDI hinting out of individual pixels. */
+static int samples(const snip_font_t *font) {
+    return font->pixel_size <= 28 ? 3 : 1;
+}
+
 static HFONT create_win_font(const snip_font_t *font) {
     const wchar_t *face = font->monospace ? L"Consolas" : win_ui_face();
     return CreateFontW(
-        -(int)font->pixel_size,
+        -(int)(font->pixel_size * samples(font) + 0.5f),
         0,
         0,
         0,
-        font->bold ? FW_BOLD : FW_NORMAL,
+        font->bold && samples(font) == 1 ? FW_BOLD : FW_NORMAL,
         font->italic,
         FALSE,
         FALSE,
@@ -120,8 +125,9 @@ snip_size_t win_text_measure(void *ctx, const snip_font_t *font, const char *tex
     if (!wide) return out;
     SIZE sz = { 0, 0 };
     if (GetTextExtentPoint32W(dc, wide, units, &sz)) {
-        out.width = sz.cx + 2 + (font->italic ? (int32_t)(font->pixel_size * 0.2f + 0.5f) : 0);
-        out.height = sz.cy + 2;
+        int k = samples(font);
+        out.width = (sz.cx + k - 1) / k + 2 + (font->italic ? (int32_t)(font->pixel_size * 0.2f + 0.5f) : 0);
+        out.height = (sz.cy + k - 1) / k + 2;
     }
     if (wide != local) free(wide);
     return out;
@@ -140,11 +146,14 @@ void win_text_rasterize(void *ctx,
     if (!alpha_buf || width <= 0 || height <= 0 || stride_bytes < width) return;
     HDC dc = text_dc(font);
     if (!dc) return;
-    if (cache.width < width || cache.height < height) {
+    int k = samples(font);
+    if (width > INT_MAX / k || height > INT_MAX / k) return;
+    int w = width * k, h = height * k;
+    if (cache.width < w || cache.height < h) {
         BITMAPINFO bmi = { 0 };
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = max(width, cache.width);
-        bmi.bmiHeader.biHeight = -max(height, cache.height);
+        bmi.bmiHeader.biWidth = max(w, cache.width);
+        bmi.bmiHeader.biHeight = -max(h, cache.height);
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         void *bits = NULL;
@@ -162,16 +171,31 @@ void win_text_rasterize(void *ctx,
     int units;
     wchar_t *wide = wide_text(text_utf8, len, local, &units);
     if (!wide) return;
-    RECT clip = { 0, 0, width, height };
+    RECT clip = { 0, 0, w, h };
     SetBkColor(dc, RGB(0, 0, 0));
-    ExtTextOutW(dc, 1, 1, ETO_OPAQUE | ETO_CLIPPED, &clip, wide, (UINT)units, NULL);
+    ExtTextOutW(dc, k, k, ETO_OPAQUE | ETO_CLIPPED, &clip, wide, (UINT)units, NULL);
     GdiFlush();
     if (wide != local) free(wide);
 
     for (int32_t y = 0; y < height; y++) {
         uint8_t *dst = alpha_buf + (size_t)y * (size_t)stride_bytes;
-        const uint32_t *src = cache.pixels + (size_t)y * (size_t)cache.width;
-        for (int32_t x = 0; x < width; x++) dst[x] = (uint8_t)src[x];
+        const uint32_t *src = cache.pixels + (size_t)y * k * cache.width;
+        if (k == 1) {
+            for (int32_t x = 0; x < width; x++) dst[x] = (uint8_t)src[x];
+            continue;
+        }
+        for (int32_t x = 0; x < width; ++x, src += 3) {
+            unsigned coverage = 0;
+            for (int row = 0; row < 3; ++row) {
+                const uint32_t *p = src + (size_t)row * cache.width;
+                for (int col = 0; col < 3; ++col) {
+                    unsigned a = (uint8_t)p[col];
+                    if (font->bold && (x || col)) a = max(a, (uint8_t)p[col - 1]);
+                    coverage += a;
+                }
+            }
+            dst[x] = (uint8_t)((coverage + 4) / 9);
+        }
     }
 }
 

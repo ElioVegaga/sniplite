@@ -2,7 +2,7 @@
  * win_offline.c
  *
  * Load the optional local engine on the OCR worker only. A portable EXE
- * carries the same files as the installer in a normal, extractable ZIP.
+ * can carry the original OCR-2 files in a normal, extractable ZIP.
  */
 
 #include "win_platform.h"
@@ -16,7 +16,7 @@ typedef struct {
     BYTE digest[32];
 } ocr_file_t;
 
-#include "ocr_manifest.h"
+#include "ocr/manifest.h"
 
 extern bool snip_inflate(const BYTE *src, size_t len, BYTE *dst, size_t capacity);
 
@@ -76,12 +76,54 @@ static bool write_part(const wchar_t *path, const BYTE *archive, const ocr_file_
     return ok;
 }
 
-/* Publish the complete directory at once. Never overwrite an existing OCR
- * folder, including one belonging to another version of sniplite. */
-static bool unpack(const wchar_t *app, const wchar_t *directory) {
-    DWORD size;
-    HANDLE file;
-    const BYTE *image = map_input(app, 16 * 1024 * 1024, &size, &file);
+static bool lock_dir(const wchar_t *dir, HANDLE *locks) {
+    locks[0] = CreateFileW(dir, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (locks[0] == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(locks[0], &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        return false;
+    return true;
+}
+
+static bool valid_part(const wchar_t *path, const ocr_file_t *part, HANDLE *lock) {
+    DWORD n;
+    const BYTE *p = map_input(path, part->size, &n, lock);
+    if (!p) return false;
+    bool valid = n == part->size && verified(p, n, part->digest);
+    UnmapViewOfFile(p);
+    return valid;
+}
+
+/* An old installation may contain user files or only part of OCR-2.
+ * Publish missing files by rename only after checking every existing name.
+ * Never replace an unknown binary or follow a directory junction. */
+static bool complete_folder(const wchar_t *temp, const wchar_t *dir) {
+    HANDLE lock;
+    bool ok = lock_dir(dir, &lock);
+    unsigned missing = 0;
+    wchar_t src[MAX_PATH], dst[MAX_PATH];
+    for (size_t i = 0; ok && i < ARRAYSIZE(files); ++i) {
+        wsprintfW(dst, L"%s\\%s", dir, files[i].name);
+        HANDLE file;
+        if (!valid_part(dst, &files[i], &file)) {
+            if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND)
+                missing |= 1u << i;
+            else ok = false;
+        }
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+    for (size_t i = 0; ok && i < ARRAYSIZE(files); ++i) {
+        if (!(missing & (1u << i))) continue;
+        wsprintfW(src, L"%s\\%s", temp, files[i].name);
+        wsprintfW(dst, L"%s\\%s", dir, files[i].name);
+        ok = MoveFileW(src, dst) != 0;
+    }
+    if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+    return ok;
+}
+
+static bool unpack(const BYTE *image, DWORD size, const wchar_t *directory) {
     const BYTE *archive = image ? payload(image, size) : NULL;
     bool ok = false;
     if (archive) {
@@ -95,6 +137,7 @@ static bool unpack(const wchar_t *app, const wchar_t *directory) {
             }
             ok = i == ARRAYSIZE(files) && MoveFileW(temp, directory);
             if (!ok) {
+                if (i == ARRAYSIZE(files)) ok = complete_folder(temp, directory);
                 while (i) {
                     wsprintfW(path, L"%s\\%s", temp, files[--i].name);
                     DeleteFileW(path);
@@ -103,62 +146,133 @@ static bool unpack(const wchar_t *app, const wchar_t *directory) {
             }
         }
     }
-    if (image) UnmapViewOfFile(image);
-    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     return ok;
 }
 
 static bool lock_package(const wchar_t *dir, HANDLE *locks) {
-    locks[0] = CreateFileW(dir, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    BY_HANDLE_FILE_INFORMATION info;
-    if (locks[0] == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(locks[0], &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-        return false;
+    if (!lock_dir(dir, locks)) return false;
     for (size_t i = 0; i < ARRAYSIZE(files); ++i) {
         wchar_t path[MAX_PATH];
         wsprintfW(path, L"%s\\%s", dir, files[i].name);
-        DWORD n;
-        const BYTE *p = map_input(path, files[i].size, &n, &locks[i + 1]);
-        if (!p) return false;
-        bool valid = n == files[i].size && verified(p, n, files[i].digest);
-        UnmapViewOfFile(p);
-        if (!valid) return false;
+        if (!valid_part(path, &files[i], &locks[i + 1])) return false;
     }
     return true;
 }
 
-static bool run_engine(const wchar_t *dir, const uint32_t *px, int w, int h, win_ocr_line_t emit, void *ctx) {
-    HANDLE locks[ARRAYSIZE(files) + 1] = {0};
-    bool ok = false;
-    if (lock_package(dir, locks)) {
-        wchar_t path[MAX_PATH];
-        wsprintfW(path, L"%s\\%s", dir, files[0].name);
-        HMODULE engine = LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (engine) {
-            typedef int (__cdecl *recognize_t)(const wchar_t *, const uint32_t *, int, int, win_ocr_line_t, void *);
-            recognize_t recognize = (recognize_t)(void *)GetProcAddress(engine, "snip_ocr_v1");
-            ok = recognize && recognize(dir, px, w, h, emit, ctx);
-            FreeLibrary(engine);
-        }
-    }
-    for (size_t i = 0; i < ARRAYSIZE(locks); ++i)
-        if (locks[i] && locks[i] != INVALID_HANDLE_VALUE) CloseHandle(locks[i]);
-    return ok;
-}
-
-bool win_ocr_offline(const uint32_t *px, int w, int h, win_ocr_line_t emit, void *ctx) {
-    wchar_t app[MAX_PATH], dir[MAX_PATH];
+static bool paths(wchar_t *app, wchar_t *dir) {
     DWORD n = GetModuleFileNameW(NULL, app, MAX_PATH);
     if (!n || n >= MAX_PATH || app[1] != L':') return false;
     lstrcpyW(dir, app);
     wchar_t *leaf = wcsrchr(dir, L'\\');
-    if (!leaf) return false;
-    ++leaf;
-    if (leaf - dir + ARRAYSIZE(PACK_FOLDER) + 10 + 48 >= MAX_PATH) return false;
-    lstrcpyW(leaf, L"ocr");
-    if (GetFileAttributesW(dir) != INVALID_FILE_ATTRIBUTES && run_engine(dir, px, w, h, emit, ctx)) return true;
-    lstrcpyW(leaf, PACK_FOLDER);
-    if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES && !unpack(app, dir)) return false;
-    return run_engine(dir, px, w, h, emit, ctx);
+    if (!leaf || leaf - dir + ARRAYSIZE(L"\\ocr.00000000\\ThirdPartyNotices-onnxruntime.txt") > MAX_PATH) return false;
+    lstrcpyW(leaf + 1, L"ocr");
+    return true;
+}
+
+/* A renamed portable bundle keeps its edition. Only the verified ZIP
+ * prefix can supply files to the worker. */
+bool win_ocr_packed(void) {
+    wchar_t app[MAX_PATH], dir[MAX_PATH];
+    if (!paths(app, dir)) return false;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!GetFileAttributesExW(app, GetFileExInfoStandard, &info) ||
+        info.nFileSizeHigh || info.nFileSizeLow <= PACK_LENGTH) return false;
+    HANDLE f = CreateFileW(app, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD sig, read;
+    bool packed = SetFilePointer(f, -22, NULL, FILE_END) != INVALID_SET_FILE_POINTER &&
+                  ReadFile(f, &sig, sizeof(sig), &read, NULL) && read == sizeof(sig) && sig == 0x06054b50;
+    CloseHandle(f);
+    return packed;
+}
+
+bool win_ocr_installed(void) {
+    wchar_t app[MAX_PATH], dir[MAX_PATH], path[MAX_PATH];
+    if (!paths(app, dir)) return false;
+    for (size_t i = 0; i < ARRAYSIZE(files); ++i) {
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        wsprintfW(path, L"%s\\%s", dir, files[i].name);
+        if (!GetFileAttributesExW(path, GetFileExInfoStandard, &info) ||
+            info.nFileSizeHigh || info.nFileSizeLow != files[i].size) return false;
+    }
+    return true;
+}
+
+extern int __cdecl snip_ocr_v1(const wchar_t *, const uint32_t *, int, int, win_ocr_line_t, void *);
+
+bool win_ocr_offline(const uint32_t *px, int w, int h, win_ocr_line_t emit, void *ctx) {
+    /* Only the isolated, serial worker enters this function. Keep all
+     * verified files open until that process exits. */
+    static HANDLE locks[ARRAYSIZE(files) + 1];
+    static wchar_t dir[MAX_PATH];
+    static bool loaded;
+    if (!loaded) {
+        wchar_t app[MAX_PATH];
+        if (!paths(app, dir)) return false;
+        if (!win_ocr_installed()) {
+            if (!win_ocr_packed()) return false;
+            DWORD size = 0;
+            HANDLE file;
+            const BYTE *image = map_input(app, 16 * 1024 * 1024, &size, &file);
+            bool ok = unpack(image, size, dir);
+            if (image) UnmapViewOfFile(image);
+            if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+            if (!ok) return false;
+        }
+        if (!lock_package(dir, locks)) return false;
+        loaded = true;
+    }
+    return snip_ocr_v1(dir, px, w, h, emit, ctx);
+}
+
+static LONG completion;
+
+static void CALLBACK install_module(PTP_CALLBACK_INSTANCE instance, void *ctx) {
+    (void)instance;
+    DWORD max = 12 * 1024 * 1024, size = 0;
+    BYTE *data = malloc(max);
+    wchar_t app[MAX_PATH], dir[MAX_PATH];
+    bool ok = data && paths(app, dir) && win_ocr_download(data, max, &size) && unpack(data, size, dir);
+    free(data);
+    InterlockedExchange(&completion, ok ? 1 : 3);
+    PostMessageW((HWND)ctx, WM_OCR_INSTALLED, 0, 0);
+}
+
+void win_ocr_refresh(win_context_t *win) {
+    LONG result = InterlockedExchange(&completion, 0);
+    if (result) win->ocr_downloading = false;
+    snip_core_ocr_state(win->ocr_downloading ? 2 : win_ocr_packed() ? 4 :
+                        win_ocr_installed() ? 1 : result == 3 ? 3 : 0);
+    if (win->prefs_hwnd) InvalidateRect(win->prefs_hwnd, NULL, FALSE);
+}
+
+void win_ocr_manage(win_context_t *win, bool install) {
+    if (win->ocr_job || win->ocr_downloading || win_ocr_packed()) return;
+    if (install && !win_ocr_installed()) {
+        win->ocr_downloading = TrySubmitThreadpoolCallback(install_module, win->daemon_hwnd, NULL);
+        if (!win->ocr_downloading) InterlockedExchange(&completion, 3);
+    } else if (!install) {
+        wchar_t app[MAX_PATH], dir[MAX_PATH], path[MAX_PATH];
+        win_ocr_stop();
+        if (!paths(app, dir)) return;
+        HANDLE lock;
+        if (!lock_dir(dir, &lock)) {
+            if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock);
+            return;
+        }
+        /* Never recurse into an existing user directory or remove extra files. */
+        for (size_t i = 0; i < ARRAYSIZE(files); ++i) {
+            wsprintfW(path, L"%s\\%s", dir, files[i].name);
+            if (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+                win_label_t msg;
+                win_notice_anchor();
+                win_notice(win_label(msg, "OCR unavailable"), 2200);
+                break;
+            }
+        }
+        CloseHandle(lock);
+        RemoveDirectoryW(dir);
+    }
+    win_ocr_refresh(win);
 }

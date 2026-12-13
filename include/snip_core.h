@@ -22,6 +22,7 @@ void snip_core_shutdown(void);
 /* The selection owns the live text panel. Detached results use the native host. */
 void snip_core_ocr_dismiss(void);
 void snip_core_ocr_copied(void);
+bool snip_core_selection_center(snip_point_t *out);
 bool snip_core_ocr_pending(void);
 
 /* Optional in-process integrations, ABI v1. All calls run on the UI thread.
@@ -139,6 +140,9 @@ void snip_core_dim_row(uint32_t *dst, const uint32_t *src, size_t count);
 typedef struct {
     int32_t width, height, format, fps, audio, seconds, countdown, hover;
     bool cursor, clicks, live, paused, muted, finishing;
+    bool dim_dot, audio_lost;
+    int32_t pressed, missing_audio;
+    uint64_t file_bytes;
 } snip_record_bar_t;
 enum {
     SNIP_REC_FORMAT = 1, SNIP_REC_FPS, SNIP_REC_AUDIO, SNIP_REC_CURSOR,
@@ -146,6 +150,8 @@ enum {
     SNIP_REC_MUTE, SNIP_REC_PAUSE, SNIP_REC_DISCARD, SNIP_REC_STOP
 };
 void snip_core_record_event(uint32_t control);
+void snip_core_record_remember(const snip_record_bar_t *bar, bool format_changed);
+const char *snip_core_record_hint(const snip_record_bar_t *bar, float scale, int32_t *center);
 int32_t snip_core_record_bar(const snip_record_bar_t *bar, float scale,
                              int32_t x, int32_t y, uint32_t *pixels);
 
@@ -168,6 +174,7 @@ bool snip_core_pin_ocr(const uint32_t *pixels, int32_t width, int32_t height);
 #define SNIP_HOTKEY_PICKER 5
 #define SNIP_HOTKEY_RECORD 6
 #define SNIP_HOTKEY_OCR 7
+#define SNIP_HOTKEY_OCR_COPY 8
 #define SNIP_HOTKEY_LONG 9
 #define SNIP_HOTKEY_WINDOW 10
 typedef struct {
@@ -245,6 +252,8 @@ bool snip_core_stitch_finish(int32_t output_mode, int32_t display_index, snip_re
 void snip_core_stitch_cancel(void);
 
 /* Shared custom-drawn Preferences UI (exact original sniplite style + 320ms ink ripple). */
+/* Optional OCR-2 resource: absent, installed, downloading, failed. */
+void snip_core_ocr_state(int state);
 void snip_core_prefs_set_page(uint32_t page_index);
 void snip_core_display_changed(void);
 void snip_core_cancel_capture(void);

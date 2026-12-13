@@ -1,5 +1,4 @@
-/* Optional PP-OCRv6 engine. Only scripts/windows/package.zig builds this
- * translation unit. The pinned 1.x source owns the model and worker state. */
+/* The worker owns the 1.x detector and recognizer for its entire lifetime. */
 #include <limits.h>
 #include "engine.c"
 
@@ -35,15 +34,6 @@ void str_addn(Str *s, const WCHAR *text, int n) {
     s->n += n;
     s->p[s->n] = 0;
 }
-
-double now_ms(void) {
-    return (double)GetTickCount64();
-}
-
-/* The host supplies a complete local directory. No packed payload or repair. */
-bool ocr_packed(void) { return false; }
-bool ocr_unpack(void) { return false; }
-bool ocr_mend(void) { return false; }
 
 static void release_string(char *text) {
     if (!text) return;
@@ -92,14 +82,15 @@ static bool open_engine(const WCHAR *dir) {
 }
 
 /* The host serializes calls. Each UTF-8 span is borrowed for one callback. */
-__declspec(dllexport) int __cdecl snip_ocr_v1(const wchar_t *dir, const uint32_t *pixels,
+int __cdecl snip_ocr_v1(const wchar_t *dir, const uint32_t *pixels,
                                             int width, int height, emit_line emit, void *ctx) {
+    if (!pixels) return ready() || open_engine(dir);
     if (!dir || (unsigned)((dir[0] | 32) - 'a') >= 26 || dir[1] != ':' || dir[2] != '\\' ||
-        !pixels || !emit || width <= 0 || height <= 0 || (int64_t)width * height > (1 << 28)) return 0;
+        !emit || width <= 0 || height <= 0 || (int64_t)width * height > (1 << 28)) return 0;
 
     OcrOut out = {0};
-    bool success = open_engine(dir) && ocr_run(pixels, width, width, height, 1.0f, &out);
-    close_engine();
+    bool success = (ready() || open_engine(dir)) && ocr_run(pixels, width, width, height, 1.0f, &out);
+    if (!success) close_engine();
     if (success && out.n) {
         int longest = 0;
         for (int i = 0; i < out.n; ++i) longest = MAXI(longest, out.line[i].len);

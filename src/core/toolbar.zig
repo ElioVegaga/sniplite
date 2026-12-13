@@ -1082,6 +1082,30 @@ pub fn render_magnifier(
     draw.draw_frame(&surf, full_rect, 1, 0x101010, 255);
 }
 
+fn badge_text(buf: *[52]u8, sel_w: i32, sel_h: i32, angle: ?i32) []const u8 {
+    const dims = std.fmt.bufPrint(buf, "{d} × {d}", .{ sel_w, sel_h }) catch return "";
+    var length = dims.len;
+    if (angle) |t| {
+        const a = @abs(t);
+        const sign: []const u8 = if (t < 0) "-" else "";
+        const suffix = if (a % 10 == 0) std.fmt.bufPrint(buf[length..], "  {s}{d}°", .{ sign, a / 10 }) catch return "" else std.fmt.bufPrint(buf[length..], "  {s}{d}.{d}°", .{ sign, a / 10, a % 10 }) catch return "";
+        length += suffix.len;
+    }
+    return buf[0..length];
+}
+
+pub fn badge_width(platform: *const types.Platform, sel_w: i32, sel_h: i32, angle: ?i32, scale: f32) i32 {
+    var buf: [52]u8 = undefined;
+    const text = badge_text(&buf, sel_w, sel_h, angle);
+    const font = types.Font{ .pixel_size = 12 * scale };
+    const padding: i32 = @intFromFloat(@round(6 * scale));
+    if (platform.text_measure) |measure| {
+        const size = measure(platform.context, &font, text.ptr, text.len);
+        if (size.width > 0) return size.width + 2 * padding;
+    }
+    return padding * (@as(i32, @intCast(text.len)) + 2);
+}
+
 // Render the badge in local coordinates before applying a tilted selection.
 pub fn render_size_badge(pixels_buf: []u32, box_w: i32, box_h: i32, sel_w: i32, sel_h: i32, angle: ?i32, scale: f32, platform: ?*const types.Platform) void {
     if (box_w <= 0 or box_h <= 0) return;
@@ -1090,15 +1114,8 @@ pub fn render_size_badge(pixels_buf: []u32, box_w: i32, box_h: i32, sel_w: i32, 
     const surf = draw.Surface{ .pixels = pixels_buf.ptr, .stride = box_w, .clip = full };
     draw.fill_rect_alpha(&surf, full, 0x101010, 225);
     var buf: [52]u8 = undefined;
-    const dims = std.fmt.bufPrint(&buf, "{d} × {d}", .{ sel_w, sel_h }) catch return;
-    var length = dims.len;
-    if (angle) |t| {
-        const a = @abs(t);
-        const sign: []const u8 = if (t < 0) "-" else "";
-        const suffix = if (a % 10 == 0) std.fmt.bufPrint(buf[length..], "  {s}{d}°", .{ sign, a / 10 }) catch return else std.fmt.bufPrint(buf[length..], "  {s}{d}.{d}°", .{ sign, a / 10, a % 10 }) catch return;
-        length += suffix.len;
-    }
-    annotation.render_native_text(&surf, platform, @divTrunc(box_w, 2), @divTrunc(box_h, 2), 12 * scale, false, buf[0..length], 0xffffff, 255, true);
+    const text = badge_text(&buf, sel_w, sel_h, angle);
+    annotation.render_native_text(&surf, platform, @divTrunc(box_w, 2), @divTrunc(box_h, 2), 12 * scale, false, text, 0xffffff, 255, true);
 }
 
 // Map toolbar button IDs to annotation ToolKind.
@@ -1208,33 +1225,99 @@ pub const RecordBar = extern struct {
     paused: bool,
     muted: bool,
     finishing: bool,
+    dim_dot: bool,
+    audio_lost: bool,
+    pressed: i32,
+    missing_audio: i32,
+    file_bytes: u64,
+
+    pub const Hint = struct {
+        text: ?[*:0]const u8 = null,
+        center: i32 = 0,
+    };
 
     const Control = enum(i32) { format = 1, fps, audio, cursor, click, timer, start, cancel, mute, pause, discard, stop };
+
+    fn audio_label(l: Locale, audio: i32) []const u8 {
+        return l.tr(switch (audio) {
+            0 => .rec_aud_off,
+            1 => .rec_aud_sys,
+            2 => .rec_aud_mic,
+            else => .rec_aud_both,
+        });
+    }
 
     fn hint(b: *const RecordBar, id: Control, l: Locale) []const u8 {
         const mac = @import("builtin").os.tag == .macos;
         return switch (id) {
-            .format => if (mac) "MP4 / GIF" else "MP4/WMV/GIF",
-            .fps => l.tr(.frame_rate),
-            .audio => switch (b.audio) {
-                0 => l.tr(.silent),
-                1 => l.tr(.system_audio),
-                2 => l.tr(.microphone),
-                else => l.tr(.system_mic),
-            },
+            .format => if (mac) "MP4 / GIF" else "MP4 / WMV / GIF",
+            .fps => "FPS",
+            .audio => audio_label(l, b.audio),
             .cursor => l.tr(.record_cursor),
             .click => l.tr(.click_highlight),
             .timer => l.tr(.countdown),
-            .start => if (mac) l.tr(.start_enter) else l.tr(.start),
-            .cancel => if (mac) l.tr(.cancel_esc_other) else l.tr(.ui_cancel),
+            .start => l.tr(.start_enter),
+            .cancel => l.tr(.cancel_esc_other),
             .mute => if (b.muted) l.tr(.unmute) else l.tr(.mute),
-            .pause => if (b.paused) l.tr(.resume_recording) else l.tr(.pause_recording),
+            .pause => if (mac)
+                l.tr(if (b.paused) .resume_recording else .pause_recording)
+            else
+                l.tr(if (b.paused) .rec_resume else .rec_pause),
             .discard => l.tr(.discard_recording),
             .stop => l.tr(.stop_recording),
         };
     }
 
-    pub fn layout(b: *const RecordBar, scale: f32, x: i32, y: i32, pixels: ?[*]u32, platform: *const types.Platform, cfg: *const config.Config, click_effects: bool) i32 {
+    fn size_text(buf: []u8, bytes: u64) []const u8 {
+        if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "";
+        if (bytes < 1024 * 1024) return std.fmt.bufPrint(buf, "{d} KB", .{(bytes + 512) >> 10}) catch "";
+        const tenths = ((bytes >> 10) * 10 + 512) >> 10;
+        return std.fmt.bufPrint(buf, "{d}.{d} MB", .{ tenths / 10, tenths % 10 }) catch "";
+    }
+
+    // Left-align a run but keep its baseline centered vertically. Reuse the
+    // measured width to place the following run without a second measurement.
+    fn label(s: *const draw.Surface, platform: *const types.Platform, scale: f32, x: i32, cy: i32, width: i32, text: []const u8, ink: u32) i32 {
+        const measure = platform.text_measure orelse return x;
+        var font = types.Font{ .pixel_size = 12 * scale };
+        var size = measure(platform.context, &font, text.ptr, text.len);
+        if (width <= 0) return x;
+        if (size.width > width) {
+            font.pixel_size *= float(width) / float(size.width);
+            size = measure(platform.context, &font, text.ptr, text.len);
+        }
+        annotation.render_styled_text(s, platform, x, cy - @divTrunc(size.height, 2), &font, size, text, ink, 255, false);
+        return x + size.width;
+    }
+
+    fn status(b: *const RecordBar, s: *const draw.Surface, platform: *const types.Platform, scale: f32, cy: i32, fmt: []const u8, l: Locale, pal: *const UiPalette) void {
+        var buf: [128]u8 = undefined;
+        if (!b.live) {
+            const dims = std.fmt.bufPrint(&buf, "{d}x{d}", .{ b.width, b.height }) catch "";
+            _ = label(s, platform, scale, px(10, scale), cy, px(76, scale), dims, pal.ink);
+            return;
+        }
+        const note: u32 = if (pal == &PAL_DARK) 0xb0b0b0 else 0x666666;
+        const dot: u32 = if (b.finishing) note else if (b.paused) 0xf5a623 else if (b.dim_dot) 0x6e2628 else 0xff453a;
+        draw.draw_disc(s, 15 * scale, float(cy), 4 * scale, dot, 255);
+        const x = px(26, scale);
+        const end = px(198, scale);
+        if (b.finishing) {
+            _ = label(s, platform, scale, x, cy, end - x, l.tr(.rec_saving), note);
+            return;
+        }
+        const sec: u32 = @intCast(@max(0, b.seconds));
+        const clock = if (sec < 3600)
+            std.fmt.bufPrint(&buf, "{d:0>2}:{d:0>2}", .{ sec / 60, sec % 60 }) catch ""
+        else
+            std.fmt.bufPrint(&buf, "{d}:{d:0>2}:{d:0>2}", .{ sec / 3600, sec / 60 % 60, sec % 60 }) catch "";
+        const sub = label(s, platform, scale, x, cy, end - x, clock, if (b.paused) dot else pal.ink) + px(7, scale);
+        var bytes: [32]u8 = undefined;
+        const suffix = if (b.paused) l.tr(.rec_paused) else std.fmt.bufPrint(&buf, "{s}  {s}", .{ fmt, size_text(&bytes, b.file_bytes) }) catch "";
+        _ = label(s, platform, scale, sub, cy, end - sub, suffix, if (b.paused) dot else note);
+    }
+
+    pub fn layout(b: *const RecordBar, scale: f32, x: i32, y: i32, pixels: ?[*]u32, platform: *const types.Platform, cfg: *const config.Config, click_effects: bool, tip: ?*Hint) i32 {
         const fmt = if (b.format == 1) "GIF" else if (b.format == 2) "WMV" else "MP4";
         const ready = [_]Control{ .format, .fps, .audio, .cursor, .click, .timer, .start, .cancel };
         const live = [_]Control{ .cursor, .mute, .pause, .discard, .stop };
@@ -1246,7 +1329,7 @@ pub const RecordBar = extern struct {
         var cells: [8]Rect = @splat(.{});
         var sep: [3]i32 = @splat(0);
         var n: usize = 0;
-        var hovered: ?Control = null;
+        const l = Locale{ .language = cfg.active_language() };
         var left = pad + px(6, scale) + caption;
         for (controls, 0..) |id, i| {
             if (id == .click and !click_effects) continue;
@@ -1264,31 +1347,28 @@ pub const RecordBar = extern struct {
             };
             cells[i] = box(left, pad, w, side);
             if (pixels == null and cells[i].contains(x, y)) return @backingInt(id);
-            if (b.hover == @backingInt(id)) hovered = id;
+            if (tip) |out| {
+                if (b.hover == @backingInt(id) and !b.finishing) {
+                    // Locale labels and fixed hints both use static, zero-terminated storage.
+                    out.* = .{ .text = @ptrCast(b.hint(id, l).ptr), .center = left + @divTrunc(w, 2) };
+                    return 0;
+                }
+            }
             left += w;
         }
         const width = left + pad;
         const out = pixels orelse return if (x < 0 and y < 0) width else 0;
         const pal = if (cfg.is_dark()) &PAL_DARK else &PAL_LIGHT;
-        const s = surface(out[0..@intCast(width * h)], box(0, 0, width, h), pal);
+        const height = if (b.missing_audio != 0) h + px(22, scale) else h;
+        const s = surface(out[0..@intCast(width * height)], box(0, 0, width, height), pal);
         for (sep[0..n]) |sx| draw.fill_rect(&s, box(sx, px(10, scale), 1, px(18, scale)), pal.sep);
-        var buf: [64]u8 = undefined;
-        const info: []const u8 = if (b.finishing) "..." else if (b.live) std.fmt.bufPrint(&buf, "{d:0>2}:{d:0>2}  {s}  {d}x{d}", .{ @as(u32, @intCast(@max(0, b.seconds))) / 60, @as(u32, @intCast(@max(0, b.seconds))) % 60, fmt, b.width, b.height }) catch "" else std.fmt.bufPrint(&buf, "{d}x{d}", .{ b.width, b.height }) catch "";
-        if (b.live) draw.draw_disc(&s, 13 * scale, float(h) / 2, 4 * scale, if (b.paused) pal.disabled_ink else 0xe53935, 255);
-        // Keep the elapsed time and dimensions visible. A separate tooltip window
-        // could enter the recording on systems without capture exclusion.
-        const mid = px(10, scale) + @divTrunc(caption, 2);
-        const offset = if (hovered != null and !b.finishing) px(8, scale) else 0;
-        annotation.render_native_text(&s, platform, mid, @divTrunc(h, 2) - offset, 12 * scale, false, info, pal.ink, 255, true);
-        if (offset != 0) {
-            const text = b.hint(hovered.?, .{ .language = cfg.active_language() });
-            var font = types.Font{ .pixel_size = 11 * scale };
-            var sz = if (platform.text_measure) |measure| measure(platform.context, &font, text.ptr, text.len) else types.Size{};
-            if (sz.width > caption) {
-                font.pixel_size *= float(caption) / float(sz.width);
-                sz = .{};
-            }
-            annotation.render_styled_text(&s, platform, mid, @divTrunc(h, 2) + offset, &font, sz, text, pal.ink, 255, true);
+        b.status(&s, platform, scale, @divTrunc(h, 2), fmt, l, pal);
+        var buf: [256]u8 = undefined;
+        if (@import("builtin").os.tag == .windows and b.missing_audio != 0) {
+            const pattern = l.tr(if (b.audio_lost) .rec_aud_lost else .rec_aud_missing);
+            var parts = std.mem.splitSequence(u8, pattern, "%s");
+            const msg = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}", .{ parts.next().?, audio_label(l, b.missing_audio), parts.next() orelse "", audio_label(l, b.audio), parts.rest() }) catch "";
+            _ = label(&s, platform, scale, pad, h + px(10, scale), width - 2 * pad, msg, if (cfg.is_dark()) 0xffbb55 else 0x9d5400);
         }
         for (controls, 0..) |id, i| {
             const r = cells[i];
@@ -1298,17 +1378,18 @@ pub const RecordBar = extern struct {
                 .cursor => b.cursor,
                 .click => b.clicks,
                 .audio => b.audio != 0,
-                .mute => b.muted,
+                .mute => !b.muted,
+                .pause => b.paused,
                 .timer => b.countdown > 0,
                 else => false,
             };
-            if (!disabled and (on or b.hover == @backingInt(id))) draw.fill_rect(&s, r.inflate(-px(2, scale)), if (on) pal.sel_bg else pal.hover_bg);
-            const ink = if (disabled) pal.disabled_ink else if (id == .start) pal.ok_green else if (id == .stop) 0xe53935 else if (on) pal.accent_ink else pal.ink;
+            if (!disabled and (on or b.hover == @backingInt(id))) draw.fill_rect(&s, r.inflate(-px(2, scale)), if (on) pal.sel_bg else if (b.pressed == b.hover) pal.down_bg else pal.hover_bg);
+            const ink = if (disabled) pal.disabled_ink else if (id == .start) pal.ok_green else if (id == .stop) (if (cfg.is_dark()) @as(u32, 0xff6065) else @as(u32, 0xd93025)) else if (on) pal.accent_ink else pal.ink;
             const glyph: ?icons.IconKind = switch (id) {
                 .cursor => .cursor,
                 .start => .play,
                 .cancel => .close,
-                .mute => if (b.muted) .volume_off else .volume,
+                .mute => if (b.audio == 1) (if (b.muted) .volume_off else .volume) else (if (b.muted) .mic_off else .mic),
                 .pause => if (b.paused) .play else .pause,
                 .discard => .trash,
                 .stop => .stop,
@@ -1325,16 +1406,20 @@ pub const RecordBar = extern struct {
                 draw.draw_ellipse(&s, float(cx), float(cy), 7 * scale, 7 * scale, 1.5 * scale, ink, 255);
                 continue;
             }
+            if (id == .audio) {
+                const g: icons.IconKind = switch (b.audio) {
+                    0 => .volume_off,
+                    2 => .mic,
+                    else => .volume,
+                };
+                icon(&s, box(r.left, r.top, px(25, scale), side), 15 * scale, g, ink);
+                _ = label(&s, platform, scale, r.left + px(23, scale), cy, px(50, scale), audio_label(l, b.audio), ink);
+                continue;
+            }
             const txt: []const u8 = switch (id) {
                 .format => fmt,
                 .fps => std.fmt.bufPrint(&buf, "{d} fps", .{b.fps}) catch "",
                 .timer => std.fmt.bufPrint(&buf, "{d}s", .{b.countdown}) catch "",
-                .audio => switch (b.audio) {
-                    0 => "Off",
-                    1 => "System",
-                    2 => "Mic",
-                    else => "Both",
-                },
                 else => unreachable,
             };
             annotation.render_native_text(&s, platform, cx, cy, 12 * scale, false, txt, ink, 255, true);

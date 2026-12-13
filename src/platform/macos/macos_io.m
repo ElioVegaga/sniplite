@@ -1,7 +1,7 @@
 /*
  * macos_io.m
  *
- * Clipboard, ImageIO codec, interactive Pin panels, Vision table OCR,
+ * Clipboard, ImageIO codec, interactive Pin panels, OCR results,
  * and the single unified 10-page AppKit Preferences window (including Permissions).
  */
 
@@ -11,7 +11,6 @@
 #import <ImageIO/ImageIO.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-#import <Vision/Vision.h>
 #include <assert.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -23,12 +22,13 @@ void macos_apply_preferences(void);
 #include <stdlib.h>
 #include <string.h>
 
-/* Only report successful text copies, never an unrelated pasteboard change. */
-static unsigned text_copies;
+/* Only report a text copy requested by the OCR callback. */
+static unsigned text_copies, copy_attempts;
 
 bool macos_clipboard_write_text(void *ctx, const char *text_utf8, size_t len) {
     (void)ctx;
     if (text_utf8 == NULL || len == 0) return false;
+    copy_attempts++;
     NSString *str = [[NSString alloc] initWithBytes:text_utf8 length:len encoding:NSUTF8StringEncoding];
     if (str == nil) return false;
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -68,7 +68,7 @@ void macos_remember_app(void) {
     }
 }
 
-static NSString *capture_stem(void) {
+NSString *macos_capture_stem(void) {
     NSDateComponents *c = [[NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian]
         components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitHour |
                    NSCalendarUnitMinute | NSCalendarUnitSecond fromDate:NSDate.date];
@@ -82,7 +82,7 @@ static NSString *capture_stem(void) {
 /* Reserve a unique name even if several captures finish in the same second. */
 static NSURL *reserve_capture_name(NSString *ext) {
     NSString *dir = [NSString stringWithUTF8String:snip_core_output_dir(false)];
-    NSString *stem = capture_stem();
+    NSString *stem = macos_capture_stem();
     for (int i = 0; dir.length && i < 1000; i++) {
         NSString *name = i ? [NSString stringWithFormat:@"%@_%d", stem, i] : stem;
         NSString *path = [dir stringByAppendingPathComponent:[name stringByAppendingPathExtension:ext]];
@@ -139,7 +139,7 @@ static NSURL *choose_image_url(const char *default_name_utf8, snip_image_format_
         dir = snip_core_output_dir(false);
     if (*dir) panel.directoryURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir]];
     NSString *stem = default_name_utf8 && *default_name_utf8 ?
-        [NSString stringWithUTF8String:default_name_utf8] : capture_stem();
+        [NSString stringWithUTF8String:default_name_utf8] : macos_capture_stem();
     panel.nameFieldStringValue = [stem stringByAppendingPathExtension:jpeg ? @"jpg" : @"png"];
     if (macos_run_dialog(panel) != NSModalResponseOK) return nil;
     NSString *ext = panel.URL.pathExtension.lowercaseString;
@@ -263,7 +263,13 @@ static uint32_t *pin_pixels(CGImageRef image, int w, int h, int x, int y) {
 
 /* An editor display is built locally, without capturing the desktop. */
 bool macos_pin_capture_begin(void *ctx, snip_display_list_t *list) {
-    if (!editingPin) return macos_capture_begin(ctx, list);
+    if (!editingPin) {
+        /* ScreenCaptureKit can service main-queue completions while waiting. */
+        macos_pause_notices(YES);
+        bool ok = macos_capture_begin(ctx, list);
+        macos_pause_notices(NO);
+        return ok;
+    }
     macos_context_t *mac = ctx;
     NSScreen *screen = editingScreen;
     if (!screen || mac->display_count || mac->capture_pending) return false;
@@ -792,36 +798,75 @@ void macos_pin_toggle_all(void *ctx) {
     }
 }
 
-/* Vision may spend several seconds preparing its models on first use. */
-static NSPanel *ocr_notice;
-static unsigned ocr_job;
+/* Keep delayed notices tied to their own request. */
+static NSPanel *g_notice;
+static unsigned notice_id, panel_notice, notices_paused;
 
-static void show_ocr_notice(NSString *text) {
-    [ocr_notice close];
-    ocr_notice = nil;
-    if (!text) return;
+static void show_notice(NSString *text) {
+    [g_notice close];
+    g_notice = nil;
+    if (!text || notices_paused) return;
     NSTextField *label = [NSTextField labelWithString:text];
     [label sizeToFit];
-    NSRect work = NSScreen.mainScreen.visibleFrame;
+    NSScreen *screen = NSScreen.mainScreen;
+    for (NSScreen *candidate in NSScreen.screens)
+        if (NSPointInRect(NSEvent.mouseLocation, candidate.frame)) { screen = candidate; break; }
+    NSRect work = screen.visibleFrame;
     NSRect frame = NSMakeRect(round(NSMidX(work) - NSWidth(label.frame) / 2) - 14, NSMaxY(work) - 60,
                               NSWidth(label.frame) + 28, NSHeight(label.frame) + 16);
-    ocr_notice = [[NSPanel alloc] initWithContentRect:frame
+    g_notice = [[NSPanel alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
-    ocr_notice.level = macos_dialog_active() ? NSNormalWindowLevel : NSStatusWindowLevel + 1;
-    ocr_notice.ignoresMouseEvents = YES;
-    ocr_notice.hidesOnDeactivate = NO;
-    ocr_notice.opaque = NO;
-    ocr_notice.backgroundColor = NSColor.clearColor;
-    ocr_notice.contentView.wantsLayer = YES;
-    ocr_notice.contentView.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
-    ocr_notice.contentView.layer.cornerRadius = 9;
+    g_notice.level = macos_dialog_active() ? NSNormalWindowLevel : NSStatusWindowLevel + 1;
+    g_notice.animationBehavior = NSWindowAnimationBehaviorNone;
+    g_notice.ignoresMouseEvents = YES;
+    g_notice.hidesOnDeactivate = NO;
+    g_notice.opaque = NO;
+    g_notice.backgroundColor = NSColor.clearColor;
+    g_notice.contentView.wantsLayer = YES;
+    g_notice.contentView.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
+    g_notice.contentView.layer.cornerRadius = 9;
     [label setFrameOrigin:NSMakePoint(14, 8)];
-    [ocr_notice.contentView addSubview:label];
-    [ocr_notice orderFrontRegardless];
+    [g_notice.contentView addSubview:label];
+    [g_notice orderFrontRegardless];
 }
 
-/* Run on-device Apple Vision OCR and format columns through Zig ocr_table engine. */
+void macos_notice(NSString *message) {
+    unsigned token = ++notice_id;
+    show_notice(message);
+    if (!g_notice) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (token == notice_id) show_notice(nil);
+    });
+}
+
+/* A recording can outlive several nested captures. Clear a visible toast
+ * and invalidate pending recognition notices before asking for pixels. */
+void macos_pause_notices(BOOL pause) {
+    if (pause) {
+        notices_paused++;
+        notice_id++;
+        if (g_notice) {
+            [g_notice orderOut:nil];
+            show_notice(nil);
+            [CATransaction flush];
+        }
+    } else {
+        assert(notices_paused > 0);
+        notices_paused--;
+    }
+}
+
+static NSString *ocr_hint(int state) {
+    switch (state) {
+        case 1: return nil;
+        case 2: return macos_label("Downloading OCR…");
+        default: return macos_label("Install OCR in Preferences under Text Recognition.");
+    }
+}
+
+/* Copy the frame before returning to the overlay. Always deliver a callback
+ * for an accepted request, even when its selection has since moved. */
 bool macos_ocr_recognize_async(void *ctx,
                                const uint32_t *px,
                                int32_t w,
@@ -829,107 +874,34 @@ bool macos_ocr_recognize_async(void *ctx,
                                int32_t stride,
                                snip_ocr_callback_t callback,
                                void *user_data) {
-    if (callback == NULL) return false;
-    bool preserve_table = snip_core_settings().ocr_table;
-    CGImageRef img = macos_create_cgimage_from_bgra(px, w, h, stride);
-    if (img == NULL) return false;
-
-    unsigned job = ++ocr_job;
-    bool follows = snip_core_ocr_pending();
-    if (ctx) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            if (job == ocr_job)
-                show_ocr_notice(macos_label("Recognizing text…"));
-        });
+    if (!callback) return false;
+    BOOL follows = snip_core_ocr_pending();
+    NSString *hint = ocr_hint(macos_ocr_refresh());
+    if (hint) {
+        /* The live selection displays the same hint inside its result panel. */
+        if (ctx && !follows) macos_notice(hint);
+        return false;
     }
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
-        VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
-        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        req.usesLanguageCorrection = YES;
-        req.automaticallyDetectsLanguage = YES;
-
-        NSError *err = nil;
-        BOOL ok = [handler performRequests:@[ req ] error:&err];
-        size_t count = (ok && err == nil) ? req.results.count : 0;
-
-        char *out_buf = NULL;
-        size_t out_len = 0;
-        if (count > 0) {
-            snip_rect_t *rects = (snip_rect_t *)malloc(count * sizeof(snip_rect_t));
-            const char **texts = (const char **)malloc(count * sizeof(const char *));
-            size_t *lens = (size_t *)malloc(count * sizeof(size_t));
-            __attribute__((objc_precise_lifetime)) NSMutableArray<NSData *> *holders = [NSMutableArray arrayWithCapacity:count];
-            size_t valid = 0, capacity = 1;
-
-            for (VNRecognizedTextObservation *obs in req.results) {
-                if (!rects || !texts || !lens) break;
-                VNRecognizedText *top = [obs topCandidates:1].firstObject;
-                if (top.string.length == 0) continue;
-                NSData *d = [top.string dataUsingEncoding:NSUTF8StringEncoding];
-                if (d.length == 0) continue;
-                [holders addObject:d];
-                CGRect bb = obs.boundingBox;
-                rects[valid].left = (int32_t)llround(bb.origin.x * w);
-                rects[valid].right = (int32_t)llround((bb.origin.x + bb.size.width) * w);
-                rects[valid].top = (int32_t)llround((1.0 - (bb.origin.y + bb.size.height)) * h);
-                rects[valid].bottom = (int32_t)llround((1.0 - bb.origin.y) * h);
-                texts[valid] = (const char *)d.bytes;
-                /* Up to 64 column separators and a newline per observation.
-                 * Never split a UTF-8 character at a fixed clipboard limit. */
-                size_t extra = preserve_table ? 65 : 1;
-                if (capacity > SIZE_MAX - extra || d.length > SIZE_MAX - extra - capacity) {
-                    valid = 0;
-                    break;
-                }
-                capacity += d.length + extra;
-                lens[valid] = d.length;
-                valid++;
-            }
-
-            if (valid > 0) {
-                out_buf = (char *)malloc(capacity);
-                if (out_buf != NULL) {
-                    if (preserve_table) {
-                        out_len = snip_core_format_ocr_table(rects, texts, lens, valid, out_buf, capacity);
-                    } else {
-                        for (size_t i = 0; i < valid; i++) {
-                            if (i) out_buf[out_len++] = '\n';
-                            memcpy(out_buf + out_len, texts[i], lens[i]);
-                            out_len += lens[i];
-                        }
-                        out_buf[out_len] = 0;
-                    }
-                }
-            }
-            free(rects);
-            free(texts);
-            free(lens);
-        }
-        CGImageRelease(img);
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            unsigned copies = text_copies;
-            callback(out_buf != NULL ? out_buf : "", out_len, out_len > 0, user_data);
-            free(out_buf);
-            if (job != ocr_job) return;
-            unsigned finished = ++ocr_job;
-            NSString *message = nil;
-            if (ctx && !follows) {
-                if (!out_len)
-                    message = macos_label("No text recognized");
-                else if (text_copies != copies)
-                    message = macos_label("Text copied");
-            }
-            show_ocr_notice(message);
-            if (message) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                    if (finished == ocr_job) show_ocr_notice(nil);
-                });
-            }
-        });
+    unsigned job = ++notice_id;
+    if (follows) panel_notice = job;
+    show_notice(nil);
+    bool queued = macos_ocr_request(px, w, h, stride, ^(NSData *text) {
+        unsigned copies = text_copies, attempts = copy_attempts;
+        callback(text.length ? text.bytes : "", text.length, text.length != 0, user_data);
+        if (!ctx || job != notice_id) return;
+        NSString *message = nil;
+        if (!text) message = macos_label("Text recognition failed.");
+        else if (!follows && !text.length) message = macos_label("No text recognized");
+        else if (copies != text_copies) message = macos_label("Text copied");
+        else if (attempts != copy_attempts) message = macos_label("Copy failed");
+        macos_notice(message);
     });
-    return true;
+    if (ctx && queued) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            if (job == notice_id) show_notice(macos_label("Recognizing text…"));
+        });
+    } else if (ctx) macos_notice(macos_label("Text recognition failed."));
+    return queued;
 }
 
 /* A selection panel and a standalone scroll result have independent lifetimes. */
@@ -947,7 +919,7 @@ static SnipOcrPanel *g_ocr_panel, *g_ocr_result;
 void macos_ocr_set_dialog(BOOL presenting) {
     NSWindowLevel level = presenting ? NSNormalWindowLevel : NSStatusWindowLevel + 1;
     g_ocr_panel.level = level;
-    ocr_notice.level = level;
+    g_notice.level = level;
 }
 
 @implementation SnipOcrPanel
@@ -1011,17 +983,21 @@ void macos_ocr_set_dialog(BOOL presenting) {
     if (!self.textView.editable || !s.length) return;
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
     [pb clearContents];
-    if (![pb setString:s forType:NSPasteboardTypeString]) NSBeep();
-    else if (self.followsSelection) snip_core_ocr_copied();
-    else [self close];
+    if (![pb setString:s forType:NSPasteboardTypeString]) macos_notice(macos_label("Copy failed"));
+    else {
+        if (self.followsSelection) snip_core_ocr_copied();
+        else [self close];
+        macos_notice(macos_label("Text copied"));
+    }
 }
 @end
 
 /* Keep the selection as first responder until the user clicks the panel. */
 void macos_ocr_panel(void *ctx, int32_t display, snip_rect_t region, const char *text_utf8, size_t text_len) {
     if (!text_utf8) {
-        ++ocr_job;
-        show_ocr_notice(nil);
+        /* Closing a selection must not cancel a new quick-copy request. */
+        if (panel_notice && panel_notice == notice_id) macos_notice(nil);
+        panel_notice = 0;
         g_ocr_panel.followsSelection = NO;
         [g_ocr_panel close];
         return;
@@ -1029,7 +1005,7 @@ void macos_ocr_panel(void *ctx, int32_t display, snip_rect_t region, const char 
     macos_context_t *mac = ctx;
     if (display >= 0 && (!mac || display >= mac->display_count)) return;
     NSString *str = text_len ? [[NSString alloc] initWithBytes:text_utf8 length:text_len encoding:NSUTF8StringEncoding] :
-        macos_label("No text recognized");
+        ocr_hint(macos_ocr_refresh()) ?: macos_label("No text recognized");
     if (str == nil) return;
 
     BOOL tabular = text_len && memchr(text_utf8, '\t', text_len);
@@ -1731,6 +1707,10 @@ static double prefs_now_ms(void) {
         case 13:
             [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/MrTangLuyao/sniplite/releases/latest"]];
             break;
+        case 14:
+        case 15:
+            macos_ocr_change(act == 14);
+            break;
         default:
             break;
     }
@@ -1865,12 +1845,14 @@ void macos_prefs_function_key(uint32_t key, uint32_t modifiers) {
 }
 
 void macos_preferences_refresh(void) {
+    macos_ocr_refresh();
     if (g_prefs_win.visible) [g_prefs_view renderFrame];
 }
 
 /* Create or focus the single unified custom-drawn Preferences window. */
 static void present_unified_preferences(macos_context_t *mac, int32_t focus_page) {
     if (macos_dialog_active() || mac->display_count) return;
+    macos_ocr_refresh();
     macos_refresh_appearance();
     if (focus_page >= 0) {
         snip_core_prefs_set_page((uint32_t)focus_page);

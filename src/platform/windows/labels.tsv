@@ -38,7 +38,6 @@ All pins on top	所有贴图置顶	所有貼圖置頂	すべてのピンを最�
 Keep this pin on top	置顶这个贴图	置頂這張貼圖	このピンを手前に表示	이 고정 이미지를 위에	Cette épingle au premier plan	Diesen Pin im Vordergrund	Esta imagen siempre visible
 Close\tEsc	关闭\tEsc	關閉\tEsc	閉じる\tEsc	닫기\tEsc	Fermer\tEsc	Schließen\tEsc	Cerrar\tEsc
 Opacity %d%%	不透明度 %d%%	不透明度 %d%%	不透明度 %d%%	불투명도 %d%%	Opacité %d%%	Deckkraft %d%%	Opacidad %d%%
-No text found. Check the area or language pack.	未识别到文字，请检查选区或语言包。	未辨識到文字，請檢查選取範圍或語言套件。	文字が見つかりません。範囲や言語パックを確認してください。	선택 영역이나 언어 팩을 확인하세요.	Aucun texte. Vérifiez la zone ou le module de langue.	Kein Text. Bereich oder Sprachpaket prüfen.	Sin texto. Revisa el área o el paquete de idioma.
 Recognized Text	文字识别	文字辨識	認識したテキスト	인식된 텍스트	Texte reconnu	Erkannter Text	Texto reconocido
 Table	表格	表格	表	표	Tableau	Tabelle	Tabla
 Could not change the configuration folder. The original file was kept.	无法切换配置目录，原配置已保留。	無法切換設定目錄，原設定已保留。	設定フォルダーを変更できませんでした。元の設定は保持されます。	설정 폴더를 변경할 수 없습니다. 원래 설정을 유지합니다.	Impossible de changer de dossier de configuration. Le fichier d’origine a été conservé.	Konfigurationsordner konnte nicht geändert werden. Die ursprüngliche Datei bleibt erhalten.	No se pudo cambiar la carpeta de configuración. Se conservó el archivo original.
@@ -50,8 +49,12 @@ Save dialog unavailable	无法打开保存窗口	無法開啟儲存視窗	保存
 Cannot create recording file.	无法创建录屏文件。	無法建立錄影檔。	録画ファイルを作成できません。	녹화 파일을 만들 수 없습니다.	Impossible de créer le fichier d’enregistrement.	Aufnahmedatei konnte nicht erstellt werden.	No se pudo crear el archivo de grabación.
 No text was recognized.	未识别到文字。	未辨識到文字。	文字が認識されませんでした。	인식된 텍스트가 없습니다.	Aucun texte reconnu.	Kein Text erkannt.	No se reconoció texto.
 Image too large. Select a smaller region.	图片过大，请选择较小区域。	圖片過大，請選取較小範圍。	画像が大きすぎます。小さい範囲を選択してください。	이미지가 너무 큽니다. 더 작은 영역을 선택하세요.	Image trop grande. Sélectionnez une zone plus petite.	Bild zu groß. Wählen Sie einen kleineren Bereich.	Imagen demasiado grande. Selecciona un área más pequeña.
-Check the installed Windows OCR language packs.	文字识别不可用，请检查 Windows OCR 语言包。	文字辨識無法使用，請檢查 Windows OCR 語言套件。	Windows OCR の言語パックを確認してください。	설치된 Windows OCR 언어 팩을 확인하세요.	Vérifiez les modules de langue OCR de Windows.	Prüfen Sie die installierten Windows-OCR-Sprachpakete.	Revisa los paquetes de idioma de OCR de Windows.
+Install OCR in Preferences first.	请先在首选项的文字识别中安装模块。	請先在偏好設定的文字辨識中安裝模組。	設定で文字認識をインストールしてください。	설정에서 텍스트 인식을 설치하세요.	Installez l’OCR dans les préférences.	OCR in den Einstellungen installieren.	Instala OCR en Preferencias.
+Recognizing text…	正在识别文字…	正在辨識文字…	文字認識中…	텍스트 인식 중…	Reconnaissance en cours…	Texterkennung läuft…	Reconociendo texto…
+OCR failed. Check the OCR files.	识别失败，请检查文字识别模块。	辨識失敗，請檢查文字辨識模組。	文字認識モジュールを確認してください。	텍스트 인식 모듈을 확인하세요.	Vérifiez le module OCR.	OCR-Modul prüfen.	Comprueba el módulo OCR.
 Commands	命令	命令	コマンド	명령	Commandes	Befehle	Comandos
 Capture options	截图选项	截圖選項	キャプチャオプション	캡처 옵션	Options de capture	Aufnahmeoptionen	Opciones de captura
 Invalid arguments. Run sniplite --help.	参数有误，请运行 sniplite --help。	參數錯誤，請執行 sniplite --help。	引数が無効です。sniplite --help を実行してください。	잘못된 인수입니다. sniplite --help를 실행하세요.	Arguments incorrects. Exécutez sniplite --help.	Ungültige Argumente. Führen Sie sniplite --help aus.	Argumentos no válidos. Ejecuta sniplite --help.
 Command failed.	命令执行失败。	命令執行失敗。	コマンドの実行に失敗しました。	명령이 실패했습니다.	Échec de la commande.	Befehl fehlgeschlagen.	Error al ejecutar el comando.
+Recording saved	录屏已保存	螢幕錄影已儲存	録画を保存しました	녹화 저장됨	Enregistrement sauvegardé	Aufnahme gespeichert	Grabación guardada
+Save failed	保存失败	儲存失敗	保存できません	저장 실패	Échec	Fehlgeschlagen	Error al guardar

@@ -81,14 +81,17 @@ pub fn build(b: *std.Build) void {
     // 2. Native platform executable linking the shared Zig core.
     const package = b.step("package", "Build distribution packages for the current platform");
     const prefix = b.graph.path(.install_prefix, "");
-    const limit = b.fmt("{d}", .{500 * 1024});
+    // Windows includes the 1.x PP-OCRv6 pipeline. The models and
+    // inference runtime remain external on both platforms.
+    const max_kib: usize = if (os_tag == .windows) 528 else 500;
+    const limit = b.fmt("{d}", .{max_kib * 1024});
     if (os_tag == .macos) {
         // Apple's linker coalesces Objective-C metadata and compact unwind
         // entries. Keep the same Zig core and build graph for both platforms.
         core_lib.bundle_compiler_rt = true;
         const link = b.addSystemCommand(&.{ "xcrun", "clang", "-arch", if (arch == .aarch64) "arm64" else "x86_64", "-mmacosx-version-min=14.0", "-fobjc-arc", "-Wall", "-Wextra" });
         if (is_release) {
-            link.addArgs(&.{ "-Oz", "-fvisibility=hidden", "-Wl,-dead_strip", "-Wl,-dead_strip_dylibs", "-Wl,-x" });
+            link.addArgs(&.{ "-Oz", "-fvisibility=hidden", "-Wl,-dead_strip", "-Wl,-dead_strip_dylibs", "-Wl,-no_exported_symbols", "-Wl,-x" });
         } else link.addArg("-g");
         link.addArg("-I");
         link.addDirectoryArg(b.path("include"));
@@ -96,14 +99,13 @@ pub fn build(b: *std.Build) void {
             link.addFileInput(b.path(b.fmt("include/{s}.h", .{name})));
         link.addFileInput(b.path("src/platform/macos/macos_platform.h"));
         link.addArg("-lz");
-        for ([_][]const u8{ "main", "config", "update", "permissions", "capture", "compositor", "text", "image", "io", "record" }) |name|
+        for ([_][]const u8{ "main", "config", "update", "permissions", "capture", "compositor", "text", "image", "io", "ocr", "record" }) |name|
             link.addFileArg(b.path(b.fmt("src/platform/macos/macos_{s}.m", .{name})));
         link.addArtifactArg2(core_lib, .{});
         for ([_][]const u8{
-            "Cocoa",                  "Security",         "QuartzCore",   "CoreGraphics", "CoreVideo",
-            "CoreMedia",              "AVFoundation",     "AudioToolbox", "CoreText",     "ImageIO",
-            "UniformTypeIdentifiers", "ScreenCaptureKit", "Vision",       "Carbon",       "ServiceManagement",
-            "ApplicationServices",
+            "Cocoa",                  "Security",         "QuartzCore",   "CoreGraphics",      "CoreVideo",
+            "CoreMedia",              "AVFoundation",     "AudioToolbox", "CoreText",          "ImageIO",
+            "UniformTypeIdentifiers", "ScreenCaptureKit", "Carbon",       "ServiceManagement", "ApplicationServices",
         }) |framework| link.addArgs(&.{ "-framework", framework });
         link.addArg("-o");
         const binary = link.addOutputFileArg2("sniplite", .{});
@@ -119,23 +121,15 @@ pub fn build(b: *std.Build) void {
         bundle.step.dependOn(b.getInstallStep());
         package.dependOn(&bundle.step);
     } else if (os_tag == .windows) {
-        // Only the offline host depends on the OCR download and its manifest.
         const packager = host_tool(b, "package", "scripts/windows/package.zig");
-        const prepare = windows_step(b, packager, "prepare");
-        if (b.option([]const u8, "ocr-source", "Local checkout of the pinned OCR sources")) |path|
-            prepare.addArg(path);
-        const plain = windows_app(b, app_target, optimize, core_lib, false);
-        const offline = windows_app(b, app_target, optimize, core_lib, true);
-        offline.step.dependOn(&prepare.step);
-        const ocr = b.option(bool, "ocr", "Include the verified offline OCR module") orelse false;
-        b.installArtifact(if (ocr) offline else plain);
+        const plain = windows_app(b, app_target, optimize, core_lib);
+        b.installArtifact(plain);
 
         const dist = windows_step(b, packager, "package");
         dist.addArg(limit);
         if (b.option([]const u8, "makensis", "Path to the NSIS compiler")) |path|
             dist.addArg(path);
         dist.step.dependOn(&b.addInstallBinFile(plain.getEmittedBin(), "sniplite.exe").step);
-        dist.step.dependOn(&b.addInstallFile(offline.getEmittedBin(), "offline/bin/sniplite.exe").step);
         package.dependOn(&dist.step);
     } else {
         package.dependOn(&b.addFail("Packaging requires Windows or macOS").step);
@@ -155,7 +149,6 @@ fn windows_app(
     app_target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
     core_lib: *std.Build.Step.Compile,
-    offline: bool,
 ) *std.Build.Step.Compile {
     const is_release = optimize != .debug;
     const app_mod = b.createModule(.{
@@ -183,12 +176,6 @@ fn windows_app(
         "-D_WIN32_WINNT=0x0A00",
         "-DWINVER=0x0A00",
     };
-    // Only the offline edition has a pinned module and a ZIP reader.
-    if (offline) {
-        app_mod.addCMacro("SNIP_OFFLINE_OCR", "1");
-        app_mod.addIncludePath(b.graph.path(.install_prefix, "ocr-build"));
-        app_mod.addCSourceFile(.{ .file = b.path("src/platform/windows/win_offline.c"), .flags = &win_flags });
-    }
     app_mod.addCSourceFiles(.{
         .files = &.{
             "src/platform/windows/win_main.c",
@@ -204,6 +191,8 @@ fn windows_app(
             "src/platform/windows/win_wgc.c",
             "src/platform/windows/win_hdr.c",
             "src/platform/windows/win_ocr.c",
+            "src/platform/windows/win_offline.c",
+            "src/platform/windows/ocr/module.c",
         },
         .flags = &win_flags,
     });

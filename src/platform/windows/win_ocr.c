@@ -1,101 +1,8 @@
-/*
- * win_ocr.c
- *
- * Local Windows.Media.Ocr recognition on a worker thread. The daemon owns
- * delivery so clipboard and result-window callbacks stay on the UI thread.
- */
-
-#define COBJMACROS
-#define WIDL_using_Windows_Storage_Streams
+/* Only the OCR worker maps the optional PP-OCRv6 module. The daemon
+ * owns clipboard operations, notifications and result windows. */
 #include "win_platform.h"
-#include <roapi.h>
-#include <winstring.h>
-#include <initguid.h>
-#include <asyncinfo.h>
-#include <robuffer.h>
 #include <stdlib.h>
-#include <math.h>
 #include <string.h>
-
-/* Zig's MinGW headers include the WinRT base interfaces, but not these projections. */
-static const GUID kBufferFactory = {
-    0x71af914d, 0xc10f, 0x484b, { 0xbc, 0x50, 0x14, 0xbc, 0x62, 0x3b, 0x3a, 0x27 }
-};
-static const GUID kBitmapStatics = {
-    0xdf0385db, 0x672f, 0x4a9d, { 0x80, 0x6e, 0xc2, 0x44, 0x2f, 0x34, 0x3e, 0x86 }
-};
-static const GUID kOcrStatics = {
-    0x5bffa85a, 0x3384, 0x3540, { 0x99, 0x40, 0x69, 0x91, 0x20, 0xd4, 0x28, 0xa8 }
-};
-
-typedef IInspectable object_t;
-typedef struct { float x, y, w, h; } word_rect_t;
-
-/* Typed WinRT vtable prefixes, in the order declared in the Windows metadata. */
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *create)(object_t *, UINT32, object_t **);
-} buffer_factory_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    void *get_capacity, *get_length;
-    HRESULT (STDMETHODCALLTYPE *put_length)(object_t *, UINT32);
-} buffer_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    void *copy, *convert, *convert_alpha, *from_buffer;
-    HRESULT (STDMETHODCALLTYPE *from_buffer_alpha)(object_t *, object_t *, int, int, int, int, object_t **);
-} bitmap_statics_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *max_dimension)(object_t *, UINT32 *);
-    void *languages, *supported, *from_language;
-    HRESULT (STDMETHODCALLTYPE *from_profile)(object_t *, object_t **);
-} ocr_statics_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *recognize_async)(object_t *, object_t *, object_t **);
-} ocr_engine_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    void *put_completed, *get_completed;
-    HRESULT (STDMETHODCALLTYPE *get_results)(object_t *, object_t **);
-} operation_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *get_at)(object_t *, UINT32, object_t **);
-    HRESULT (STDMETHODCALLTYPE *size)(object_t *, UINT32 *);
-} vector_view_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *lines)(object_t *, object_t **);
-    HRESULT (STDMETHODCALLTYPE *text_angle)(object_t *, object_t **);
-} ocr_result_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *value)(object_t *, double *);
-} angle_ref_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *words)(object_t *, object_t **);
-    HRESULT (STDMETHODCALLTYPE *text)(object_t *, HSTRING *);
-} ocr_line_t;
-
-typedef struct {
-    IInspectableVtbl base;
-    HRESULT (STDMETHODCALLTYPE *bounds)(object_t *, word_rect_t *);
-} ocr_word_t;
-
-#define METHODS(obj, type) ((const type *)((obj)->lpVtbl))
 
 typedef struct win_ocr_job {
     HWND daemon;
@@ -108,165 +15,9 @@ typedef struct win_ocr_job {
     size_t length;
     LONG done;
     HRESULT status;
-#ifdef SNIP_OFFLINE_OCR
-    HANDLE mapping;
     void *view;
-#endif
 } win_ocr_job_t;
 
-static void release_pixels(win_ocr_job_t *job) {
-#ifdef SNIP_OFFLINE_OCR
-    if (job->mapping) {
-        if (job->view) UnmapViewOfFile(job->view);
-        CloseHandle(job->mapping);
-        job->mapping = NULL;
-        job->view = NULL;
-        job->pixels = NULL;
-        return;
-    }
-#endif
-    free(job->pixels);
-    job->pixels = NULL;
-}
-
-static void release_object(object_t *obj) {
-    if (obj) IInspectable_Release(obj);
-}
-
-/* Acquire a WinRT class factory lazily on the worker's MTA. */
-static HRESULT factory(const wchar_t *name, REFIID iid, object_t **out) {
-    HSTRING id = NULL;
-    HRESULT hr = WindowsCreateString(name, (UINT32)wcslen(name), &id);
-    if (SUCCEEDED(hr)) {
-        hr = RoGetActivationFactory(id, iid, (void **)out);
-        WindowsDeleteString(id);
-    }
-    return hr;
-}
-
-/* Pack a top-down BGRA selection into an opaque SoftwareBitmap. */
-static HRESULT create_bitmap(win_ocr_job_t *job, object_t **bitmap) {
-    object_t *buffers = NULL, *buffer = NULL, *bitmaps = NULL;
-    IBufferByteAccess *access = NULL;
-    BYTE *dst = NULL;
-    UINT32 size = (UINT32)job->width * (UINT32)job->height * 4;
-    HRESULT hr = factory(L"Windows.Storage.Streams.Buffer", &kBufferFactory, &buffers);
-    if (SUCCEEDED(hr)) hr = METHODS(buffers, buffer_factory_t)->create(buffers, size, &buffer);
-    if (SUCCEEDED(hr)) hr = METHODS(buffer, buffer_t)->put_length(buffer, size);
-    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface(buffer, &IID_IBufferByteAccess, (void **)&access);
-    if (SUCCEEDED(hr)) hr = IBufferByteAccess_Buffer(access, &dst);
-    if (SUCCEEDED(hr)) {
-        memcpy(dst, job->pixels, size);
-        release_pixels(job);
-        hr = factory(L"Windows.Graphics.Imaging.SoftwareBitmap", &kBitmapStatics, &bitmaps);
-    }
-    if (SUCCEEDED(hr)) {
-        enum { bgra8 = 87, ignore_alpha = 2 };
-        hr = METHODS(bitmaps, bitmap_statics_t)->from_buffer_alpha(
-            bitmaps, buffer, bgra8, job->width, job->height, ignore_alpha, bitmap);
-    }
-    if (access) IBufferByteAccess_Release(access);
-    release_object(bitmaps);
-    release_object(buffer);
-    release_object(buffers);
-    return hr;
-}
-
-/* Reconstruct each line's extent from the words returned by Windows.Media.Ocr. */
-static bool line_bounds(object_t *line, snip_rect_t *rect) {
-    object_t *words = NULL;
-    UINT32 count = 0;
-    if (FAILED(METHODS(line, ocr_line_t)->words(line, &words))) return false;
-    HRESULT hr = METHODS(words, vector_view_t)->size(words, &count);
-    for (UINT32 i = 0; SUCCEEDED(hr) && i < count; i++) {
-        object_t *word = NULL;
-        word_rect_t r;
-        hr = METHODS(words, vector_view_t)->get_at(words, i, &word);
-        if (SUCCEEDED(hr)) hr = METHODS(word, ocr_word_t)->bounds(word, &r);
-        release_object(word);
-        if (FAILED(hr)) break;
-        if (!i || r.x < rect->left) rect->left = (int32_t)r.x;
-        if (!i || r.y < rect->top) rect->top = (int32_t)r.y;
-        if (!i || r.x + r.w > rect->right) rect->right = (int32_t)(r.x + r.w);
-        if (!i || r.y + r.h > rect->bottom) rect->bottom = (int32_t)(r.y + r.h);
-    }
-    release_object(words);
-    return SUCCEEDED(hr) && count > 0;
-}
-
-/* Windows separates individual Han glyphs with spaces, even inside a word. */
-static bool is_han(wchar_t c) {
-    return (c >= 0x3400 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff);
-}
-
-static char *line_text(HSTRING str, size_t *len) {
-    UINT32 count = 0;
-    const wchar_t *wide = WindowsGetStringRawBuffer(str, &count);
-    if (count > (UINT32)(INT_MAX / 3)) return NULL;
-    int cap = (int)count * 3;
-    char *text = (char *)malloc((size_t)cap + 1);
-    if (!text) return NULL;
-    int start = 0, bytes = 0;
-    for (int i = 1; i + 1 < (int)count; i++) {
-        if (wide[i] != L' ' || !is_han(wide[i - 1]) || !is_han(wide[i + 1])) continue;
-        bytes += WideCharToMultiByte(CP_UTF8, 0, wide + start, i - start, text + bytes, cap - bytes, NULL, NULL);
-        start = i + 1;
-    }
-    if (start < (int)count) {
-        bytes += WideCharToMultiByte(CP_UTF8, 0, wide + start, (int)count - start, text + bytes, cap - bytes, NULL, NULL);
-    }
-    text[bytes] = 0;
-    *len = (size_t)bytes;
-    return text;
-}
-
-/* On sparse tables Windows can infer a tilt from a diagonal pair of cells.
- * Compare row alignment before and after mapping the recognized centers back
- * to the image. Preserve already aligned rows in a genuinely tilted capture. */
-static int alignment(const snip_rect_t *boxes, UINT32 count) {
-    int score = 0;
-    for (UINT32 i = 0; i < count; ++i) {
-        snip_rect_t a = boxes[i];
-        int best = 0;
-        for (UINT32 j = 0; j < count; ++j) {
-            snip_rect_t b = boxes[j];
-            if (a.left < b.right && a.right > b.left) continue;
-            int height = min(a.bottom - a.top, b.bottom - b.top);
-            int delta = abs(a.top + a.bottom - b.top - b.bottom);
-            if (delta < height) {
-                int weight = 100 - 100 * delta / height;
-                if (weight > best) best = weight;
-            }
-        }
-        score += best;
-    }
-    return score;
-}
-
-static void align_table(object_t *result, snip_rect_t *boxes, UINT32 count, int width, int height) {
-    object_t *angle = NULL;
-    if (count < 4 || FAILED(METHODS(result, ocr_result_t)->text_angle(result, &angle)) || !angle) return;
-    double degrees = 0;
-    HRESULT hr = METHODS(angle, angle_ref_t)->value(angle, &degrees);
-    release_object(angle);
-    if (FAILED(hr) || !isfinite(degrees) || fabs(degrees) < 0.1 || fabs(degrees) >= 45) return;
-    snip_rect_t *mapped = malloc(count * sizeof(*mapped));
-    if (!mapped) return;
-    double radians = degrees * (3.141592653589793 / 180);
-    double s = sin(radians), c = cos(radians);
-    for (UINT32 i = 0; i < count; ++i) {
-        snip_rect_t r = boxes[i];
-        double x = (r.left + r.right - width) * 0.5, y = (r.top + r.bottom - height) * 0.5;
-        int dx = (int)round((c - 1) * x - s * y);
-        int dy = (int)round(s * x + (c - 1) * y);
-        mapped[i] = (snip_rect_t){r.left + dx, r.top + dy, r.right + dx, r.bottom + dy};
-    }
-    if (alignment(mapped, count) > alignment(boxes, count))
-        memcpy(boxes, mapped, count * sizeof(*mapped));
-    free(mapped);
-}
-
-/* Both engines use the same table layout and Win32 line endings. */
 static HRESULT format_lines(win_ocr_job_t *job, char **texts, size_t *lens, snip_rect_t *rects,
                             UINT32 count, size_t total, bool table) {
     HRESULT hr = S_OK;
@@ -303,7 +54,6 @@ static HRESULT format_lines(win_ocr_job_t *job, char **texts, size_t *lens, snip
     return hr;
 }
 
-#ifdef SNIP_OFFLINE_OCR
 /* The module lends UTF-8 spans for one callback. Its detector caps the
  * number of boxes at 4000. This scratch lives only on the OCR worker. */
 typedef struct {
@@ -357,39 +107,76 @@ static size_t exchange_size(int width, int height) {
     return max(bytes, 65536) + sizeof(exchange_t);
 }
 
+/* Keep the model warm for repeated selections, never on normal startup.
+ * The daemon lends exactly one mapping and two auto-reset events. */
+enum { OCR_IDLE = 30000, OCR_TIMER = 0x6f01, OCR_HINT = 0x6f02 };
+static struct {
+    HANDLE map, request, result, process;
+    exchange_t *info;
+    size_t size;
+} worker;
+
 int win_ocr_child(const char *handle) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     char *end;
-    ULONG id = strtoul(handle, &end, 10);
-    if (!id || *end) return 1;
-    HANDLE map = (HANDLE)(uintptr_t)id;
-    void *pixels = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
-    if (!pixels) return 1;
-    MEMORY_BASIC_INFORMATION region;
-    int code = 1;
-    if (VirtualQuery(pixels, &region, sizeof(region)) && region.RegionSize >= 65536 + sizeof(exchange_t)) {
-        exchange_t *info = pixels;
-        int w = info->width, h = info->height;
-        if (w > 0 && h > 0 && (int64_t)w * h <= (1 << 28) && exchange_size(w, h) <= region.RegionSize) {
-            win_ocr_job_t job = {.pixels = (uint32_t *)(info + 1), .width = w, .height = h, .table = !!info->table};
-            if (SUCCEEDED(offline_recognize(&job)) && job.length <= exchange_size(w, h) - sizeof(*info)) {
-                if (job.length) memcpy(info + 1, job.text, job.length);
-                info->length = (DWORD)job.length;
-                code = 0;
-            }
-            free(job.text);
-        }
+    HANDLE map = (HANDLE)(uintptr_t)strtoul(handle, &end, 10);
+    HANDLE request = NULL, result = NULL;
+    if (*end == ',') {
+        request = (HANDLE)(uintptr_t)strtoul(end + 1, &end, 10);
+        if (!request || *end != ',') return 1;
+        result = (HANDLE)(uintptr_t)strtoul(end + 1, &end, 10);
+        if (!result) return 1;
     }
-    UnmapViewOfFile(pixels);
-    CloseHandle(map);
-    return code;
+    if (!map || *end) return 1;
+    exchange_t *info = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 0);
+    MEMORY_BASIC_INFORMATION region;
+    if (!info || !VirtualQuery(info, &region, sizeof(region)) ||
+        region.RegionSize < sizeof(*info) + 65536) return 1;
+    /* A shortcut can start the worker while the user is still choosing
+     * the region. No desktop pixels leave the host until mouse-up. */
+    if (request && !win_ocr_offline(NULL, 0, 0, NULL, NULL)) return 1;
+    do {
+        if (request && WaitForSingleObject(request, OCR_IDLE + 5000) != WAIT_OBJECT_0) break;
+        int w = info->width, h = info->height;
+        if (request && !w) break;
+        if (w <= 0 || h <= 0 || (int64_t)w * h > (1 << 28) || exchange_size(w, h) > region.RegionSize)
+            return 1;
+        win_ocr_job_t job = {.pixels = (uint32_t *)(info + 1), .width = w, .height = h, .table = !!info->table};
+        if (FAILED(offline_recognize(&job)) || job.length > region.RegionSize - sizeof(*info)) return 1;
+        if (job.length) memcpy(info + 1, job.text, job.length);
+        info->length = (DWORD)job.length;
+        free(job.text);
+        if (result && !SetEvent(result)) return 1;
+    } while (request);
+    return 0;
 }
 
-static HRESULT run_offline(win_ocr_job_t *job) {
-    wchar_t app[MAX_PATH], command[MAX_PATH + 32];
+static void release_worker(bool wait) {
+    if (worker.process) {
+        worker.info->width = 0;
+        SetEvent(worker.request);
+        if (wait && WaitForSingleObject(worker.process, 750) == WAIT_TIMEOUT)
+            TerminateProcess(worker.process, 1);
+        CloseHandle(worker.process);
+    }
+    if (worker.info) UnmapViewOfFile(worker.info);
+    if (worker.map) CloseHandle(worker.map);
+    if (worker.request) CloseHandle(worker.request);
+    if (worker.result) CloseHandle(worker.result);
+    memset(&worker, 0, sizeof(worker));
+}
+
+void win_ocr_stop(void) {
+    release_worker(true);
+}
+
+static HRESULT launch_worker(void) {
+    wchar_t app[MAX_PATH], command[MAX_PATH + 64];
     DWORD n = GetModuleFileNameW(NULL, app, MAX_PATH);
-    if (!n || n >= MAX_PATH || !job->mapping) return E_FAIL;
-    wsprintfW(command, L"\"%s\" --ocr-worker=%lu", app, (DWORD)(uintptr_t)job->mapping);
+    if (!n || n >= MAX_PATH) return E_FAIL;
+    HANDLE handles[] = {worker.map, worker.request, worker.result};
+    wsprintfW(command, L"\"%s\" --ocr-worker=%lu,%lu,%lu", app, (DWORD)(uintptr_t)worker.map,
+              (DWORD)(uintptr_t)worker.request, (DWORD)(uintptr_t)worker.result);
     STARTUPINFOEXW si = {.StartupInfo.cb = sizeof(si)};
     PROCESS_INFORMATION pi;
     SIZE_T bytes = 0;
@@ -399,7 +186,7 @@ static HRESULT run_offline(win_ocr_job_t *job) {
     bool started = false;
     if (InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &bytes)) {
         started = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                     &job->mapping, sizeof(HANDLE), NULL, NULL) &&
+                     handles, sizeof(handles), NULL, NULL) &&
                   CreateProcessW(app, command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
                                  NULL, NULL, &si.StartupInfo, &pi);
         DeleteProcThreadAttributeList(si.lpAttributeList);
@@ -407,19 +194,19 @@ static HRESULT run_offline(win_ocr_job_t *job) {
     free(si.lpAttributeList);
     if (!started) return E_FAIL;
     CloseHandle(pi.hThread);
-    DWORD code = 1;
-    if (WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0)
-        GetExitCodeProcess(pi.hProcess, &code);
-    else {
-        TerminateProcess(pi.hProcess, 1);
-        if (WaitForSingleObject(pi.hProcess, 2000) != WAIT_OBJECT_0) {
-            /* Do not hand a buffer still mapped by a stalled worker to WinRT. */
-            CloseHandle(pi.hProcess);
-            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-        }
+    worker.process = pi.hProcess;
+    return S_OK;
+}
+
+static HRESULT run_offline(win_ocr_job_t *job) {
+    if (!worker.process && FAILED(launch_worker())) return E_FAIL;
+    HANDLE wait[] = {worker.result, worker.process};
+    if (!SetEvent(worker.request)) return E_FAIL;
+    DWORD result = WaitForMultipleObjects(ARRAYSIZE(wait), wait, FALSE, 30000);
+    if (result != WAIT_OBJECT_0) {
+        if (result == WAIT_TIMEOUT) TerminateProcess(worker.process, 1);
+        return E_FAIL;
     }
-    CloseHandle(pi.hProcess);
-    if (code != 0) return E_FAIL;
     const exchange_t *info = job->view;
     if (info->length > exchange_size(job->width, job->height) - sizeof(*info)) return E_FAIL;
     if (!info->length) return S_FALSE;
@@ -430,106 +217,47 @@ static HRESULT run_offline(win_ocr_job_t *job) {
     job->text[job->length] = 0;
     return S_OK;
 }
-#endif
-
-/* Keep UTF-8 text and optional geometry alive until all table columns are resolved. */
-static HRESULT read_lines(win_ocr_job_t *job, object_t *result) {
-    object_t *lines = NULL;
-    UINT32 count = 0;
-    HRESULT hr = METHODS(result, ocr_result_t)->lines(result, &lines);
-    if (SUCCEEDED(hr)) hr = METHODS(lines, vector_view_t)->size(lines, &count);
-    if (FAILED(hr) || !count) {
-        release_object(lines);
-        return FAILED(hr) ? hr : S_FALSE;
-    }
-
-    char **texts = (char **)calloc(count, sizeof(char *));
-    size_t *lens = (size_t *)calloc(count, sizeof(size_t));
-    snip_rect_t *rects = (snip_rect_t *)calloc(count, sizeof(snip_rect_t));
-    if (!texts || !lens || !rects) hr = E_OUTOFMEMORY;
-
-    bool table = job->table && count > 1 && count <= 1024;
-    size_t total = 1;
-    for (UINT32 i = 0; SUCCEEDED(hr) && i < count; i++) {
-        object_t *line = NULL;
-        HSTRING str = NULL;
-        hr = METHODS(lines, vector_view_t)->get_at(lines, i, &line);
-        if (SUCCEEDED(hr)) hr = METHODS(line, ocr_line_t)->text(line, &str);
-        if (SUCCEEDED(hr)) {
-            texts[i] = line_text(str, &lens[i]);
-            if (texts[i]) {
-                total += lens[i] + 2;
-                if (table && !line_bounds(line, &rects[i])) table = false;
-            } else hr = E_OUTOFMEMORY;
-        }
-        WindowsDeleteString(str);
-        release_object(line);
-    }
-    release_object(lines);
-    if (SUCCEEDED(hr) && table) align_table(result, rects, count, job->width, job->height);
-
-    if (SUCCEEDED(hr)) hr = format_lines(job, texts, lens, rects, count, total, table);
-    if (texts) for (UINT32 i = 0; i < count; i++) free(texts[i]);
-    free(texts);
-    free(lens);
-    free(rects);
-    return hr;
-}
-
-/* The WinRT operation runs off the UI thread and cannot block future captures. */
-static HRESULT recognize(win_ocr_job_t *job) {
-    object_t *statics = NULL, *engine = NULL, *bitmap = NULL, *op = NULL, *result = NULL;
-    IAsyncInfo *info = NULL;
-    UINT32 limit = 0;
-    HRESULT hr = factory(L"Windows.Media.Ocr.OcrEngine", &kOcrStatics, &statics);
-    if (SUCCEEDED(hr)) hr = METHODS(statics, ocr_statics_t)->max_dimension(statics, &limit);
-    if (SUCCEEDED(hr) && (UINT32)max(job->width, job->height) > limit) hr = E_BOUNDS;
-    if (SUCCEEDED(hr)) hr = METHODS(statics, ocr_statics_t)->from_profile(statics, &engine);
-    if (SUCCEEDED(hr) && !engine) hr = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
-    if (SUCCEEDED(hr)) hr = create_bitmap(job, &bitmap);
-    if (SUCCEEDED(hr)) hr = METHODS(engine, ocr_engine_t)->recognize_async(engine, bitmap, &op);
-    if (SUCCEEDED(hr)) hr = IInspectable_QueryInterface(op, &IID_IAsyncInfo, (void **)&info);
-    if (SUCCEEDED(hr)) {
-        ULONGLONG start = GetTickCount64();
-        AsyncStatus status = Started;
-        while (SUCCEEDED(hr = IAsyncInfo_get_Status(info, &status)) && status == Started) {
-            if (GetTickCount64() - start > 30000) {
-                IAsyncInfo_Cancel(info);
-                hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-                break;
-            }
-            Sleep(8);
-        }
-        if (SUCCEEDED(hr)) hr = METHODS(op, operation_t)->get_results(op, &result);
-        if (SUCCEEDED(hr)) hr = read_lines(job, result);
-    }
-    if (info) IAsyncInfo_Release(info);
-    release_object(result);
-    release_object(op);
-    release_object(bitmap);
-    release_object(engine);
-    release_object(statics);
-    return hr;
-}
-
 static void CALLBACK ocr_worker(PTP_CALLBACK_INSTANCE instance, void *context) {
     (void)instance;
     win_ocr_job_t *job = (win_ocr_job_t *)context;
     HWND daemon = job->daemon;
-#ifdef SNIP_OFFLINE_OCR
     job->status = run_offline(job);
-    if (FAILED(job->status) && job->status != HRESULT_FROM_WIN32(ERROR_TIMEOUT))
-#endif
-    {
-        job->status = RoInitialize(RO_INIT_MULTITHREADED);
-        if (SUCCEEDED(job->status)) {
-            job->status = recognize(job);
-            RoUninitialize();
-        }
-    }
-    release_pixels(job);
     InterlockedExchange(&job->done, 1);
     PostMessageW(daemon, WM_OCR_READY, 0, 0);
+}
+
+static bool recognizing;
+
+static void CALLBACK ocr_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
+    (void)msg; (void)time;
+    /* KillTimer cannot retract a callback already queued on the UI thread. */
+    if (recognizing != (id == OCR_HINT)) return;
+    KillTimer(hwnd, id);
+    win_label_t text;
+    if (id == OCR_HINT) win_notice(win_label(text, "Recognizing text…"), 0);
+    else release_worker(false);
+}
+
+static bool reserve_worker(size_t size) {
+    if (worker.size < size || (worker.process && WaitForSingleObject(worker.process, 0) != WAIT_TIMEOUT))
+        release_worker(false);
+    if (!worker.info) {
+        SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+        worker.size = max(size, 4 * 1024 * 1024);
+        worker.map = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, (DWORD)worker.size, NULL);
+        worker.request = CreateEventW(&sa, FALSE, FALSE, NULL);
+        worker.result = CreateEventW(&sa, FALSE, FALSE, NULL);
+        if (worker.map && worker.request && worker.result)
+            worker.info = MapViewOfFile(worker.map, FILE_MAP_WRITE, 0, 0, worker.size);
+    }
+    return worker.info != NULL;
+}
+
+void win_ocr_prepare(win_context_t *win) {
+    if (win->ocr_job || worker.process || !snip_core_is_capturing()) return;
+    if (!win_ocr_packed() && !win_ocr_installed()) return;
+    if (!reserve_worker(4 * 1024 * 1024) || FAILED(launch_worker()) ||
+        !SetTimer(win->daemon_hwnd, OCR_TIMER, OCR_IDLE, ocr_timer)) win_ocr_stop();
 }
 
 /* Copy before returning: the Zig selection is released immediately after dispatch. */
@@ -551,35 +279,31 @@ bool win_ocr_recognize_async(void *ctx,
     job->table = snip_core_settings().ocr_table;
     job->width = w;
     job->height = h;
-#ifdef SNIP_OFFLINE_OCR
-    SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     size_t size = exchange_size(w, h);
-    if (size > MAXDWORD) {
+    if (size > (1u << 30) + sizeof(exchange_t)) { free(job); return false; }
+    win_notice_anchor();
+    if (!worker.process && !win_ocr_packed() && !win_ocr_installed()) {
+        win_label_t text;
+        win_notice(win_label(text, "Install OCR in Preferences first."), 3000);
         free(job);
         return false;
     }
-    job->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, (DWORD)size, NULL);
-    if (job->mapping) {
-        exchange_t *info = MapViewOfFile(job->mapping, FILE_MAP_WRITE, 0, 0, size);
-        if (info) {
-            *info = (exchange_t){w, h, job->table, 0};
-            job->view = info;
-            job->pixels = (uint32_t *)(info + 1);
-        }
-    }
-#else
-    job->pixels = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
-#endif
-    if (job->pixels) {
+    KillTimer(job->daemon, OCR_TIMER);
+    if (reserve_worker(size)) {
+        *worker.info = (exchange_t){w, h, job->table, 0};
+        job->view = worker.info;
+        job->pixels = (uint32_t *)(worker.info + 1);
         for (int32_t y = 0; y < h; y++) {
             memcpy(job->pixels + (size_t)y * w, px + (size_t)y * stride, (size_t)w * 4);
         }
         if (TrySubmitThreadpoolCallback(ocr_worker, job, NULL)) {
             win->ocr_job = job;
+            recognizing = true;
+            SetTimer(job->daemon, OCR_HINT, 160, ocr_timer);
             return true;
         }
     }
-    release_pixels(job);
+    win_ocr_stop();
     free(job);
     return false;
 }
@@ -589,15 +313,20 @@ void win_ocr_complete(win_context_t *win) {
     win_ocr_job_t *job = win->ocr_job;
     if (!job || !InterlockedCompareExchange(&job->done, 0, 1)) return;
     win->ocr_job = NULL;
-    bool ok = SUCCEEDED(job->status) && job->length != 0;
+    recognizing = false;
     bool panel = snip_core_ocr_pending();
+    bool ok = SUCCEEDED(job->status) && job->length != 0;
+    KillTimer(job->daemon, OCR_HINT);
+    win_notice(NULL, 0);
+    if (FAILED(job->status)) win_ocr_stop();
+    else if (!SetTimer(job->daemon, OCR_TIMER, OCR_IDLE, ocr_timer)) win_ocr_stop();
+    win->ocr_delivering = true;
     job->callback(ok ? job->text : "", job->length, ok, job->user_data);
-    if (!ok && !panel) {
+    win->ocr_delivering = false;
+    if (!ok && (!panel || FAILED(job->status))) {
         win_label_t text;
-        const char *message = "No text was recognized.";
-        if (job->status == E_BOUNDS) message = "Image too large. Select a smaller region.";
-        else if (FAILED(job->status)) message = "Check the installed Windows OCR language packs.";
-        MessageBoxW(NULL, win_label(text, message), L"sniplite", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        win_notice(win_label(text, FAILED(job->status) ? "OCR failed. Check the OCR files." :
+                                                         "No text was recognized."), 2200);
     }
     free(job->text);
     free(job);

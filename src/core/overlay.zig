@@ -156,6 +156,7 @@ pub const OverlaySession = struct {
     dirty_magnifier: bool = false,
     dirty_badge: bool = false,
     last_badge_w: i32 = -1,
+    badge_width: i32 = 0,
     last_badge_h: i32 = -1,
     last_badge_angle: ?i32 = null,
     last_arrow_size: i32 = 0,
@@ -2200,8 +2201,16 @@ pub const OverlaySession = struct {
             self.ocr_revision = 0;
             return;
         }
-        if (self.ocr_session != self.stream.session or self.ocr_revision != self.revision or self.ocr_copy_pending)
+        if (self.ocr_session != self.stream.session or self.ocr_revision != self.revision)
             return self.follow_ocr();
+        if (self.ocr_copy_pending) {
+            self.ocr_copy_pending = false;
+            if (ok and len != 0) {
+                if (self.platform.clipboard_write_text) |copy| {
+                    if (copy(self.platform.context, text, len)) return self.cancel();
+                }
+            }
+        }
         const display = self.displays.displays[@intCast(self.active_display)];
         const bounds = self.rotation.bounds(self.selection, .{ .right = display.pixel_width, .bottom = display.pixel_height });
         const panel = self.platform.ocr_panel orelse return;
@@ -2306,7 +2315,9 @@ pub const OverlaySession = struct {
         const center = rot.map(sel, .{ .x = @divTrunc(sel.left + sel.right, 2), .y = if (moving) mid_y else @min(mid_y, sel.top + off) }, false);
         const half = @divTrunc(side, 2);
         const degrees: i32 = @intFromFloat(@round(rot.radians * (1800.0 / std.math.pi)));
-        const w: i32 = @intFromFloat(@round((if (@abs(degrees) % 10 == 0) @as(f32, 102) else 116) * scale));
+        if (degrees != self.last_badge_angle or sel.width() != self.last_badge_w or sel.height() != self.last_badge_h)
+            self.badge_width = toolbar.badge_width(self.platform, sel.width(), sel.height(), degrees, scale);
+        const w = self.badge_width;
         const h: i32 = @intFromFloat(@round(22 * scale));
         const wf: f32 = @floatFromInt(w);
         const hf: f32 = @floatFromInt(h);
@@ -2629,7 +2640,9 @@ pub const OverlaySession = struct {
                 self.last_badge_w = -1;
                 self.dirty_badge = true;
             }
-            const bw: i32 = @intFromFloat(@round(72.0 * s));
+            if (self.selection.width() != self.last_badge_w or self.selection.height() != self.last_badge_h)
+                self.badge_width = toolbar.badge_width(self.platform, self.selection.width(), self.selection.height(), null, s);
+            const bw = self.badge_width;
             const bh: i32 = @intFromFloat(@round(22.0 * s));
             const gap: i32 = @intFromFloat(@round(4.0 * s));
             var bx = @max(gap, @min(sel.left, full.right - bw - gap));

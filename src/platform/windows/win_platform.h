@@ -25,10 +25,17 @@
 typedef wchar_t win_label_t[160];
 const wchar_t *win_label(win_label_t dst, const char *english);
 const wchar_t *win_ui_face(void);
+void win_notice_clear(void);
+void win_notice(const WCHAR *text, UINT duration_ms);
+void win_notice_saved(const char *title, const WCHAR *path, const RECT *monitor);
+void win_notice_anchor(void);
+bool win_capture_stem(wchar_t *out);
+int win_capture_folder(wchar_t *path, const char *folder);
 uint32_t win_system_language(void);
 
 #define WIN_MAX_PINS 32
 #define BAND_HEIGHT 64
+#define WM_OCR_INSTALLED (WM_APP + 41)
 #define WM_OCR_READY (WM_APP + 12)
 #define WM_UPDATE_READY (WM_APP + 14)
 
@@ -90,6 +97,7 @@ typedef struct {
     bool pins_hidden;
     HWND prefs_hwnd;
     struct win_ocr_job *ocr_job;
+    bool ocr_downloading, ocr_delivering;
     LARGE_INTEGER qpc_freq;
 } win_context_t;
 
@@ -181,11 +189,16 @@ bool win_ocr_recognize_async(void *ctx,
                              snip_ocr_callback_t callback,
                              void *user_data);
 void win_ocr_complete(win_context_t *win);
-#ifdef SNIP_OFFLINE_OCR
+bool win_ocr_packed(void);
+bool win_ocr_installed(void);
+bool win_ocr_download(BYTE *data, DWORD max, DWORD *size);
+void win_ocr_manage(win_context_t *win, bool install);
+void win_ocr_refresh(win_context_t *win);
+void win_ocr_prepare(win_context_t *win);
+void win_ocr_stop(void);
 int win_ocr_child(const char *handle);
 typedef void (__cdecl *win_ocr_line_t)(void *, int, int, int, int, const char *, int);
 bool win_ocr_offline(const uint32_t *pixels, int width, int height, win_ocr_line_t emit, void *ctx);
-#endif
 void win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region);
 bool win_long_active(void);
 void win_long_cancel(void);

@@ -96,6 +96,10 @@ void macos_text_rasterize(void *ctx,
 
     CGContextSetAllowsAntialiasing(cg, true);
     CGContextSetShouldAntialias(cg, true);
+    /* This is a coverage mask, not a display. Font smoothing would add
+     * contrast to the strokes before the shared compositor blends them. */
+    CGContextSetAllowsFontSmoothing(cg, false);
+    CGContextSetShouldSmoothFonts(cg, false);
 
     CTFontRef ct_font = create_ct_font(font);
     CGColorRef white = CGColorCreateGenericGray(1.0, 1.0);

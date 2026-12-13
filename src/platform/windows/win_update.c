@@ -11,23 +11,16 @@
 #include <string.h>
 
 #define REPO L"/MrTangLuyao/sniplite"
-#ifdef SNIP_OFFLINE_OCR
-#define ASSET "sniplite-ocr.exe"
 #define INSTALLER "sniplite_win_setup_amd64.exe"
 #define ARP L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SnipLite"
-#else
-#define ASSET "sniplite.exe"
-#endif
 
 typedef struct {
     HWND owner;
     char tag[24], location[256];
     DWORD size, error;
     BYTE *image;
-#ifdef SNIP_OFFLINE_OCR
     HANDLE guard;
     wchar_t setup[MAX_PATH];
-#endif
     LONG complete;
 } update_job_t;
 
@@ -56,7 +49,6 @@ static bool launch(const wchar_t *exe, wchar_t *cmd, const wchar_t *dir) {
     return true;
 }
 
-#ifdef SNIP_OFFLINE_OCR
 #define REG_CAP (MAX_PATH + 64)
 static bool reg_text(HKEY key, const wchar_t *name, wchar_t out[REG_CAP]) {
     DWORD bytes = REG_CAP * sizeof(wchar_t);
@@ -124,7 +116,6 @@ static bool stage(update_job_t *j) {
     DeleteFileW(j->setup);
     return false;
 }
-#endif
 
 /* An empty buffer requests only the first Location header. Never follow
  * redirects for metadata, and never allow an asset to downgrade to HTTP. */
@@ -166,15 +157,22 @@ static bool get(HINTERNET session, const wchar_t *host, const wchar_t *path,
     return ok;
 }
 
+bool win_ocr_download(BYTE *data, DWORD max, DWORD *size) {
+    HINTERNET session = WinHttpOpen(L"sniplite", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
+    if (!session) return false;
+    WinHttpSetTimeouts(session, 10000, 10000, 10000, 30000);
+    bool ok = get(session, L"github.com", REPO L"/releases/download/ocr-2/sniplite_ocr.zip", data, max, size, NULL);
+    WinHttpCloseHandle(session);
+    return ok;
+}
+
 static DWORD download(HINTERNET session, update_job_t *j) {
     wchar_t path[160], tag[24];
-    const char *asset = ASSET;
-#ifdef SNIP_OFFLINE_OCR
+    const char *asset = win_ocr_packed() ? "sniplite-ocr.exe" : "sniplite.exe";
     wchar_t dir[MAX_PATH];
     int setup = installed(dir);
     if (setup < 0) return SNIP_UPDATE_INSTALL_ERROR;
     if (setup) asset = INSTALLER;
-#endif
     if (!MultiByteToWideChar(CP_UTF8, 0, j->tag, -1, tag, 24)) return SNIP_UPDATE_INVALID;
     wsprintfW(path, L"/repos" REPO L"/releases/tags/%s", tag);
     DWORD n = 0;
@@ -193,9 +191,7 @@ static DWORD download(HINTERNET session, update_job_t *j) {
     if (n != j->size || memcmp(j->image, "MZ", 2) ||
         BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, j->image, n, actual, sizeof(actual)) ||
         memcmp(expected, actual, sizeof(actual))) return SNIP_UPDATE_INVALID;
-#ifdef SNIP_OFFLINE_OCR
     if (setup && !stage(j)) return SNIP_UPDATE_INSTALL_ERROR;
-#endif
     return 0;
 }
 
@@ -237,11 +233,10 @@ static bool replace_image(const BYTE *image, DWORD size) {
 }
 
 static bool busy(win_context_t *win) {
-    return win->pin_count || win->ocr_job || snip_core_is_capturing() || win_record_state() || win_long_active();
+    return win->pin_count || win->ocr_downloading || win->ocr_job || snip_core_is_capturing() || win_record_state() || win_long_active();
 }
 
 static bool install_update(void) {
-#ifdef SNIP_OFFLINE_OCR
     wchar_t dir[MAX_PATH];
     if (installed(dir) != (job.guard != NULL)) return false;
     if (job.guard) {
@@ -249,7 +244,6 @@ static bool install_update(void) {
         wsprintfW(cmd, L"\"%s\" /update \"/D=%s\" /parent=%u", job.setup, dir, GetCurrentProcessId());
         return launch(job.setup, cmd, dir);
     }
-#endif
     return replace_image(job.image, job.size);
 }
 
@@ -273,13 +267,11 @@ void win_update_finish(win_context_t *win) {
         else if (!install_update()) job.error = SNIP_UPDATE_INSTALL_ERROR;
         else PostQuitMessage(0);
     }
-#ifdef SNIP_OFFLINE_OCR
     if (job.guard) {
         CloseHandle(job.guard);
         job.guard = NULL;
         if (job.error) DeleteFileW(job.setup);
     }
-#endif
     free(job.image);
     job.image = NULL;
     snip_update_end(job.error, job.error || *job.tag ? NULL : job.location);

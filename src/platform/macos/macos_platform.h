@@ -66,6 +66,7 @@ int macos_record_state(void);
 void macos_prefs_function_key(uint32_t key, uint32_t modifiers);
 NSCursor *macos_cursor(snip_cursor_t kind, float scale, int32_t width);
 NSScreen *macos_capture_screen(void *ctx, int32_t display);
+NSString *macos_capture_stem(void);
 
 /* Open the single unified Preferences window focused on a specific page. */
 void macos_settings_show_page(macos_context_t *mac, uint32_t page_index);
@@ -121,7 +122,12 @@ void macos_text_rasterize(void *ctx,
                           int32_t height,
                           int32_t stride_bytes);
 
-/* Clipboard, ImageIO codec, Pin panels, Vision OCR, and AppKit prefs (macos_io.m). */
+/* Optional OCR-2 module and local worker (macos_ocr.m). */
+int macos_ocr_refresh(void);
+void macos_ocr_change(BOOL install);
+bool macos_ocr_request(const uint32_t *px, int w, int h, int stride, void (^complete)(NSData *));
+
+/* Clipboard, ImageIO codec, Pin panels, OCR results, and AppKit prefs (macos_io.m). */
 bool macos_clipboard_write_image(void *ctx, const uint32_t *px, int32_t w, int32_t h, int32_t stride);
 bool macos_clipboard_write_text(void *ctx, const char *text_utf8, size_t len);
 bool macos_image_save_file(void *ctx,
@@ -146,6 +152,8 @@ bool macos_pin_create(void *ctx,
                       int32_t stride);
 void macos_pin_toggle_all(void *ctx);
 void macos_pin_close_all(macos_context_t *mac);
+void macos_notice(NSString *message);
+void macos_pause_notices(BOOL pause);
 bool macos_ocr_recognize_async(void *ctx,
                                const uint32_t *px,
                                int32_t w,

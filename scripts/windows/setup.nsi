@@ -1,5 +1,8 @@
 Unicode true
 RequestExecutionLevel user
+ManifestDPIAware true
+XPStyle on
+!addplugindir /x86-unicode "${OUT}"
 Name "sniplite"
 OutFile "${OUT}\sniplite_win_setup_amd64.exe"
 InstallDir "$LOCALAPPDATA\Programs\sniplite"
@@ -25,7 +28,6 @@ VIAddVersionKey "LegalCopyright" "sniplite contributors"
 !include "Win\COM.nsh"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\SnipLite"
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
-!define HOME "$LOCALAPPDATA\Programs\sniplite"
 !define LINK "$SMPROGRAMS\sniplite\sniplite.lnk"
 !define MAIN "sniplite.exe"
 !define UNINST "sniplite-uninstall.exe"
@@ -38,14 +40,14 @@ LoadLanguageFile "${NSISDIR}\Contrib\Language files\Korean.nlf"
 LoadLanguageFile "${NSISDIR}\Contrib\Language files\French.nlf"
 LoadLanguageFile "${NSISDIR}\Contrib\Language files\German.nlf"
 LoadLanguageFile "${NSISDIR}\Contrib\Language files\Spanish.nlf"
-LangString Install ${LANG_ENGLISH} "Install sniplite ${VERSION} and offline OCR for this user?$\r$\n$\r$\n$INSTDIR"
-LangString Install ${LANG_SIMPCHINESE} "为当前用户安装 sniplite ${VERSION} 和离线文字识别？$\r$\n$\r$\n$INSTDIR"
-LangString Install ${LANG_TRADCHINESE} "為目前使用者安裝 sniplite ${VERSION} 和離線文字辨識？$\r$\n$\r$\n$INSTDIR"
-LangString Install ${LANG_JAPANESE} "このユーザー用に sniplite ${VERSION} とオフライン文字認識をインストールしますか？$\r$\n$\r$\n$INSTDIR"
-LangString Install ${LANG_KOREAN} "현재 사용자를 위해 sniplite ${VERSION} 및 오프라인 문자 인식을 설치할까요?$\r$\n$\r$\n$INSTDIR"
-LangString Install ${LANG_FRENCH} "Installer sniplite ${VERSION} avec la reconnaissance de texte hors ligne pour cet utilisateur ?$\r$\n$\r$\n$INSTDIR"
-LangString Install ${LANG_GERMAN} "sniplite ${VERSION} mit Offline-Texterkennung für diesen Benutzer installieren?$\r$\n$\r$\n$INSTDIR"
-LangString Install ${LANG_SPANISH} "¿Instalar sniplite ${VERSION} con reconocimiento de texto sin conexión para este usuario?$\r$\n$\r$\n$INSTDIR"
+LangString UninstallLabel ${LANG_ENGLISH} "Uninstall sniplite"
+LangString UninstallLabel ${LANG_SIMPCHINESE} "卸载 sniplite"
+LangString UninstallLabel ${LANG_TRADCHINESE} "解除安裝 sniplite"
+LangString UninstallLabel ${LANG_JAPANESE} "sniplite のアンインストール"
+LangString UninstallLabel ${LANG_KOREAN} "sniplite 제거"
+LangString UninstallLabel ${LANG_FRENCH} "Désinstaller sniplite"
+LangString UninstallLabel ${LANG_GERMAN} "sniplite deinstallieren"
+LangString UninstallLabel ${LANG_SPANISH} "Desinstalar sniplite"
 LangString Remove ${LANG_ENGLISH} "Uninstall sniplite? Your settings will be kept."
 LangString Remove ${LANG_SIMPCHINESE} "卸载 sniplite？你的设置将保留。"
 LangString Remove ${LANG_TRADCHINESE} "解除安裝 sniplite？你的設定將保留。"
@@ -71,39 +73,23 @@ Var Original
 Var Unregistered
 Var Instance
 Var Restart
-
-; This list also bounds cleanup. Never recursively remove a user directory.
-!macro OCRFiles op
-    !insertmacro ${op} "sniplite-ocr.dll"
-    !insertmacro ${op} "onnxruntime.dll"
-    !insertmacro ${op} "msvcp140.dll"
-    !insertmacro ${op} "msvcp140_1.dll"
-    !insertmacro ${op} "vcruntime140.dll"
-    !insertmacro ${op} "vcruntime140_1.dll"
-    !insertmacro ${op} "PP-OCRv6_det_tiny.onnx"
-    !insertmacro ${op} "PP-OCRv6_rec_tiny.onnx"
-    !insertmacro ${op} "LICENSE-onnxruntime.txt"
-    !insertmacro ${op} "LICENSE-PaddleOCR.txt"
-    !insertmacro ${op} "LICENSE-sniplite.txt"
-    !insertmacro ${op} "NOTICE.txt"
-    !insertmacro ${op} "ThirdPartyNotices-onnxruntime.txt"
-!macroend
-
-!macro Extract file
-    File "${OCR}\${file}"
-!macroend
+Var AutoStart
+Var GetOCR
+Var Interactive
 
 !macro Check file
+    ClearErrors
     ${If} ${FileExists} "$INSTDIR\${file}"
         StrCmp $Previous "" failed
-        System::Call 'kernel32::CreateFileW(w "$INSTDIR\${file}", i 0x40010000, i 7, p 0, i 3, i 0x200000, p 0) p.r0'
+        ; A mapped executable denies write access. We only rename or delete
+        ; existing files, so probe DELETE and reject read-only/reparse points.
+        System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\${file}") i.r0'
+        IntOp $0 $0 & 0x411
+        StrCmp $0 0 0 failed
+        System::Call 'kernel32::CreateFileW(w "$INSTDIR\${file}", i 0x10000, i 7, p 0, i 3, i 0x200000, p 0) p.r0'
         StrCmp $0 -1 failed
         System::Call 'kernel32::CloseHandle(p r0)'
     ${EndIf}
-!macroend
-
-!macro CheckOCR file
-    !insertmacro Check "ocr\${file}"
 !macroend
 
 !include "upgrade.nsh"
@@ -116,24 +102,12 @@ Var Restart
     Rename "$Stage\${file}" "$INSTDIR\${file}"
     IfErrors rollback
 !macroend
-!macro ReplaceOCR file
-    !insertmacro Replace "ocr\${file}"
-!macroend
 
 !macro Restore file
     IfFileExists "$Stage\${file}" +2
     Delete "$INSTDIR\${file}"
     IfFileExists "$Stage\old\${file}" 0 +2
     Rename "$Stage\old\${file}" "$INSTDIR\${file}"
-!macroend
-!macro RestoreOCR file
-    !insertmacro Restore "ocr\${file}"
-!macroend
-!macro DropOldOCR file
-    Delete "$Stage\old\ocr\${file}"
-!macroend
-!macro DropStagedOCR file
-    Delete "$Stage\ocr\${file}"
 !macroend
 
 ; The 1.x CLI waits for setup with the executable and launcher still
@@ -148,31 +122,33 @@ Var Restart
     ${EndIf}
 !macroend
 
-Section
+; Both interactive and silent setup call the same transaction. No model or
+; runtime file belongs to the installer, even if an older install supplied it.
+Function InstallFiles
+    StrCmp $Previous "" +2
+    StrCmp $Previous "$INSTDIR" 0 failed
+    !insertmacro CheckPath
     ClearErrors
-    CreateDirectory "$INSTDIR\ocr"
+    CreateDirectory "$INSTDIR"
     IfErrors failed
     GetTempFileName $Stage "$INSTDIR"
     IfErrors failed
     Delete "$Stage"
-    CreateDirectory "$Stage\old\ocr"
+    CreateDirectory "$Stage\old"
     IfErrors failed
     SetOutPath "$Stage"
     File "/oname=${MAIN}" "${APP}"
     File "/oname=sniplite.com" "${CONSOLE}"
     WriteUninstaller "$Stage\${UNINST}"
-    SetOutPath "$Stage\ocr"
-    !insertmacro OCRFiles Extract
     SetOutPath "$INSTDIR"
     IfErrors discard
 
-    ; Only close a registered 1.x process after all replacements are ready.
-    ${If} $Original == 1
+    ; Never close a daemon before its replacements are staged.
+    ${If} $Previous != ""
         Call ClosePrevious
         IfErrors discard
     ${EndIf}
     ClearErrors
-    !insertmacro OCRFiles ReplaceOCR
     !insertmacro Replace "${UNINST}"
     !insertmacro Replace "sniplite.com"
     !insertmacro Replace "${MAIN}"
@@ -192,25 +168,42 @@ Section
     ${EndIf}
     WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
     IfErrors regfailed
+    ; Shortcut or launch failures after the files are committed are
+    ; warnings, not transaction failures. The dialog reads $6 and $7.
+    StrCpy $6 0
+    StrCpy $7 0
     ${If} $Unregistered == 1
         Call UpgradeUninstallLink
     ${EndIf}
+    ClearErrors
     ${IfNot} ${FileExists} "${LINK}"
         CreateDirectory "$SMPROGRAMS\sniplite"
         CreateShortcut "${LINK}" "$INSTDIR\${MAIN}"
     ${EndIf}
-    !insertmacro OCRFiles DropOldOCR
+    ${If} $Previous == ""
+    ${AndIfNot} ${FileExists} "$SMPROGRAMS\sniplite\$(UninstallLabel).lnk"
+        CreateShortcut "$SMPROGRAMS\sniplite\$(UninstallLabel).lnk" "$INSTDIR\${UNINST}"
+    ${EndIf}
+    IfErrors 0 +2
+    StrCpy $6 1
+    Call ApplyStartup
+    IfErrors 0 +2
+    StrCpy $6 1
     !insertmacro Retire "${MAIN}" "RetiredImage"
     !insertmacro Retire "sniplite.com" "RetiredConsole"
     Delete "$Stage\old\${UNINST}"
     Call Clean
+    StrCmp $Interactive 1 launch
     StrCmp $Updating 1 launch
     StrCmp $Restart 1 launch
     IfSilent done
 launch:
-    System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Local\sniplite-next.daemon") p.r0'
-    StrCmp $0 0 0 done
+    ; An opt-in download opens preferences after the Finish button.
+    StrCmp $GetOCR 1 done
+    ClearErrors
     Exec '"$INSTDIR\${MAIN}" start'
+    IfErrors 0 +2
+    StrCpy $7 1
     Goto done
 regfailed:
     StrCmp $Unregistered 1 +2
@@ -220,15 +213,29 @@ rollback:
     !insertmacro Restore "${MAIN}"
     !insertmacro Restore "sniplite.com"
     !insertmacro Restore "${UNINST}"
-    !insertmacro OCRFiles RestoreOCR
 discard:
-    !insertmacro OCRFiles DropStagedOCR
     Delete "$Stage\sniplite.com"
     Delete "$Stage\${MAIN}"
     Delete "$Stage\${UNINST}"
     Call Clean
 failed:
     Call RestartOriginal
+    StrCpy $0 0
+    Return
+done:
+    StrCpy $0 1
+FunctionEnd
+
+Function InstallChoice
+    StrCpy $INSTDIR $1
+    StrCpy $AutoStart $4
+    StrCpy $GetOCR $5
+    Call InstallFiles
+FunctionEnd
+
+Section
+    Call InstallFiles
+    StrCmp $0 1 done
     MessageBox MB_OK|MB_ICONSTOP "$(Failed)" /SD IDOK
     SetErrorLevel 1
     Abort
@@ -236,31 +243,40 @@ done:
 SectionEnd
 
 Function Clean
-    RMDir "$Stage\old\ocr"
     RMDir "$Stage\old"
-    RMDir "$Stage\ocr"
     RMDir "$Stage"
 FunctionEnd
 
-!macro RemoveOCR file
-    Delete "$INSTDIR\ocr\${file}"
+!macro RemoveInstalled file
+    ; The NSIS launcher or Explorer can still have an installed image
+    ; open just after setup. Retry that file only, never the whole uninstall.
+    StrCpy $1 20
+    ${Do}
+        ClearErrors
+        Delete "$INSTDIR\${file}"
+        ${IfNot} ${Errors}
+            ${ExitDo}
+        ${EndIf}
+        IntOp $1 $1 - 1
+        StrCmp $1 0 failed
+        Sleep 100
+    ${Loop}
 !macroend
+
 Section "Uninstall"
     SetOutPath "$TEMP"
-    ClearErrors
-    Delete "$INSTDIR\${MAIN}"
+    Call un.ClosePrevious
     IfErrors failed
-    Delete "$INSTDIR\sniplite.com"
-    !insertmacro OCRFiles RemoveOCR
-    IfErrors failed
-    RMDir "$INSTDIR\ocr"
+    !insertmacro RemoveInstalled "${MAIN}"
+    !insertmacro RemoveInstalled "sniplite.com"
     ReadRegStr $0 HKCU "${RUN}" "sniplite"
     StrCmp $0 '"$INSTDIR\${MAIN}" --login' 0 +2
     DeleteRegValue HKCU "${RUN}" "sniplite"
+    ReadRegStr $0 HKCU "${RUN}" "sniplite-next"
+    StrCmp $0 '"$INSTDIR\${MAIN}" --login' 0 +2
+    DeleteRegValue HKCU "${RUN}" "sniplite-next"
     Call un.RemoveLinks
-    ClearErrors
-    Delete "$INSTDIR\${UNINST}"
-    IfErrors failed
+    !insertmacro RemoveInstalled "${UNINST}"
     DeleteRegKey HKCU "${ARP}"
     RMDir "$INSTDIR"
     Goto done

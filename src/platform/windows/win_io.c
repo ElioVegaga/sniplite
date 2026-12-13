@@ -112,6 +112,161 @@ bool win_clipboard_write_image(void *ctx, const uint32_t *px, int32_t w, int32_t
 }
 
 /* Write UTF-8 text onto the Windows clipboard as CF_UNICODETEXT. */
+/* One transient window for action feedback. Never take focus or consume
+ * a click, even while a capture or a recording is active. */
+static HWND notice;
+static POINT ocr_anchor;
+static HFONT notice_font, detail_font;
+static WCHAR notice_detail[512];
+static RECT notice_title, notice_body;
+static UINT notice_trim;
+
+static LRESULT CALLBACK notice_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TIMER || msg == WM_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        DeleteObject(notice_font);
+        DeleteObject(detail_font);
+        notice_font = detail_font = NULL;
+        SecureZeroMemory(notice_detail, sizeof(notice_detail));
+        notice = NULL;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT r;
+        GetClientRect(hwnd, &r);
+        SetDCBrushColor(dc, RGB(32,32,32));
+        FillRect(dc, &r, GetStockObject(DC_BRUSH));
+        SelectObject(dc, notice_font);
+        SetTextColor(dc, RGB(255,255,255));
+        SetBkMode(dc, TRANSPARENT);
+        wchar_t text[512];
+        int n = GetWindowTextW(hwnd, text, ARRAYSIZE(text));
+        UINT flags = DT_CENTER | DT_NOPREFIX | DT_SINGLELINE;
+        DrawTextW(dc, text, n, &notice_title, flags | DT_END_ELLIPSIS);
+        if (notice_detail[0]) {
+            SelectObject(dc, detail_font);
+            SetTextColor(dc, RGB(176,176,176));
+            DrawTextW(dc, notice_detail, -1, &notice_body, flags | notice_trim);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* Drain a previous notice only when present. A normal first frame
+ * must never incur a compositor round trip. */
+void win_notice_clear(void) {
+    if (!notice) return;
+    DestroyWindow(notice);
+    DwmFlush();
+}
+
+/* Keep the anchor for the single pending OCR request. A user may
+ * move the pointer to another display while the worker is running. */
+static POINT capture_anchor(void) {
+    snip_point_t p;
+    if (snip_core_selection_center(&p)) return (POINT){p.x, p.y};
+    POINT at = {0};
+    GetCursorPos(&at);
+    return at;
+}
+
+void win_notice_anchor(void) {
+    ocr_anchor = capture_anchor();
+}
+
+static HFONT notice_face(int height, int dpi) {
+    return CreateFontW(-MulDiv(height, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, win_ui_face());
+}
+
+static void show_notice(POINT pt, const WCHAR *text, const WCHAR *detail, bool corner, UINT duration_ms) {
+    if (notice) DestroyWindow(notice);
+    if (!text || !*text) return;
+    MONITORINFO mi = {.cbSize = sizeof(mi)};
+    if (!GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    WNDCLASSW cls = {.lpfnWndProc = notice_proc, .hInstance = GetModuleHandleW(NULL),
+                     .lpszClassName = L"sniplite.notice"};
+    RegisterClassW(&cls);
+    notice = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+        cls.lpszClassName, text, WS_POPUP, pt.x, pt.y, 1, 1, NULL, NULL, cls.hInstance, NULL);
+    if (!notice) return;
+    /* WS_EX_TRANSPARENT alone only changes paint order. Layered
+     * transparency also lets clicks reach other applications. */
+    if (!SetLayeredWindowAttributes(notice, 0, 235, LWA_ALPHA)) {
+        DestroyWindow(notice);
+        return;
+    }
+    if (win_record_state() > 0) SetWindowDisplayAffinity(notice, WDA_EXCLUDEFROMCAPTURE);
+    int dpi = GetDpiForWindow(notice);
+    int pad = MulDiv(16, dpi, 96);
+    notice_font = notice_face(13, dpi);
+    HDC dc = GetDC(notice);
+    HGDIOBJ old = SelectObject(dc, notice_font);
+    SIZE sz = {0}, body = {0};
+    GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
+    if (detail && *detail) {
+        lstrcpynW(notice_detail, detail, ARRAYSIZE(notice_detail));
+        for (WCHAR *p = notice_detail; *p; ++p) if (*p < L' ') *p = L' ';
+        detail_font = notice_face(11, dpi);
+        SelectObject(dc, detail_font);
+        GetTextExtentPoint32W(dc, notice_detail, lstrlenW(notice_detail), &body);
+        notice_trim = corner ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS;
+    }
+    SelectObject(dc, old);
+    ReleaseDC(notice, dc);
+    RECT r = mi.rcWork;
+    int limit = MulDiv(360, dpi, 96);
+    int w = min(min(max(sz.cx, body.cx), limit) + 2 * pad, r.right - r.left);
+    int gap = body.cy ? MulDiv(3, dpi, 96) : 0;
+    int h = sz.cy + body.cy + gap + pad;
+    notice_title = (RECT){pad / 2, pad / 2, w - pad / 2, h};
+    notice_body = notice_title;
+    notice_body.top += sz.cy + gap;
+    int x = corner ? r.right - w - pad : pt.x - w / 2;
+    int y = corner ? r.bottom - h - pad : pt.y - h / 2;
+    SetWindowRgn(notice, CreateRoundRectRgn(0, 0, w + 1, h + 1, pad, pad), FALSE);
+    SetWindowPos(notice, HWND_TOPMOST, max(r.left, min(x, r.right-w)), max(r.top, min(y, r.bottom-h)),
+                 w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (duration_ms && !SetTimer(notice, 1, duration_ms, NULL)) DestroyWindow(notice);
+}
+
+void win_notice(const WCHAR *text, UINT duration_ms) {
+    show_notice(ocr_anchor, text, NULL, false, duration_ms);
+}
+
+void win_notice_saved(const char *title, const WCHAR *path, const RECT *monitor) {
+    POINT at = monitor ? (POINT){monitor->left, monitor->top} : capture_anchor();
+    win_label_t text;
+    show_notice(at, win_label(text, title), path, true, monitor ? 3000 : path ? 2000 : 4000);
+}
+
+/* Take the short preview before ownership of the movable block
+ * passes to the clipboard. Do not put private text in the window title. */
+static bool publish_text(HWND hwnd, HGLOBAL mem, const WCHAR *buf, const POINT *at) {
+    WCHAR preview[ARRAYSIZE(notice_detail)];
+    bool ready = buf != NULL;
+    if (at && ready) lstrcpynW(preview, buf, ARRAYSIZE(preview));
+    if (ready) GlobalUnlock(mem);
+    bool ok = false;
+    if (ready && OpenClipboard(hwnd)) {
+        ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem);
+        CloseClipboard();
+    }
+    if (!ok && mem) GlobalFree(mem);
+    if (at) {
+        win_label_t title;
+        show_notice(*at, win_label(title, ok ? "Copied" : "Copy failed"),
+                    ok ? preview : NULL, false, ok ? 1500 : 3000);
+    }
+    return ok;
+}
+
 bool win_clipboard_write_text(void *ctx, const char *text_utf8, size_t len) {
     win_context_t *win = (win_context_t *)ctx;
     if (text_utf8 == NULL || len == 0) return false;
@@ -128,20 +283,8 @@ bool win_clipboard_write_text(void *ctx, const char *text_utf8, size_t len) {
     }
     MultiByteToWideChar(CP_UTF8, 0, text_utf8, (int)len, buf, wlen);
     buf[wlen] = L'\0';
-    GlobalUnlock(mem);
-
-    if (!OpenClipboard(win ? win->daemon_hwnd : GetActiveWindow())) {
-        GlobalFree(mem);
-        return false;
-    }
-    EmptyClipboard();
-    if (SetClipboardData(CF_UNICODETEXT, mem) == NULL) {
-        GlobalFree(mem);
-        CloseClipboard();
-        return false;
-    }
-    CloseClipboard();
-    return true;
+    return publish_text(win ? win->daemon_hwnd : GetActiveWindow(), mem, buf,
+                        win && win->ocr_delivering ? &ocr_anchor : NULL);
 }
 
 /* Encode BGRA pixels to PNG or JPEG via lazily loaded Windows Imaging Component. */
@@ -264,7 +407,7 @@ void win_remember_app(void) {
     g_app_prefix[count] = 0;
 }
 
-static bool capture_stem(wchar_t *out) {
+bool win_capture_stem(wchar_t *out) {
     SYSTEMTIME t;
     GetLocalTime(&t);
     uint16_t date[] = {t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond};
@@ -275,7 +418,7 @@ static bool capture_stem(wchar_t *out) {
     return MultiByteToWideChar(CP_UTF8, 0, stem, -1, out + n, MAX_PATH - n) > 1;
 }
 
-static int capture_folder(wchar_t *path, const char *folder) {
+int win_capture_folder(wchar_t *path, const char *folder) {
     int n = MultiByteToWideChar(CP_UTF8, 0, folder, -1, path, MAX_PATH - 1) - 1;
     if (n <= 0) return 0;
     if (path[n - 1] != L'\\' && path[n - 1] != L'/') path[n++] = L'\\';
@@ -286,9 +429,9 @@ static int capture_folder(wchar_t *path, const char *folder) {
 /* Reserve a fresh file with CREATE_NEW so rapid captures cannot overwrite one another. */
 static bool reserve_capture_name(wchar_t *path, snip_image_format_t format, HANDLE *reserved) {
     wchar_t name[MAX_PATH];
-    if (!capture_stem(name)) return false;
+    if (!win_capture_stem(name)) return false;
     const wchar_t *ext = format == SNIP_FORMAT_JPEG ? L"jpg" : format == SNIP_FORMAT_BMP ? L"bmp" : L"png";
-    int n = capture_folder(path, snip_core_output_dir(false));
+    int n = win_capture_folder(path, snip_core_output_dir(false));
     if (!n || n + lstrlenW(name) + 12 >= MAX_PATH) return false;
     for (int i = 0; i < 1000; i++) {
         lstrcpyW(path + n, name);
@@ -319,14 +462,20 @@ bool win_image_save_file(void *ctx,
     if (!path_utf8 || !px || w <= 0 || h <= 0 || stride < w) return false;
     wchar_t wpath[MAX_PATH];
     if (!*path_utf8) {
-        if (!reserve_capture_name(wpath, format, NULL)) return false;
+        if (!reserve_capture_name(wpath, format, NULL)) {
+            win_notice_saved("Save failed", NULL, NULL);
+            return false;
+        }
     } else if (!MultiByteToWideChar(CP_UTF8, 0, path_utf8, -1, wpath, MAX_PATH)) {
         return false;
     }
 
     bool ok = format == SNIP_FORMAT_BMP ? save_bmp_direct(wpath, px, w, h, stride) :
         save_via_wic(wpath, format == SNIP_FORMAT_JPEG ? &kFmtJpeg : &kFmtPng, px, w, h, stride);
-    if (!ok && !*path_utf8) DeleteFileW(wpath);
+    if (!*path_utf8) {
+        if (!ok) DeleteFileW(wpath);
+        win_notice_saved(ok ? "Saved" : "Save failed", wpath, NULL);
+    }
     return ok;
 }
 
@@ -335,14 +484,14 @@ static bool choose_image_path(wchar_t *path_buf, const char *default_name_utf8, 
     wchar_t name[MAX_PATH];
     if (default_name_utf8 && *default_name_utf8) {
         if (!MultiByteToWideChar(CP_UTF8, 0, default_name_utf8, -1, name, MAX_PATH - 4)) return false;
-    } else if (!capture_stem(name)) {
+    } else if (!win_capture_stem(name)) {
         lstrcpyW(name, L"sniplite");
     }
     /* The shell can prefer a recent folder to lpstrInitialDir. Pass the full name. */
     int n = 0;
     const char *folders[] = {snip_core_last_dir(), snip_core_output_dir(false)};
     for (int i = 0; i < 2; i++) {
-        n = capture_folder(path_buf, folders[i]);
+        n = win_capture_folder(path_buf, folders[i]);
         if (n && n + lstrlenW(name) + 4 < MAX_PATH && GetFileAttributesW(path_buf) != INVALID_FILE_ATTRIBUTES) break;
         n = 0;
     }
@@ -450,6 +599,7 @@ bool win_hdr_output(void *ctx, const uint8_t *png, size_t length, int32_t mode,
         }
         if (ready && save_hdr_png(path, file, png, length)) {
             if (mode == 1) remember_directory(path);
+            else win_notice_saved("Saved", path, NULL);
             return true;
         }
         message = "Could not save the HDR image.";
@@ -1208,13 +1358,14 @@ void win_pin_toggle_all(void *ctx) {
 
 /* A capture owns one non-activating panel. Pin and scroll results instead get
  * independent windows and never dismiss a newer capture. */
-enum { OCR_EDIT = 1000, OCR_COPY, OCR_CLOSE, OCR_TABLE, OCR_MD };
+enum { OCR_EDIT = 1000, OCR_COPY, OCR_TABLE, OCR_MD };
 
 typedef struct {
     HWND hwnd, owner, edit;
     HFONT font;
     UINT dpi;
     bool dark, table, markdown;
+    POINT anchor;
     size_t len;
     char text[];
 } ocr_view_t;
@@ -1245,18 +1396,12 @@ static void ocr_copy(ocr_view_t *v) {
     if (n <= 0) return;
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(wchar_t));
     wchar_t *text = mem ? GlobalLock(mem) : NULL;
-    int read = text ? GetWindowTextW(v->edit, text, n + 1) : 0;
-    if (text) GlobalUnlock(mem);
-    bool ok = false;
-    if (read > 0 && OpenClipboard(v->hwnd)) {
-        ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem);
-        CloseClipboard();
+    if (text && !GetWindowTextW(v->edit, text, n + 1)) {
+        GlobalUnlock(mem);
+        text = NULL;
     }
-    if (ok) ocr_close(v, true);
-    else {
-        if (mem) GlobalFree(mem);
-        MessageBeep(MB_ICONWARNING);
-    }
+    if (publish_text(v->hwnd, mem, text, &v->anchor)) ocr_close(v, true);
+    else MessageBeep(MB_ICONWARNING);
 }
 
 /* Set tab stops at actual cell widths, in the dialog units used by EDIT. */
@@ -1290,7 +1435,6 @@ static int ocr_tabs(ocr_view_t *v, const wchar_t *text) {
 }
 
 static void ocr_layout(ocr_view_t *v) {
-    if (!v->len) return;
     RECT r;
     GetClientRect(v->hwnd, &r);
     int gap = ocr_px(v, 8), bar = ocr_px(v, 44), bh = ocr_px(v, 26);
@@ -1304,7 +1448,6 @@ static void ocr_layout(ocr_view_t *v) {
         x -= gap + width[i];
         MoveWindow(button, x, y, width[i], bh, TRUE);
     }
-    MoveWindow(GetDlgItem(v->hwnd, OCR_CLOSE), gap, y, max(1, min(ocr_px(v, 40), x - 2 * gap)), bh, TRUE);
     if (v->edit) MoveWindow(v->edit, gap, gap, max(1, r.right - gap - 1), max(1, r.bottom - bar - gap), TRUE);
 }
 
@@ -1327,7 +1470,7 @@ static int ocr_edit(ocr_view_t *v, bool table, bool markdown) {
     wchar_t *text = malloc((len * 2 + 1) * sizeof(wchar_t));
     int count = text ? MultiByteToWideChar(CP_UTF8, 0, src, (int)len, text, (int)len) : 0;
     free(md);
-    if (!count) {
+    if (!text || (!count && len)) {
         free(text);
         return -1;
     }
@@ -1454,7 +1597,7 @@ static LRESULT CALLBACK ocr_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             DRAWITEMSTRUCT *d = (DRAWITEMSTRUCT *)lp;
             bool on = (d->CtlID == OCR_TABLE && v->table) || (d->CtlID == OCR_MD && v->markdown);
             bool pressed = (d->itemState & ODS_SELECTED) != 0;
-            bool copy = d->CtlID == OCR_COPY;
+            bool copy = d->CtlID == OCR_COPY && !(d->itemState & ODS_DISABLED);
             HDC dc = d->hDC;
             RECT r = d->rcItem;
             int saved = SaveDC(dc);
@@ -1483,17 +1626,18 @@ static LRESULT CALLBACK ocr_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             GetClientRect(hwnd, &r);
             SetDCBrushColor(dc, bg);
             FillRect(dc, &r, GetStockObject(DC_BRUSH));
-            if (v->len) {
-                r.top = r.bottom - ocr_px(v, 44);
-                SetDCBrushColor(dc, bar);
-                FillRect(dc, &r, GetStockObject(DC_BRUSH));
-            } else {
+            r.top = r.bottom - ocr_px(v, 44);
+            SetDCBrushColor(dc, bar);
+            FillRect(dc, &r, GetStockObject(DC_BRUSH));
+            if (!v->len) {
                 HGDIOBJ old = SelectObject(dc, v->font);
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, ink);
+                r.left += ocr_px(v, 10);
+                r.right -= ocr_px(v, 100);
                 win_label_t text;
-                const wchar_t *hint = win_label(text, "No text found. Check the area or language pack.");
-                DrawTextW(dc, hint, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                DrawTextW(dc, win_label(text, "No text was recognized."), -1, &r,
+                          DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
                 SelectObject(dc, old);
             }
             EndPaint(hwnd, &ps);
@@ -1530,19 +1674,18 @@ static LRESULT CALLBACK ocr_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         case WM_COMMAND:
+            if (LOWORD(wp) == OCR_EDIT && HIWORD(wp) == EN_CHANGE) {
+                EnableWindow(GetDlgItem(hwnd, OCR_COPY), GetWindowTextLengthW((HWND)lp) != 0);
+                return 0;
+            }
             if (HIWORD(wp) != BN_CLICKED) break;
             switch (LOWORD(wp)) {
                 case OCR_COPY: ocr_copy(v); return 0;
-                case OCR_CLOSE: ocr_close(v, false); return 0;
                 case OCR_TABLE: ocr_edit(v, !v->table, false); return 0;
                 case OCR_MD: ocr_edit(v, true, !v->markdown); return 0;
             }
             break;
         case WM_CLOSE: ocr_close(v, false); return 0;
-        case WM_TIMER:
-        case WM_LBUTTONUP:
-            if (!v->len) ocr_close(v, false);
-            return 0;
         case WM_NCDESTROY:
             if (capture_ocr == hwnd) capture_ocr = NULL;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1601,6 +1744,7 @@ static void ocr_open(win_context_t *win, win_display_slot_t *slot, snip_rect_t r
     }
     v->hwnd = hwnd;
     v->owner = owner;
+    v->anchor = ocr_anchor;
     v->dark = snip_core_is_dark_theme();
     v->len = len;
     memcpy(v->text, text, len);
@@ -1610,10 +1754,10 @@ static void ocr_open(win_context_t *win, win_display_slot_t *slot, snip_rect_t r
     DwmSetWindowAttribute(hwnd, 33, &round, sizeof(round));
     DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
     int gap = ocr_px(v, 8), least = ocr_px(v, 340), width = least;
-    if (len) {
+    {
         bool table = memchr(text, '\t', len) != NULL;
-        const char *labels[] = {"Copy", "Esc", "Table", "Markdown"};
-        for (int i = 0; i < (table ? 4 : 2); i++) {
+        const char *labels[] = {"Copy", "Table", "Markdown"};
+        for (int i = 0; i < (table ? 3 : 1); i++) {
             HWND button = CreateWindowExW(0, L"BUTTON", win_label(label, labels[i]), WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 1, 1, hwnd, (HMENU)(INT_PTR)(OCR_COPY + i), win->instance, NULL);
             if (!button) {
@@ -1627,13 +1771,12 @@ static void ocr_open(win_context_t *win, win_display_slot_t *slot, snip_rect_t r
             return;
         }
         width = max(least, min(ocr_px(v, 680), columns + ocr_px(v, 40)));
-    } else {
-        SetTimer(hwnd, 1, 2600, NULL);
+        if (!len) EnableWindow(GetDlgItem(hwnd, OCR_COPY), FALSE);
     }
     if (owner) {
         RECT box = {region.left, region.top, region.right, region.bottom};
         OffsetRect(&box, slot->monitor_rect.left, slot->monitor_rect.top);
-        int height = len ? max(ocr_px(v, 220), box.bottom - box.top) : ocr_px(v, 44);
+        int height = max(ocr_px(v, 220), box.bottom - box.top);
         RECT pos = ocr_position(slot, box, width, height, gap, least, ocr_px(v, 220));
         capture_ocr = hwnd;
         SetWindowPos(hwnd, HWND_TOPMOST, pos.left, pos.top, pos.right - pos.left, pos.bottom - pos.top,
@@ -1648,7 +1791,7 @@ void win_ocr_panel(void *ctx, int32_t display, snip_rect_t region, const char *t
     if (capture_ocr) DestroyWindow(capture_ocr);
     win_context_t *win = ctx;
     if (!text || !win || display < 0 || display >= win->display_count || !win->slots[display].overlay_hwnd) return;
-    ocr_open(win, &win->slots[display], region, text, len);
+    if (len || win->ocr_delivering) ocr_open(win, &win->slots[display], region, text, len);
 }
 
 void win_ocr_show_result(void *ctx, const char *text, size_t len) {
@@ -1960,6 +2103,7 @@ fail:
 typedef struct {
     win_context_t *win;
     HBITMAP dib;
+    HDC surface;
     uint32_t *pixels;
     int32_t w;
     int32_t h;
@@ -2032,6 +2176,10 @@ static void win_prefs_handle_action(uint32_t act) {
         case 12:
             win_update_start(g_prefs.win, act == 12);
             break;
+        case 14:
+        case 15:
+            win_ocr_manage(g_prefs.win, act == 14);
+            break;
         case 13:
             ShellExecuteW(NULL, L"open", L"https://github.com/MrTangLuyao/sniplite/releases/latest", NULL, NULL, SW_SHOWNORMAL);
             break;
@@ -2050,6 +2198,8 @@ static void win_prefs_render(HWND hwnd, HDC target_dc, bool pulse) {
 
     if (w != g_prefs.w || h != g_prefs.h || g_prefs.dib == NULL) {
         pulse = false;
+        if (g_prefs.surface) DeleteDC(g_prefs.surface);
+        g_prefs.surface = CreateCompatibleDC(target_dc);
         if (g_prefs.dib != NULL) DeleteObject(g_prefs.dib);
         BITMAPINFO bmi;
         memset(&bmi, 0, sizeof(bmi));
@@ -2060,10 +2210,11 @@ static void win_prefs_render(HWND hwnd, HDC target_dc, bool pulse) {
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         g_prefs.dib = CreateDIBSection(target_dc, &bmi, DIB_RGB_COLORS, (void **)&g_prefs.pixels, NULL, 0);
+        if (g_prefs.dib && g_prefs.surface) SelectObject(g_prefs.surface, g_prefs.dib);
         g_prefs.w = w;
         g_prefs.h = h;
     }
-    if (g_prefs.dib == NULL || g_prefs.pixels == NULL) return;
+    if (!g_prefs.surface || !g_prefs.dib || !g_prefs.pixels) return;
 
     static int previous_theme = -1;
     BOOL use_dark = snip_core_is_dark_theme() ? TRUE : FALSE;
@@ -2077,18 +2228,14 @@ static void win_prefs_render(HWND hwnd, HDC target_dc, bool pulse) {
     snip_rect_t dirty = { 0, 0, w, h };
     bool animating = snip_core_prefs_render(g_prefs.pixels, w, h, scale, win_prefs_now_ms(), pulse ? &dirty : NULL);
 
-    HDC mem_dc = CreateCompatibleDC(target_dc);
-    HGDIOBJ old = SelectObject(mem_dc, g_prefs.dib);
     BitBlt(target_dc, dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top,
-           mem_dc, dirty.left, dirty.top, SRCCOPY);
-    SelectObject(mem_dc, old);
-    DeleteDC(mem_dc);
+           g_prefs.surface, dirty.left, dirty.top, SRCCOPY);
 
-    /* Keep 60fps timer active ONLY while the 320ms ink ripple is playing (0% idle CPU). */
+    /* A 16ms interval can span two 15.6ms Windows timer ticks. The QPC
+     * timestamp determines progress. Never change the system timer period. */
     if (animating) {
         if (!g_prefs.timer_running) {
-            SetTimer(hwnd, PREFS_RIPPLE_TIMER_ID, 16, NULL);
-            g_prefs.timer_running = true;
+            g_prefs.timer_running = SetTimer(hwnd, PREFS_RIPPLE_TIMER_ID, USER_TIMER_MINIMUM, NULL) != 0;
         }
     } else if (g_prefs.timer_running) {
         KillTimer(hwnd, PREFS_RIPPLE_TIMER_ID);
@@ -2111,6 +2258,24 @@ static void prefs_cursor(int x, int y) {
         default: break;
     }
     SetCursor(LoadCursorW(NULL, id));
+}
+
+/* Use the monitor work area, not the desktop bounds. The default
+ * cascaded origin can put the last controls behind the taskbar. */
+static void fit_preferences(HWND hwnd, const RECT *suggested, UINT dpi) {
+    RECT current;
+    if (!suggested && !GetWindowRect(hwnd, &current)) return;
+    const RECT *at = suggested ? suggested : &current;
+    MONITORINFO info = {.cbSize = sizeof(info)};
+    if (!GetMonitorInfoW(MonitorFromRect(at, MONITOR_DEFAULTTONEAREST), &info)) return;
+    RECT work = info.rcWork;
+    RECT r = {0, 0, MulDiv(714, dpi, 96), MulDiv(575, dpi, 96)};
+    AdjustWindowRectExForDpi(&r, WS_CAPTION | WS_SYSMENU, FALSE, 0, dpi);
+    int w = min(r.right - r.left, work.right - work.left);
+    int h = min(r.bottom - r.top, work.bottom - work.top);
+    int x = max(work.left, min(at->left, work.right - w));
+    int y = max(work.top, min(at->top, work.bottom - h));
+    SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 /* Window procedure routing input & ripple animation frames to shared Zig PrefsUi. */
@@ -2142,12 +2307,11 @@ static LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
                 return 0;
             }
             break;
-        case WM_DPICHANGED: {
-            const RECT *r = (const RECT *)lparam;
-            SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        case WM_DPICHANGED:
+            fit_preferences(hwnd, (const RECT *)lparam, HIWORD(wparam));
             return 0;
-        }
         case WM_SETTINGCHANGE:
+            if (wparam == SPI_SETWORKAREA) fit_preferences(hwnd, NULL, GetDpiForWindow(hwnd));
             win_refresh_appearance();
             SetWindowTextW(hwnd, prefs_title());
             InvalidateRect(hwnd, NULL, FALSE);
@@ -2229,6 +2393,8 @@ static LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARA
             snip_core_prefs_blur();
             win_apply_preferences();
             ShowWindow(hwnd, SW_HIDE);
+            if (g_prefs.surface) DeleteDC(g_prefs.surface);
+            g_prefs.surface = NULL;
             if (g_prefs.dib) DeleteObject(g_prefs.dib);
             g_prefs.dib = NULL;
             g_prefs.pixels = NULL;
@@ -2246,6 +2412,7 @@ void win_settings_show(void *ctx, const snip_pref_schema_t *schema) {
     assert(ctx != NULL);
     win_context_t *win = (win_context_t *)ctx;
     g_prefs.win = win;
+    win_ocr_refresh(win);
     win_refresh_appearance();
 
     if (win->prefs_hwnd != NULL) {
@@ -2270,17 +2437,12 @@ void win_settings_show(void *ctx, const snip_pref_schema_t *schema) {
         registered = true;
     }
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    UINT dpi = GetDpiForSystem();
-    RECT r = {0, 0, MulDiv(714, dpi, 96), MulDiv(575, dpi, 96)};
-    AdjustWindowRectExForDpi(&r, style, FALSE, 0, dpi);
-    HWND hwnd = CreateWindowExW(
-        0, cls, prefs_title(),
-        style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top,
-        NULL, NULL, win->instance, NULL);
+    HWND hwnd = CreateWindowExW(0, cls, prefs_title(), WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, NULL, NULL, win->instance, NULL);
     if (hwnd == NULL) return;
 
     win->prefs_hwnd = hwnd;
+    fit_preferences(hwnd, NULL, GetDpiForWindow(hwnd));
     ShowWindow(hwnd, SW_SHOW);
     InvalidateRect(hwnd, NULL, FALSE);
 }

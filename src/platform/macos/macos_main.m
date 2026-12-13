@@ -556,6 +556,7 @@ static NSString *menu_label(NSString *title, uint32_t slot) {
     item.button.toolTip = @"sniplite";
 
     macos_refresh_appearance();
+    macos_ocr_refresh();
     if (@available(macOS 15.0, *)) snip_core_prefs_set_click_support(true);
     else snip_core_prefs_set_click_support(false);
     NSString *pictures = [NSSearchPathForDirectoriesInDomains(NSPicturesDirectory, NSUserDomainMask, YES) firstObject];

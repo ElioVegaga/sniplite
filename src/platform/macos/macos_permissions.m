@@ -158,8 +158,8 @@ static NSRect guide_frame(NSRect box, NSSize size) {
     }
     label(self, NSMakeRect(0, 300, width, 48),
           macos_label("Follow the floating guide in System Settings. If the app is already listed, turn on its switch. If a previous build is listed, remove it and add this copy."), 12, NO);
-    button(self, NSMakeRect(-6, 359, 184, 32), macos_label("Show in Finder"), self, @selector(reveal:));
-    restart = button(self, NSMakeRect(width - 188, 359, 192, 32), macos_label("Restart to recheck"), self, @selector(relaunch:));
+    button(self, NSMakeRect(0, 359, 184, 32), macos_label("Show in Finder"), self, @selector(reveal:));
+    restart = button(self, NSMakeRect(width - 192, 359, 192, 32), macos_label("Restart to recheck"), self, @selector(relaunch:));
     restart.hidden = YES;
     [self refresh];
     return self;
