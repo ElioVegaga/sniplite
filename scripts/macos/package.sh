@@ -10,7 +10,7 @@ set -euo pipefail
 BIN="${1:?missing executable}"
 ICON="${2:?missing app icon}"
 OUT="${3:?missing output directory}"
-LIMIT="${4:?missing size limit}"
+BUDGET="${4:?missing size target}"
 # Cloud-backed directories can add Finder metadata while codesign is running.
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -93,9 +93,8 @@ codesign --force --options runtime --entitlements "$stage/audio.plist" --sign "$
 codesign --verify --strict "$APP"
 codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -Fq '<key>com.apple.security.device.audio-input</key>'
 size=$(stat -f %z "$APP/Contents/MacOS/sniplite")
-if (( size > LIMIT )); then
-    echo "Signed executable exceeds size limit ($size > $LIMIT bytes)" >&2
-    exit 1
+if (( size > BUDGET )); then
+    echo "warning: signed executable exceeds the size target ($size > $BUDGET bytes)" >&2
 fi
 mkdir -p "$OUT"
 rm -rf "$DEST"

@@ -122,11 +122,14 @@ const max_byte: Words = @splat(255);
 
 inline fn div_255_words(v: Words) Words {
     const x = v + @as(Words, @splat(128));
-    return (x + (x >> @splat(8))) >> @splat(8);
+    // Exact rounded division by 255 for every product through 255 * 255.
+    const wide: @Vector(8, u32) = x;
+    return @intCast((wide * @as(@Vector(8, u32), @splat(257))) >> @splat(16));
 }
 
-inline fn multiply_channels(d: Words, src: Words, a: Words) Words {
-    return div_255_words(div_255_words(d * src) * a + d * (max_byte - a));
+inline fn multiply_channels(d: Words, loss: Words, a: Words) Words {
+    // 255 is odd, so rounding a complement never changes a tie.
+    return d - div_255_words(div_255_words(d * loss) * a);
 }
 
 // Multiply-blend a highlighter stroke over dst using an 8-bit coverage mask.
@@ -140,16 +143,36 @@ pub fn blend_multiply_mask_span(
 ) void {
     if (count == 0 or global_alpha == 0) return;
 
-    const src_b: u32 = color_rgb & 0xFF;
-    const src_g: u32 = (color_rgb >> 8) & 0xFF;
-    const src_r: u32 = (color_rgb >> 16) & 0xFF;
+    const full = count & ~@as(usize, 3);
+    if (full != 0) multiply_quads(dst, coverage, full, color_rgb, global_alpha, background);
+    if (full < count) {
+        // Route the final 1..3 pixels through the same four-pixel math.
+        const n = count - full;
+        var pixels: [4]u32 = @splat(0);
+        var back: [4]u32 = @splat(0);
+        var mask: [4]u8 = @splat(0);
+        @memcpy(pixels[0..n], dst[full..count]);
+        @memcpy(mask[0..n], coverage[full..count]);
+        if (background) |bg| @memcpy(back[0..n], bg[full..count]);
+        multiply_quads(&pixels, &mask, 4, color_rgb, global_alpha, if (background == null) null else &back);
+        @memcpy(dst[full..count], pixels[0..n]);
+    }
+}
 
-    const color: Words = @bitCast(@as(@Vector(4, u32), @splat(color_to_bgra(color_rgb, 255))));
-    const src_br = color & max_byte;
-    const src_ga = color >> @splat(8);
+fn multiply_quads(
+    dst: [*]u32,
+    coverage: [*]const u8,
+    count: usize,
+    color_rgb: u32,
+    global_alpha: u8,
+    background: ?[*]const u32,
+) void {
+    const loss: Words = @bitCast(@as(@Vector(4, u32), @splat(~color_to_bgra(color_rgb, 255))));
+    const loss_br = loss & max_byte;
+    const loss_ga = loss >> @splat(8);
     const full_alpha: Words = @bitCast(@as(@Vector(4, u32), @splat(0xff000000)));
     var i: usize = 0;
-    while (i + 4 <= count) : (i += 4) {
+    while (i < count) : (i += 4) {
         const mask: @Vector(4, u8) = coverage[i..][0..4].*;
         if (@as(u32, @bitCast(mask)) == 0) continue;
         const bytes = @shuffle(u8, mask, undefined, @Vector(8, i32){ 0, 0, 1, 1, 2, 2, 3, 3 });
@@ -165,43 +188,8 @@ pub fn blend_multiply_mask_span(
             br = @min(max_byte, br + div_255_words((back.* & max_byte) * missing));
             ga = @min(max_byte, ga + div_255_words(((back.* | full_alpha) >> @splat(8)) * missing));
         }
-        const out = multiply_channels(br, src_br, a) | (multiply_channels(ga, src_ga, a) << @splat(8));
+        const out = multiply_channels(br, loss_br, a) | (multiply_channels(ga, loss_ga, a) << @splat(8));
         row.* = @select(u16, a == @as(Words, @splat(0)), original, out);
-    }
-    while (i < count) {
-        const cov: u32 = coverage[i];
-        if (cov != 0) {
-            const eff_a = div_255(cov * @as(u32, global_alpha));
-            if (eff_a != 0) {
-                const inv_a = 255 - eff_a;
-                // Multiply needs the actual backdrop. Resolve only covered
-                // pixels of a transparent preview, preserving prior strokes.
-                var d = dst[i];
-                if (background) |bg| {
-                    const missing = 255 - (d >> 24);
-                    if (missing != 0) {
-                        const c = bg[i];
-                        const b = @min(255, (d & 255) + div_255((c & 255) * missing));
-                        const g = @min(255, ((d >> 8) & 255) + div_255(((c >> 8) & 255) * missing));
-                        const r = @min(255, ((d >> 16) & 255) + div_255(((c >> 16) & 255) * missing));
-                        d = 0xff000000 | (@as(u32, r) << 16) | (@as(u32, g) << 8) | b;
-                    }
-                }
-                const db = d & 0xFF;
-                const dg = (d >> 8) & 0xFF;
-                const dr = (d >> 16) & 0xFF;
-
-                const mb = div_255(db * src_b);
-                const mg = div_255(dg * src_g);
-                const mr = div_255(dr * src_r);
-
-                const ob = div_255(mb * eff_a + db * inv_a);
-                const og = div_255(mg * eff_a + dg * inv_a);
-                const or_ = div_255(mr * eff_a + dr * inv_a);
-                dst[i] = (d & 0xFF000000) | (or_ << 16) | (og << 8) | ob;
-            }
-        }
-        i += 1;
     }
 }
 

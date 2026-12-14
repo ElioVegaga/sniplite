@@ -335,13 +335,16 @@ pub const OverlaySession = struct {
                     .can_front = movable and idx + 1 < self.annotations.items.items.len,
                     .can_back = movable and idx > 0,
                     .size_index = a.size_index,
-                    .color_index = self.color_index,
+                    .picked_color = a.color_rgb,
+                    // A custom swatch may have changed since this layer was drawn.
+                    .color_index = if (self.cfg.palette[self.color_index] == a.color_rgb) self.color_index else types.PALETTE_SIZE,
                     .fill_style = a.fill_style,
                     .line_style = a.line_style,
                     .uniform_arrow = a.uniform_arrow,
                     .random_mosaic = a.mosaic_seed != 0,
                     .marker_alpha = a.alpha,
                     .text_style = a.text_style,
+                    .family = a.family,
                     .caption_frame = a.caption_frame,
                     .caption_tail = a.caption_tail,
                     .has_picked = true,
@@ -364,6 +367,7 @@ pub const OverlaySession = struct {
             .random_mosaic = self.random_mosaic,
             .marker_alpha = self.marker_alpha,
             .text_style = self.text_style,
+            .family = self.family,
             .caption_frame = if (self.active_tool == .number) self.caption_frame else self.text_background,
             .caption_tail = self.caption_tail,
             .has_picked = false,
@@ -1772,21 +1776,21 @@ pub const OverlaySession = struct {
             }
             return .arrow;
         }
-        if (self.bar_grab != null) return if (self.alt_drag) .hand else .move;
+        if (self.bar_grab != null) return .move;
         if (self.sliding or self.pressed != .none or self.popup.count > 0) return .arrow;
         switch (self.phase) {
-            .moving_select => return if (self.alt_drag) .hand else .move,
+            .moving_select => return .move,
             .grabbing_endpoint => return .arrow,
-            .moving_anno => return if (self.alt_drag) .hand else if (self.resize_anno == .none) .move else resize_cursor(self.resize_anno, 0),
+            .moving_anno => return if (self.resize_anno == .none) .move else resize_cursor(self.resize_anno, 0),
             .resizing_select => return resize_cursor(self.active_handle, self.rotation.radians),
             .rotating => return .rotate,
             .drawing_anno => return if (self.active_tool == .marker) .marker else .cross,
             .editing => {},
             else => return .cross,
         }
-        if (self.over_bar(p)) return if (self.alt_held) .hand else if (self.tb_layout.background(p.x, p.y)) .move else .arrow;
+        if (self.over_bar(p)) return if (self.alt_held or self.tb_layout.background(p.x, p.y)) .move else .arrow;
         return switch (self.canvas_target(p)) {
-            .move, .item => if (self.alt_held) .hand else .move,
+            .move, .item => .move,
             .endpoint => .arrow,
             .box => |h| resize_cursor(h, 0),
             .resize => |h| resize_cursor(h, self.rotation.radians),
@@ -1812,6 +1816,17 @@ pub const OverlaySession = struct {
         return @max(1, @as(i32, @intFromFloat(@round(stroke.effective_stroke_px(scale)))));
     }
 
+    // A native color dialog can close or replace the active editing session.
+    fn choose_ink(self: *OverlaySession, initial: u32) ?u32 {
+        const choose = self.platform.choose_color orelse return null;
+        const picked = self.picked_anno;
+        const session = self.stream.session;
+        var color = initial;
+        if (!choose(self.platform.context, &color) or self.phase != .editing or
+            picked != self.picked_anno or session != self.stream.session) return null;
+        return color;
+    }
+
     // Handle pointer button press.
     fn handle_pointer_down(self: *OverlaySession, event: *const types.PointerEvent) void {
         self.set_hover(.{}, false);
@@ -1824,14 +1839,15 @@ pub const OverlaySession = struct {
             }
             if (self.phase == .editing and !self.sampling_color) {
                 if (self.tb_layout.hit_prop_action(event.x, event.y) == .text_outline) {
-                    const choose = self.platform.choose_color orelse return;
-                    const picked = self.picked_anno;
-                    var color = if (picked) |i| self.annotations.items.items[i].stroke_color_rgb else self.cfg.text_outline_color;
-                    if (!choose(self.platform.context, &color) or self.phase != .editing or picked != self.picked_anno) return;
-                    if (picked) |idx| {
-                        const a = self.edit_layer(idx) orelse return;
-                        a.stroke_color_rgb = color;
-                        a.text_style |= annotation.TEXT_OUTLINE;
+                    const initial = if (self.picked_anno) |i| self.annotations.items.items[i].stroke_color_rgb else self.cfg.text_outline_color;
+                    const color = self.choose_ink(initial) orelse return;
+                    if (self.picked_anno) |idx| {
+                        const old = &self.annotations.items.items[idx];
+                        if (old.stroke_color_rgb != color or old.text_style & annotation.TEXT_OUTLINE == 0) {
+                            const a = self.edit_layer(idx) orelse return;
+                            a.stroke_color_rgb = color;
+                            a.text_style |= annotation.TEXT_OUTLINE;
+                        }
                     }
                     self.cfg.text_outline_color = color;
                     self.text_style = self.current_prop_state().text_style | annotation.TEXT_OUTLINE;
@@ -1840,13 +1856,8 @@ pub const OverlaySession = struct {
                     return;
                 }
                 if (self.tb_layout.hit_color(event.x, event.y)) |slot| {
-                    var rgb = self.cfg.palette[slot];
-                    if (self.platform.choose_color) |choose| {
-                        if (choose(self.platform.context, &rgb) and self.phase == .editing) {
-                            self.cfg.palette[slot] = rgb;
-                            self.apply_color_swatch(slot);
-                        }
-                    }
+                    self.cfg.palette[slot] = self.choose_ink(self.cfg.palette[slot]) orelse return;
+                    self.apply_color_swatch(slot);
                     return;
                 }
             }
@@ -2103,6 +2114,7 @@ pub const OverlaySession = struct {
                 if (a.tool == .number and a.number_box(scale).inflate(2).contains(self.cursor.x, self.cursor.y)) {
                     self.picked_anno = idx;
                     self.typing_text = false;
+                    self.match_swatch(a.color_rgb);
                     self.number_editor = .{ .original = a.number_value };
                     self.dirty_canvas = true;
                     self.dirty_toolbar = true;
@@ -2239,12 +2251,14 @@ pub const OverlaySession = struct {
     fn choose_popup(self: *OverlaySession, row: u16) void {
         if (self.popup.families.len != 0) {
             if (row == self.popup.selected) return;
-            self.family = if (row == 0) null else self.popup.families[row].ptr;
+            const family = if (row == 0) null else self.popup.families[row].ptr;
             if (self.picked_anno) |idx| {
                 const a = self.edit_layer(idx) orelse return;
-                a.family = self.family;
+                a.family = family;
                 self.measure_text(a);
             }
+            self.family = family;
+            self.dirty_toolbar = true;
             return;
         }
         const index: u8 = @intCast(row);
@@ -2312,6 +2326,7 @@ pub const OverlaySession = struct {
     }
 
     fn match_swatch(self: *OverlaySession, color: u32) void {
+        if (self.cfg.palette[self.color_index] == color) return;
         for (self.cfg.palette, 0..) |rgb, i| {
             if (rgb == color) {
                 self.color_index = @intCast(i);
@@ -2360,7 +2375,7 @@ pub const OverlaySession = struct {
             if (self.families.items.len == 0) return;
             list(add_family, self);
         }
-        const current = if (self.picked_anno) |idx| self.annotations.items.items[idx].family else self.family;
+        const current = self.current_prop_state().family;
         const names = self.families.items;
         var menu = toolbar.Popup{ .families = names, .count = @intCast(names.len) };
         for (names, 0..) |name, i| {
@@ -2411,18 +2426,22 @@ pub const OverlaySession = struct {
                 if (self.cfg.remember_tools) self.cfg.text_style = self.text_style;
             },
             .outline, .solid, .bordered => {
+                const bordered = state.fill_style == .bordered;
+                const picked = if (self.picked_anno) |i| &self.annotations.items.items[i] else null;
                 if (act == .bordered) {
-                    var color = if (state.fill_style == .bordered) self.stroke_color else self.cfg.palette[self.color_index];
-                    if (self.platform.choose_color) |choose| {
-                        if (!choose(self.platform.context, &color) or self.phase != .editing) return;
-                    }
-                    self.stroke_color = color;
+                    const initial = if (picked) |a|
+                        (if (bordered) a.stroke_color_rgb else a.color_rgb)
+                    else if (bordered) self.stroke_color else self.cfg.palette[self.color_index];
+                    self.stroke_color = if (self.platform.choose_color == null) initial else self.choose_ink(initial) orelse return;
                 }
                 self.fill_style = switch (act) {
                     .outline => .outline,
                     .solid => .solid,
                     else => .bordered,
                 };
+                if (self.picked_anno) |idx| {
+                    if (self.fill_style == state.fill_style and (!bordered or self.stroke_color == self.annotations.items.items[idx].stroke_color_rgb)) return;
+                }
             },
             .random_mosaic => self.random_mosaic = !state.random_mosaic,
             .none => return,
@@ -2434,7 +2453,7 @@ pub const OverlaySession = struct {
                 .caption_tail => a.caption_tail = self.caption_tail,
                 .outline, .solid, .bordered => {
                     a.fill_style = self.fill_style;
-                    a.stroke_color_rgb = self.stroke_color;
+                    if (self.fill_style == .bordered) a.stroke_color_rgb = self.stroke_color;
                 },
                 .text_bold, .text_italic, .text_shadow, .text_outline => {
                     a.text_style = self.text_style;
@@ -2487,6 +2506,7 @@ pub const OverlaySession = struct {
         self.picked_anno = idx;
         self.typing_text = true;
         self.active_tool = self.annotations.items.items[idx].tool;
+        self.match_swatch(self.annotations.items.items[idx].color_rgb);
         self.text_cursor = .{};
         self.place_text_cursor(false);
         self.dirty_toolbar = true;
@@ -3507,7 +3527,7 @@ pub const OverlaySession = struct {
                     const needed: usize = @intCast(pw * ph);
                     if (self.prepare_surface(&self.propbar_buf, needed)) |old| {
                         defer self.allocator.free(old);
-                        toolbar.render_propbar(self.propbar_buf, &self.tb_layout, pstate, &self.cfg.palette, pal, self.platform, self.hover.rect);
+                        toolbar.render_propbar(self.propbar_buf, &self.tb_layout, pstate, self.cfg, pal, self.platform, self.hover.rect);
                         fn_up(self.platform.context, layer_get(self.platform.context, disp_idx, .propbar), .{ .left = 0, .top = 0, .right = pw, .bottom = ph }, self.propbar_buf.ptr, pw, ph, pw);
                     }
                 }

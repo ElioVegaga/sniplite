@@ -697,6 +697,8 @@ typedef struct {
     int opacity, wheel[2], corner;
     bool topmost, dragging, coarse, saving;
     POINT start, anchor;
+    POINT wheel_anchor;
+    RECT wheel_base;
     wchar_t badge[32];
 } win_pin_data_t;
 
@@ -783,6 +785,14 @@ static bool draw_pin(win_pin_data_t *p, HDC dst, RECT r, bool coarse) {
     return true;
 }
 
+/* A drag, turn or visibility correction moves the zoom origin. Repainting
+ * a badge or changing opacity leaves it alone. */
+static void pin_geometry(win_pin_data_t *p, RECT bounds, RECT view) {
+    if (!EqualRect(&p->bounds, &bounds)) p->wheel_base = (RECT){0};
+    p->bounds = bounds;
+    p->view = view;
+}
+
 /* Commit geometry and pixels in one operation so a resize cannot leave an old outline. */
 static bool present_pin(win_pin_data_t *p, RECT bounds, bool coarse) {
     RECT view = pin_view(bounds);
@@ -808,8 +818,7 @@ static bool present_pin(win_pin_data_t *p, RECT bounds, bool coarse) {
     DeleteDC(dc);
     if (large && !timer) release_stage();
     if (ok) {
-        p->bounds = bounds;
-        p->view = view;
+        pin_geometry(p, bounds, view);
         p->coarse = coarse;
     }
     return ok != FALSE;
@@ -838,8 +847,7 @@ static void move_pin(win_pin_data_t *p, int x, int y, bool final) {
     if (!EqualRect(&view, &shifted)) {
         present_pin(p, bounds, p->coarse);
     } else if (SetWindowPos(p->hwnd, NULL, view.left, view.top, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE)) {
-        p->bounds = bounds;
-        p->view = view;
+        pin_geometry(p, bounds, view);
     }
 }
 
@@ -849,11 +857,14 @@ static void pin_status(win_pin_data_t *p, const wchar_t *text) {
     present_pin(p, p->bounds, p->coarse);
 }
 
-static void zoom_pin(win_pin_data_t *p, float z, POINT anchor) {
+static void zoom_pin(win_pin_data_t *p, float z, POINT anchor, bool wheel) {
     z = min(z, 16.0f);
     if (z < 0.05f) z = 0.05f;
     z = min(z, 16000.0f / max(p->image.w, p->image.h));
-    RECT old = p->bounds;
+    /* Project from the first wheel tick. Feeding rounded pixels back into
+     * MulDiv makes an equal number of ticks in reverse drift by several pixels. */
+    RECT old = wheel && !IsRectEmpty(&p->wheel_base) && anchor.x == p->wheel_anchor.x &&
+               anchor.y == p->wheel_anchor.y ? p->wheel_base : p->bounds;
     int w = max(8, (int)(p->image.w * z + 0.5f)), h = max(8, (int)(p->image.h * z + 0.5f));
     int x = anchor.x - MulDiv(anchor.x - old.left, w, old.right - old.left);
     int y = anchor.y - MulDiv(anchor.y - old.top, h, old.bottom - old.top);
@@ -861,7 +872,12 @@ static void zoom_pin(win_pin_data_t *p, float z, POINT anchor) {
     SetTimer(p->hwnd, PIN_BADGE, 900, NULL);
     RECT bounds = {x, y, x + w, y + h};
     if (z == 1 || p->dragging) keep_pin_visible(&bounds);
-    if (present_pin(p, bounds, w < p->image.w)) p->zoom = z;
+    if (!present_pin(p, bounds, w < p->image.w)) return;
+    p->zoom = z;
+    if (wheel && x == bounds.left && y == bounds.top) {
+        p->wheel_anchor = anchor;
+        p->wheel_base = old;
+    } else p->wheel_base = (RECT){0};
 }
 
 static void pin_top(win_pin_data_t *p, bool top) {
@@ -922,7 +938,8 @@ bool win_pin_capture_begin(void *ctx, snip_display_list_t *list) {
     if ((!p && !stitch_pixels) || win->display_count || !GetMonitorInfoW(monitor, &info)) return false;
     int w = info.rcMonitor.right - info.rcMonitor.left, h = info.rcMonitor.bottom - info.rcMonitor.top;
     snip_rect_t box = editing_frame;
-    if (box.right > w || box.bottom > h) return false;
+    if (box.left < 0 || box.top < 0 || box.right > w || box.bottom > h ||
+        box.right <= box.left || box.bottom <= box.top) return false;
     pin_bitmap_t canvas, editor;
     if (!pin_bitmap(&canvas, w, h)) return false;
     memset(canvas.pixels, 0, (size_t)w * h * sizeof(uint32_t));
@@ -947,8 +964,7 @@ bool win_pin_capture_begin(void *ctx, snip_display_list_t *list) {
     }
     /* GDI may clear the alpha byte even for an opaque source. */
     for (int y = box.top; y < box.bottom; ++y)
-        for (int x = box.left; x < box.right; ++x)
-            canvas.pixels[(size_t)y * w + x] |= 0xff000000u;
+        win_opaque(canvas.pixels + (size_t)y * w + box.left, box.right - box.left);
     if (!p) {
         list->pin_pixels = stitch_pixels;
         list->pin_size = stitch_size;
@@ -1051,7 +1067,7 @@ static void pin_command(win_pin_data_t *p, int cmd) {
             if (!snip_core_pin_ocr(p->image.pixels, p->image.w, p->image.h))
                 pin_status(p, win_label(text, WL_OCR_UNAVAILABLE));
             break;
-        case PIN_RESET: zoom_pin(p, 1, (POINT){p->bounds.left, p->bounds.top}); break;
+        case PIN_RESET: zoom_pin(p, 1, (POINT){p->bounds.left, p->bounds.top}, false); break;
         case PIN_TOP_ALL:
             snip_core_pin_default(!snip_core_settings().pin_top);
             win_apply_preferences();
@@ -1192,7 +1208,7 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
                     if (p->corner & PIN_LEFT) dx = -dx;
                     if (p->corner & PIN_UP) dy = -dy;
                     float z = p->start_zoom + (dx * w + dy * h) / (w * w + h * h);
-                    if (z != p->zoom) zoom_pin(p, z, p->anchor);
+                    if (z != p->zoom) zoom_pin(p, z, p->anchor, false);
                 } else move_pin(p, p->anchor.x + dx, p->anchor.y + dy, msg == WM_LBUTTONUP);
                 if (msg == WM_LBUTTONUP) ReleaseCapture();
             }
@@ -1214,7 +1230,7 @@ static LRESULT CALLBACK pin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             } else {
                 POINT pt = {(short)LOWORD(lp), (short)HIWORD(lp)};
                 float z = snip_core_pin_zoom(p->zoom, steps, max(p->image.w, p->image.h));
-                zoom_pin(p, z, pt);
+                zoom_pin(p, z, pt, !p->dragging);
             }
             return 0;
         }
@@ -1531,8 +1547,7 @@ bool win_pin_open(win_context_t *win, const wchar_t *path, SIZE *size) {
     if (!win) return false;
     pin_bitmap_t image = {0};
     if (!(path && *path ? read_pin_file(&image, path) : read_pin_clipboard(win, &image))) return false;
-    size_t count = (size_t)image.w * image.h;
-    for (size_t i = 0; i < count; ++i) image.pixels[i] |= 0xff000000u;
+    win_opaque(image.pixels, (size_t)image.w * image.h);
     if (size) *size = (SIZE){ image.w, image.h };
     return present_new_pin(win, 0, 0, image, true);
 }
@@ -2046,7 +2061,7 @@ bool win_bar_drag(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, win_bar_drag_t *dra
     if (!GetCursorPos(&pt)) return false;
     if (tick && !drag->active && WindowFromPoint(pt) != hwnd) {
         KillTimer(hwnd, TIMER_DRAG);
-        drag->tracking = drag->hand = false;
+        drag->tracking = drag->move_cursor = false;
         return true;
     }
     if (!drag->tracking) drag->tracking = SetTimer(hwnd, TIMER_DRAG, 32, NULL) != 0;
@@ -2077,12 +2092,12 @@ bool win_bar_drag(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, win_bar_drag_t *dra
         }
     }
     if (drag->active || (alt && (msg != WM_LBUTTONUP || active) && GetCapture() != hwnd)) {
-        if (!drag->hand || msg == WM_SETCURSOR) SetCursor(LoadCursorW(NULL, IDC_HAND));
-        drag->hand = true;
+        if (!drag->move_cursor || msg == WM_SETCURSOR) SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
+        drag->move_cursor = true;
         return true;
     }
-    if (drag->hand) {
-        drag->hand = false;
+    if (drag->move_cursor) {
+        drag->move_cursor = false;
         if (msg != WM_SETCURSOR) SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, HTCLIENT);
         /* Recheck the stationary pointer after the drag handler clears hover. */
         if (msg != WM_MOUSEMOVE && ScreenToClient(hwnd, &pt))
@@ -2134,8 +2149,7 @@ static bool long_grab(void) {
                      scrolling.area.left, scrolling.area.top, SRCCOPY) != FALSE;
     ReleaseDC(NULL, screen);
     if (!ok || !GdiFlush()) return false;
-    size_t count = (size_t)scrolling.w * scrolling.h;
-    for (size_t i = 0; i < count; i++) scrolling.pixels[i] |= 0xff000000;
+    win_opaque(scrolling.pixels, (size_t)scrolling.w * scrolling.h);
     return true;
 }
 
@@ -2197,7 +2211,7 @@ static void long_close(snip_exit_source_t source) {
 }
 
 /* Resume a cancelled Save As without losing rows or grabbing the dialog itself. */
-static void long_tick(void);
+static bool long_tick(void);
 
 static void long_command(int id) {
     HWND panel = scrolling.panel;
@@ -2226,7 +2240,16 @@ static void long_command(int id) {
     /* A retry can arrive before the previous error fades. On desktops
      * without capture exclusion, clear it before taking the final sample. */
     win_notice_clear();
-    long_tick();
+    bool sampled = long_tick();
+    if (!sampled || bar->partial) {
+        scrolling.busy = false;
+        long_hotkeys(true);
+        if (!sampled) {
+            win_label_t text;
+            win_notice(win_label(text, WL_CAPTURE_FAILED_TRY_AGAIN), 1400);
+        }
+        return;
+    }
     ShowWindow(panel, SW_HIDE);
     bool ok = id == SNIP_LONG_EDIT ? edit_stitch() : snip_core_stitch_finish(id - 1, scrolling.display, scrolling.region);
     scrolling.busy = false;
@@ -2252,6 +2275,7 @@ static void long_step(void) {
         long_command(SNIP_LONG_AUTO);
         return;
     }
+    if (bar->partial) return;
     scrolling.misses = scrolling.previous == bar->rows ? scrolling.misses + 1 : 0;
     scrolling.previous = bar->rows;
     if (scrolling.misses >= 2 ||
@@ -2262,22 +2286,24 @@ static void long_step(void) {
 }
 
 /* Refresh only after a successful read. Back off while the page is still. */
-static void long_tick(void) {
+static bool long_tick(void) {
     snip_long_bar_t old = scrolling.bar;
-    if (scrolling.disconnected || old.full || (notice && notice_blocks_strip) || !long_grab()) return;
+    if (scrolling.disconnected || old.full) return true;
+    if ((notice && notice_blocks_strip) || !long_grab()) return false;
     snip_core_stitch_feed(scrolling.pixels, scrolling.w);
     snip_long_bar_t *bar = &scrolling.bar;
     snip_core_stitch_bar(bar, -1, -1, NULL);
     if (old.rows == bar->rows && old.position == bar->position && old.paint_revision == bar->paint_revision &&
-        old.lost == bar->lost && old.full == bar->full) {
+        old.lost == bar->lost && old.full == bar->full && old.partial == bar->partial) {
         if (++scrolling.quiet == 12) SetTimer(scrolling.panel, 1, 120, NULL);
-        return;
+        return true;
     }
     if (scrolling.quiet >= 12) SetTimer(scrolling.panel, 1, 30, NULL);
     scrolling.quiet = 0;
     if (bar->full) KillTimer(scrolling.panel, 1);
     InvalidateRect(scrolling.panel, NULL, FALSE);
     if (scrolling.preview) InvalidateRect(scrolling.preview, NULL, FALSE);
+    return true;
 }
 
 static LRESULT CALLBACK long_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2334,6 +2360,8 @@ static LRESULT CALLBACK long_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
         scrolling.disconnected = true;
+        snip_core_stitch_detach();
+        bar->partial = false;
         scrolling.target = NULL;
         bar->automatic = 0;
         ShowWindow(scrolling.guide, SW_HIDE);

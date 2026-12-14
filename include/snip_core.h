@@ -252,6 +252,9 @@ bool snip_core_stitch_begin(int32_t width,
 /* Feed a new scrolled frame into the stitcher; returns total stitched height in rows. */
 int32_t snip_core_stitch_feed(const uint32_t *frame_bgra, int32_t stride_pixels);
 
+/* Allow export of the last complete image if no further frames can arrive. */
+void snip_core_stitch_detach(void);
+
 /* Floating long capture controls. Pass null pixels to measure and hit-test. */
 typedef struct {
     float scale;
@@ -259,6 +262,7 @@ typedef struct {
     int32_t rows, position;
     bool lost, full;
     uint8_t paint_revision;
+    bool partial;
 } snip_long_bar_t;
 enum {
     SNIP_LONG_COPY = 1, SNIP_LONG_SAVE, SNIP_LONG_PIN, SNIP_LONG_OCR,

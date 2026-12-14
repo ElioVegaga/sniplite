@@ -71,11 +71,15 @@ typedef struct {
     float scale_factor;
     int32_t pixel_width;
     int32_t pixel_height;
+    struct win_scene *scene;
     HBITMAP screen_dib;
     HBITMAP editor_dib;
     uint32_t *screen_pixels;
     int32_t screen_stride;
     struct ID3D11Texture2D *staging;
+    struct IDXGIOutputDuplication *held;
+    struct ID3D11Texture2D *desktop;
+    RECT sample;
     struct ID3D11DeviceContext *reader;
     HMODULE d3d;
     uint16_t *hdr_pixels;
@@ -87,11 +91,23 @@ typedef struct {
     HWND overlay_hwnd;
     int32_t display_index;
     wchar_t high_surrogate;
-    bool dragging, staged, text_input, composing;
+    bool dragging, staged, text_input, composing, read_failed;
     snip_point_t corners[4];
     bool rotated;
     win_layer_t layers[SNIP_LAYER_COUNT];
 } win_display_slot_t;
+
+struct ID3D11Device;
+struct win_present *win_present_open(struct ID3D11Device *);
+struct win_present *win_present_ref(struct win_present *);
+void win_present_release(struct win_present *);
+bool win_scene_commit(struct win_scene *);
+struct win_scene *win_scene_freeze(struct win_present *, struct ID3D11DeviceContext *, struct ID3D11Texture2D *,
+                                   int, int);
+void win_scene_close(struct win_scene **);
+bool win_scene_present(win_display_slot_t *);
+void win_queue_pixels(win_display_slot_t *);
+bool win_read_pixels(win_display_slot_t *);
 
 /* Global state for the Windows platform backend. */
 typedef struct {
@@ -128,6 +144,7 @@ static inline bool win_borrowed_layer(const win_context_t *win, int32_t kind) {
 }
 
 HBITMAP win_bitmap(int width, int height, uint32_t **pixels);
+void win_opaque(uint32_t *p, size_t count);
 
 /* Monitor capture and DWM window snap functions (win_capture.c). */
 float win_monitor_scale(HMONITOR monitor);
@@ -245,7 +262,7 @@ bool win_ocr_offline(const uint32_t *pixels, int width, int height, win_ocr_line
 bool win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region);
 typedef struct {
     POINT grab;
-    bool active, placed, tracking, hand;
+    bool active, placed, tracking, move_cursor;
 } win_bar_drag_t;
 
 bool win_bar_drag(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, win_bar_drag_t *drag);

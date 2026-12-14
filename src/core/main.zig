@@ -927,6 +927,12 @@ pub export fn snip_core_stitch_feed(frame_bgra: ?[*]const u32, stride_pixels: i3
     return @intCast(st.total_rows());
 }
 
+// A disconnected display cannot deliver the rest of a pending frame.
+pub export fn snip_core_stitch_detach() callconv(.c) void {
+    const state = &(core_state orelse return);
+    if (state.active_stitcher) |*st| st.partial = false;
+}
+
 // Keep geometry and hit testing identical across native long capture panels.
 pub export fn snip_core_stitch_bar(bar: *toolbar.LongBar, x: i32, y: i32, pixels: ?[*]u32) callconv(.c) i32 {
     const state = &(core_state orelse return 0);
@@ -936,6 +942,7 @@ pub export fn snip_core_stitch_bar(bar: *toolbar.LongBar, x: i32, y: i32, pixels
     bar.lost = st.lost;
     bar.full = st.full;
     bar.paint_revision = st.paint_revision;
+    bar.partial = st.partial;
     const ocr = state.session.has_ocr();
     return bar.layout(x, y, pixels, &state.platform, state.cfg.is_dark(), snip_core_language(), ocr, @intCast(st.width), @intCast(st.height));
 }
@@ -959,6 +966,8 @@ pub export fn snip_core_stitch_source(width: i32, height: i32, view: *types.Rect
 pub export fn snip_core_stitch_finish(output_mode: i32, display_index: i32, frame: types.Rect) callconv(.c) bool {
     const state = &(core_state orelse return false);
     var st = state.active_stitcher orelse return false;
+    // Keep sampling instead of reporting an older, shorter image as saved.
+    if (st.partial) return false;
     state.active_stitcher = null;
     const ok = if (output_mode == 0 and state.session.scroll_reply != null)
         state.session.send_scroll(st.result_pixels(), @intCast(st.width), @intCast(st.total_rows()))

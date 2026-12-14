@@ -215,7 +215,7 @@ void macos_record_start(void *ctx, int32_t display_index, snip_rect_t region, bo
 @property (nonatomic, readonly) BOOL placed;
 - (NSCursor *)barCursorAt:(NSPoint)point;
 - (BOOL)beginBarDrag:(NSEvent *)event background:(BOOL)background;
-- (BOOL)endBarDrag;
+- (BOOL)endBarDrag:(NSEvent *)event;
 @end
 
 /* Retained images copy or take ownership. Synchronous encoders borrow pixels. */

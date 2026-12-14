@@ -20,6 +20,7 @@ typedef struct {
     IDXGIOutput1 *output;
     ID3D11Device *device;
     bool use_gdi;
+    struct win_present *present;
 } gpu_output_t;
 
 static struct {
@@ -41,6 +42,7 @@ static const GUID kDevice3 = { 0x6007896c, 0x3244, 0x4afd, { 0xbf, 0x18, 0xa6, 0
 static void release_gpu(void) {
     while (gpu.count > 0) {
         gpu_output_t *item = &gpu.outputs[--gpu.count];
+        win_present_release(item->present);
         IDXGIOutput1_Release(item->output);
         ID3D11Device_Release(item->device);
     }
@@ -64,6 +66,7 @@ static void build_gpu(void) {
         IDXGIAdapter1 *adapter = NULL;
         if (FAILED(IDXGIFactory1_EnumAdapters1(gpu.factory, ai, &adapter))) break;
         ID3D11Device *device = NULL;
+        struct win_present *present = NULL;
         DXGI_ADAPTER_DESC1 info;
         bool hardware = SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter, &info)) && !(info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
         for (UINT oi = 0; hardware && gpu.count < SNIP_MAX_DISPLAYS; oi++) {
@@ -79,6 +82,8 @@ static void build_gpu(void) {
                 if (device && SUCCEEDED(IDXGIOutput_QueryInterface(output, &kOutput1, (void **)&item->output))) {
                     item->monitor = desc.Monitor;
                     item->device = device;
+                    if (!present) present = win_present_open(device);
+                    item->present = win_present_ref(present);
                     item->use_gdi = false;
                     ID3D11Device_AddRef(device);
                     gpu.count++;
@@ -86,6 +91,7 @@ static void build_gpu(void) {
             }
             IDXGIOutput_Release(output);
         }
+        win_present_release(present);
         if (device) ID3D11Device_Release(device);
         IDXGIAdapter1_Release(adapter);
     }
@@ -137,9 +143,53 @@ static bool ensure_bitmap(win_display_slot_t *slot) {
     return slot->screen_dib != NULL;
 }
 
+/* A deferred desktop owns the duplication until its last GPU copy. Never
+ * sample the live screen again after showing the capture windows. */
+static void release_frame(IDXGIOutputDuplication *dup, ID3D11Texture2D *texture) {
+    ID3D11Texture2D_Release(texture);
+    IDXGIOutputDuplication_ReleaseFrame(dup);
+    IDXGIOutputDuplication_Release(dup);
+}
+
+void win_queue_pixels(win_display_slot_t *slot) {
+    if (!slot->desktop) return;
+    ID3D11DeviceContext_CopyResource(slot->reader, (ID3D11Resource *)slot->staging,
+                                     (ID3D11Resource *)slot->desktop);
+    release_frame(slot->held, slot->desktop);
+    slot->held = NULL;
+    slot->desktop = NULL;
+}
+
+bool win_read_pixels(win_display_slot_t *slot) {
+    if (slot->screen_pixels) return true;
+    if (!slot->staging || slot->read_failed) return false;
+    win_queue_pixels(slot);
+    D3D11_MAPPED_SUBRESOURCE map;
+    HRESULT hr =
+        ID3D11DeviceContext_Map(slot->reader, (ID3D11Resource *)slot->staging, 0, D3D11_MAP_READ_WRITE, 0, &map);
+    if (FAILED(hr)) {
+        /* A removed device cannot service a later mouse move. Rebuild once. */
+        if (slot->scene && (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)) {
+            slot->read_failed = true;
+            if (gpu.worker) SubmitThreadpoolWork(gpu.worker);
+        }
+        return false;
+    }
+    if (map.RowPitch % 4 || map.RowPitch / 4 < (UINT)slot->pixel_width) {
+        ID3D11DeviceContext_Unmap(slot->reader, (ID3D11Resource *)slot->staging, 0);
+        return false;
+    }
+    slot->screen_stride = map.RowPitch / 4;
+    slot->screen_pixels = map.pData;
+    return true;
+}
+
 static void release_staging(win_display_slot_t *slot) {
     if (!slot->staging) return;
-    ID3D11DeviceContext_Unmap(slot->reader, (ID3D11Resource *)slot->staging, 0);
+    if (slot->desktop) release_frame(slot->held, slot->desktop);
+    slot->desktop = NULL;
+    slot->held = NULL;
+    if (slot->screen_pixels) ID3D11DeviceContext_Unmap(slot->reader, (ID3D11Resource *)slot->staging, 0);
     ID3D11Texture2D_Release(slot->staging);
     ID3D11DeviceContext_Release(slot->reader);
     FreeLibrary(slot->d3d);
@@ -149,11 +199,36 @@ static void release_staging(win_display_slot_t *slot) {
     slot->screen_pixels = NULL;
 }
 
-/* For SDR, the mapped staging texture is the frozen screenshot. The duplication
- * and its desktop frame can be released immediately, even while editing. */
-static bool read_texture(ID3D11Device *device, ID3D11Texture2D *texture, win_display_slot_t *slot,
-                         UINT white, bool preserve) {
-    int w = slot->pixel_width, h = slot->pixel_height;
+#define BLANK_DESKTOP MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_ITF, 0x201)
+
+typedef struct {
+    IDXGIOutputDuplication *dup;
+    RECT bounds;
+    HRESULT status;
+    UINT white;
+    bool hdr, masked;
+    ID3D11Texture2D *probe, *desktop;
+    RECT sample;
+    struct win_scene *scene;
+    ID3D11DeviceContext *ctx;
+    ID3D11Texture2D *stage;
+} desktop_frame_t;
+
+typedef struct {
+    win_context_t *win;
+    snip_display_list_t *out_list;
+    HDC screen_dc;
+    int count;
+    bool stale;
+    desktop_frame_t frames[SNIP_MAX_DISPLAYS];
+} enum_monitor_ctx_t;
+
+/* Queue all outputs before waiting on any of them. Software and HDR paths
+ * need the complete frame. The compositor only needs a small initial tile. */
+static bool stage_texture(gpu_output_t *item, ID3D11Texture2D *texture, desktop_frame_t *frame) {
+    ID3D11Device *device = item->device;
+    int w = frame->bounds.right - frame->bounds.left, h = frame->bounds.bottom - frame->bounds.top;
+    UINT white = frame->white;
     D3D11_TEXTURE2D_DESC desc;
     ID3D11Texture2D_GetDesc(texture, &desc);
     DXGI_FORMAT format = white ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -166,63 +241,144 @@ static bool read_texture(ID3D11Device *device, ID3D11Texture2D *texture, win_dis
 
     ID3D11DeviceContext *ctx = NULL;
     ID3D11Device_GetImmediateContext(device, &ctx);
-    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)stage, (ID3D11Resource *)texture);
+    if (!white && !snip_core_direct_capture() && !snip_core_picker_mode())
+        frame->scene = win_scene_freeze(item->present, ctx, texture, w, h);
+    /* The last row holds four RGB probes outside the magnifier tile. */
+    if (frame->scene && w >= 25 && h >= 19) {
+        desc.Width = 25;
+        desc.Height = 20;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &frame->probe))) {
+            POINT pt;
+            if (GetCursorPos(&pt) && PtInRect(&frame->bounds, pt)) {
+                int x = pt.x - frame->bounds.left, y = pt.y - frame->bounds.top;
+                frame->sample = (RECT){ max(x - 12, 0), max(y - 9, 0), min(x + 13, w), min(y + 10, h) };
+            } else
+                frame->sample = (RECT){ 0, h - 19, 25, h };
+            RECT r = frame->sample;
+            D3D11_BOX box = { r.left, r.top, 0, r.right, r.bottom, 1 };
+            ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)frame->probe, 0, 0, 0, 0,
+                                                      (ID3D11Resource *)texture, 0, &box);
+            for (int i = 0; i < 4; ++i) {
+                int x = i == 2 ? w / 2 : 0, y = i == 0 ? 0 : i == 1 ? h - 1 : i == 2 ? h / 2 : max(0, h - 23);
+                box = (D3D11_BOX){ x, y, 0, x + 1, y + 1, 1 };
+                ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)frame->probe, 0, i, 19, 0,
+                                                          (ID3D11Resource *)texture, 0, &box);
+            }
+            ID3D11Texture2D_AddRef(texture);
+            frame->desktop = texture;
+        }
+    }
+    if (!frame->desktop)
+        ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)stage, (ID3D11Resource *)texture);
+    frame->stage = stage;
+    frame->ctx = ctx;
+    return true;
+}
+
+static void drop_frame(desktop_frame_t *frame) {
+    win_scene_close(&frame->scene);
+    if (frame->stage) {
+        ID3D11Texture2D_Release(frame->stage);
+        ID3D11DeviceContext_Release(frame->ctx);
+    }
+    if (frame->probe) ID3D11Texture2D_Release(frame->probe);
+    if (frame->desktop)
+        release_frame(frame->dup, frame->desktop);
+    else if (frame->dup)
+        IDXGIOutputDuplication_Release(frame->dup);
+}
+
+/* A non-black sample proves this is not a blank virtual output. All dark
+ * probes still require the full image before we decide to fall back to GDI.
+ * The initial magnifier reads its pixels from this same immutable frame. */
+static bool sample_tile(desktop_frame_t *f, win_display_slot_t *slot) {
+    D3D11_MAPPED_SUBRESOURCE map;
+    if (FAILED(ID3D11DeviceContext_Map(f->ctx, (ID3D11Resource *)f->probe, 0, D3D11_MAP_READ, 0, &map)))
+        return false;
+    /* The software scratch is idle until the desktop has been mapped. */
+    const RECT r = f->sample;
+    int w = r.right - r.left, h = r.bottom - r.top;
+    uint32_t bits = 0;
+    for (int y = 0; y < h; y++) {
+        const uint32_t *p = (uint32_t *)((uint8_t *)map.pData + y * map.RowPitch);
+        for (int x = 0; x < w; x++) {
+            bits |= p[x];
+            slot->back_pixels[y * w + x] = p[x] | 0xff000000u;
+        }
+    }
+    const uint32_t *p = (uint32_t *)((uint8_t *)map.pData + 19 * map.RowPitch);
+    bits |= p[0] | p[1] | p[2] | p[3];
+    ID3D11DeviceContext_Unmap(f->ctx, (ID3D11Resource *)f->probe, 0);
+    return f->masked || (bits & 0xffffff);
+}
+
+static bool read_texture(desktop_frame_t *frame, win_display_slot_t *slot, bool preserve) {
+    ID3D11DeviceContext *ctx = frame->ctx;
+    ID3D11Texture2D *stage = frame->stage;
+    UINT white = frame->white;
+    int w = slot->pixel_width, h = slot->pixel_height;
+    if (!white) {
+        /* The display worker may release the adapter while this slot is live. */
+        if (!GetModuleHandleExW(0, L"d3d11.dll", &slot->d3d)) return false;
+        slot->reader = ctx;
+        slot->staging = stage;
+        frame->stage = NULL;
+        if (frame->desktop) {
+            slot->desktop = frame->desktop;
+            slot->held = frame->dup;
+            frame->desktop = NULL;
+            frame->dup = NULL;
+            if (sample_tile(frame, slot)) {
+                slot->sample = frame->sample;
+                return true;
+            }
+        }
+        if (win_read_pixels(slot)) return true;
+        release_staging(slot);
+        return false;
+    }
     D3D11_MAPPED_SUBRESOURCE map;
     bool ok = false;
-    D3D11_MAP access = white ? D3D11_MAP_READ : D3D11_MAP_READ_WRITE;
-    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)stage, 0, access, 0, &map))) {
-        if (white && map.RowPitch / 8 >= (UINT)w && !shot_hdr_blank(map.pData, map.RowPitch, w, h) &&
+    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)stage, 0, D3D11_MAP_READ, 0, &map))) {
+        if (map.RowPitch / 8 >= (UINT)w && !shot_hdr_blank(map.pData, map.RowPitch, w, h) &&
             ensure_bitmap(slot)) {
             HdrTransfer *table = NULL;
             ok = shot_scrgb_to_bgra(&table, slot->screen_pixels, w, map.pData, map.RowPitch, w, h, white);
             if (ok && preserve) slot->hdr_pixels = shot_copy_hdr(map.pData, map.RowPitch, w, h);
             free(table);
-        } else if (!white && map.RowPitch % 4 == 0 && map.RowPitch / 4 >= (UINT)w &&
-                   GetModuleHandleExW(0, L"d3d11.dll", &slot->d3d)) {
-            /* A display change can rebuild the device list before we close. */
-            slot->reader = ctx;
-            slot->staging = stage;
-            slot->screen_pixels = map.pData;
-            slot->screen_stride = (int32_t)(map.RowPitch / 4);
-            return true;
         }
         ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)stage, 0);
     }
-    ID3D11Texture2D_Release(stage);
-    ID3D11DeviceContext_Release(ctx);
     return ok;
 }
 
 /* Some virtual adapters report a successful readback but return opaque black.
- * Normal desktops leave this loop at the first colored pixel. */
+ * Probe common non-black areas before checking the entire frame. */
 static bool has_color(const win_display_slot_t *slot) {
-    for (int y = 0; y < slot->pixel_height; y++) {
-        const uint32_t *p = slot->screen_pixels + (size_t)y * slot->screen_stride;
-        for (int x = 0; x < slot->pixel_width; x++)
+    const int w = slot->pixel_width, h = slot->pixel_height;
+    if (w <= 0 || h <= 0) return false;
+    const uint32_t *src = slot->screen_pixels;
+    const size_t stride = slot->screen_stride;
+    if (src[0] & 0xffffff) return true;
+    if ((src[(h - 1) * stride] | src[(h / 2) * stride + w / 2]) & 0xffffff) return true;
+    /* Check both edges first. Padding and alpha are not image content. */
+    for (int y = 0; y < h; y++) {
+        int row = y & 1 ? h - 1 - y / 2 : y / 2;
+        const uint32_t *p = src + (size_t)row * stride;
+        int x = 0;
+        typedef uint32_t rgb4 __attribute__((vector_size(16)));
+        rgb4 bits = {0}, block;
+        for (; x <= w - 4; x += 4) {
+            memcpy(&block, p + x, sizeof block);
+            bits |= block;
+        }
+        if (__builtin_reduce_or(bits) & 0xffffff) return true;
+        for (; x < w; x++)
             if (p[x] & 0xffffff) return true;
     }
     return false;
 }
-
-#define BLANK_DESKTOP MAKE_HRESULT(SEVERITY_SUCCESS, FACILITY_ITF, 0x201)
-
-typedef struct {
-    IDXGIOutputDuplication *dup;
-    RECT bounds;
-    HRESULT status;
-    UINT white;
-    bool hdr;
-} desktop_frame_t;
-
-typedef struct {
-    win_context_t *win;
-    snip_display_list_t *out_list;
-    HDC screen_dc;
-    int count;
-    bool stale;
-    double start;
-    desktop_frame_t frames[SNIP_MAX_DISPLAYS];
-} enum_monitor_ctx_t;
 
 /* Start all duplications before waiting for the first refresh. */
 static HRESULT duplicate_output(gpu_output_t *item, desktop_frame_t *frame) {
@@ -240,28 +396,22 @@ static HRESULT duplicate_output(gpu_output_t *item, desktop_frame_t *frame) {
     return frame->white ? S_OK : S_FALSE;
 }
 
-static HRESULT capture_output(gpu_output_t *item, desktop_frame_t *source, win_display_slot_t *slot,
-                              bool preserve, UINT wait) {
+static HRESULT queue_output(gpu_output_t *item, desktop_frame_t *source, UINT wait) {
     IDXGIOutputDuplication *dup = source->dup;
-    UINT white = source->white;
+    if (source->status != S_OK || !dup) return source->status;
     DXGI_OUTDUPL_FRAME_INFO frame;
     IDXGIResource *resource;
     HRESULT hr = win_first_frame(dup, wait, &frame, &resource);
     if (SUCCEEDED(hr)) {
         ID3D11Texture2D *texture = NULL;
         bool ok = resource && SUCCEEDED(IDXGIResource_QueryInterface(resource, &kTexture2D, (void **)&texture)) &&
-                  read_texture(item->device, texture, slot, white, preserve);
+                  stage_texture(item, texture, source);
         if (texture) ID3D11Texture2D_Release(texture);
         if (resource) IDXGIResource_Release(resource);
-        IDXGIOutputDuplication_ReleaseFrame(dup);
-        hr = ok ? S_OK : frame.ProtectedContentMaskedOut ? E_ABORT : S_FALSE;
-        if (ok && !white && !frame.ProtectedContentMaskedOut && !has_color(slot)) {
-            release_staging(slot);
-            hr = BLANK_DESKTOP;
-        }
+        if (!source->desktop) IDXGIOutputDuplication_ReleaseFrame(dup);
+        source->masked = frame.ProtectedContentMaskedOut != FALSE;
+        hr = ok ? S_OK : source->masked ? E_ABORT : S_FALSE;
     }
-    IDXGIOutputDuplication_Release(dup);
-    source->dup = NULL;
     return hr;
 }
 
@@ -278,11 +428,18 @@ static HRESULT capture_fast(enum_monitor_ctx_t *batch, win_display_slot_t *slot,
         if (hr != DXGI_ERROR_ACCESS_LOST && !EqualRect(&slot->monitor_rect, &source->bounds))
             hr = DXGI_ERROR_ACCESS_LOST;
         if (hr != DXGI_ERROR_ACCESS_LOST) *hdr = source->hdr;
-        if (hr == S_OK && source->dup) {
-            /* Share one 30 Hz refresh. Still poll ready outputs after the deadline. */
-            UINT elapsed = batch->count > 1 ? (UINT)(win_now_ms(batch->win) - batch->start) : 0;
-            hr = capture_output(item, source, slot, preserve, elapsed < 36 ? 36 - elapsed : 0);
-        } else if (hr == S_OK) hr = S_FALSE;
+        if (hr == S_OK) {
+            if (!source->stage || !read_texture(source, slot, preserve)) {
+                if (FAILED(ID3D11Device_GetDeviceRemovedReason(item->device))) batch->stale = true;
+                hr = source->masked ? E_ABORT : S_FALSE;
+            } else if (!source->white && !source->masked && !slot->desktop && !has_color(slot)) {
+                release_staging(slot);
+                hr = BLANK_DESKTOP;
+            } else {
+                slot->scene = source->scene;
+                source->scene = NULL;
+            }
+        }
         known = hr != DXGI_ERROR_ACCESS_LOST;
         if (!known || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
             batch->stale = true;
@@ -400,7 +557,13 @@ bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *p
     if (w < 1 || h < 1 || w > 25 || h > 19 || rect.left < 0 || rect.top < 0 ||
         rect.right > slot->pixel_width || rect.bottom > slot->pixel_height) return false;
     if (!picker.dc) {
-        if (!slot->screen_pixels) return false;
+        if (!slot->screen_pixels && slot->scene && rect.left == slot->sample.left &&
+            rect.top == slot->sample.top && rect.right == slot->sample.right &&
+            rect.bottom == slot->sample.bottom) {
+            memcpy(pixels, slot->back_pixels, (size_t)w * h * 4);
+            return true;
+        }
+        if (!win_read_pixels(slot)) return false;
         for (int i = 0; i < h; i++) {
             const uint32_t *row = slot->screen_pixels + (size_t)(rect.top + i) * slot->screen_stride + rect.left;
             for (int j = 0; j < w; j++) *pixels++ = row[j] | 0xff000000u;
@@ -431,6 +594,7 @@ bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *p
 
 /* Release the captured image and compositor scratch without losing the monitor origin. */
 static void release_bitmaps(win_display_slot_t *slot) {
+    win_scene_close(&slot->scene);
     release_staging(slot);
     if (slot->screen_dib != NULL) DeleteObject(slot->screen_dib);
     if (slot->back_dc) DeleteDC(slot->back_dc);
@@ -520,7 +684,7 @@ describe:
     out->pixel_height = height;
     out->stride_pixels = slot->screen_stride;
     out->pixels_bgra = hdr && hr == S_OK ? slot->screen_pixels : NULL;
-    out->native_texture = (void *)slot->screen_pixels;
+    out->native_texture = slot->screen_pixels ? (void *)slot->screen_pixels : (void *)slot->staging;
     out->is_hdr = hdr && hr == S_OK;
     out->hdr_rgba16f = slot->hdr_pixels;
     out->hdr_stride_pixels = slot->hdr_pixels ? width : 0;
@@ -575,13 +739,16 @@ bool win_capture_begin(void *ctx, snip_display_list_t *out_displays) {
         if (!ectx.stale) ectx.count = gpu.count;
         for (int i = 0; i < ectx.count; ++i)
             ectx.frames[i].status = duplicate_output(&gpu.outputs[i], &ectx.frames[i]);
-        if (ectx.count > 1) ectx.start = win_now_ms(win);
+        double start = win_now_ms(win);
+        for (int i = 0; i < ectx.count; ++i) {
+            UINT elapsed = i ? (UINT)(win_now_ms(win) - start) : 0;
+            ectx.frames[i].status =
+                queue_output(&gpu.outputs[i], &ectx.frames[i], elapsed < 36 ? 36 - elapsed : 0);
+        }
     }
     BOOL complete = EnumDisplayMonitors(NULL, NULL, enum_monitor_proc, (LPARAM)&ectx);
     if (locked) {
-        /* A skipped display or early cancellation can leave a duplication unused. */
-        for (int i = 0; i < ectx.count; ++i)
-            if (ectx.frames[i].dup) IDXGIOutputDuplication_Release(ectx.frames[i].dup);
+        for (int i = 0; i < ectx.count; ++i) drop_frame(&ectx.frames[i]);
         ReleaseSRWLockExclusive(&gpu.lock);
         if (ectx.stale) SubmitThreadpoolWork(gpu.worker);
     }
@@ -617,11 +784,9 @@ bool win_capture_map_cpu(void *ctx, int32_t display_index, snip_display_t *displ
         return false;
     }
     win_display_slot_t *slot = &win->slots[display_index];
-    if (!slot->screen_pixels) return false;
-    for (int y = 0; y < slot->pixel_height; ++y) {
-        uint32_t *row = slot->screen_pixels + (size_t)y * slot->screen_stride;
-        for (int x = 0; x < slot->pixel_width; ++x) row[x] |= 0xff000000u;
-    }
+    if (!win_read_pixels(slot)) return false;
+    for (int y = 0; y < slot->pixel_height; ++y)
+        win_opaque(slot->screen_pixels + (size_t)y * slot->screen_stride, slot->pixel_width);
     display->pixels_bgra = slot->screen_pixels;
     display->stride_pixels = slot->screen_stride;
     return true;

@@ -67,10 +67,11 @@ copy_text	Copy text	识别并复制文字	辨識並複製文字	文字をコピ�
 ui_cancel	Cancel	取消	取消	キャンセル	취소	Annuler	Abbrechen	Cancelar
 start_auto_scroll	Start auto scroll	开始自动滚动	開始自動捲動	自動スクロール	자동 스크롤	Défilement auto	Auto-Scrollen	Iniciar avance
 pause_auto_scroll	Pause auto scroll	暂停自动滚动	暫停自動捲動	自動スクロールを一時停止	자동 스크롤 일시정지	Pause défilement	Scrollen pausieren	Pausar avance
-scroll_back_to_reconnect	Too fast: scroll back a little	滚得太快了，往回滚一点	捲得太快了，往回捲一點	速すぎます。少し戻してください	너무 빠릅니다. 조금 되돌려 주세요	Trop vite : revenez un peu en arrière	Zu schnell: ein Stück zurückscrollen	Demasiado rápido: vuelve un poco atrás
+wait_for_page	Wait for the page to redraw	请等待页面刷新	請等待頁面重新整理	画面の更新をお待ちください	화면이 갱신될 때까지 기다리세요	Attendez l’affichage de la page	Warten, bis die Seite neu lädt	Espera a que se actualice la página
+scroll_back_to_reconnect	Too fast: scroll back a little	滚得太快了，往回滚一点	捲得太快了，往回捲一點	速すぎます。少し戻してください	너무 빠릅니다. 조금 되돌려 주세요	Trop vite, revenez un peu en arrière	Zu schnell, etwas zurückscrollen	Muy rápido, vuelve un poco atrás
 size_limit_reached	As long as it can get	已经到最大长度	已達最大長度	これ以上は長くできません	최대 길이에 도달했습니다	Longueur maximale atteinte	Maximale Länge erreicht	Longitud máxima alcanzada
 scrolling_automatically	Scrolling automatically	正在自动滚动	正在自動捲動	自動スクロール中	자동 스크롤 중	Défilement auto	Scrollt automatisch	Avance automático
-scroll_to_capture	Scroll the page: it is stitched as you go	滚动页面，自动拼接	捲動頁面，自動拼接	ページをスクロールすると自動でつなぎます	페이지를 스크롤하면 자동으로 이어 붙입니다	Faites défiler la page : elle est assemblée au fur et à mesure	Seite scrollen: sie wird laufend zusammengesetzt	Desplaza la página: se va uniendo sola
+scroll_to_capture	Scroll to capture the page	滚动页面，自动拼接	捲動頁面，自動拼接	スクロールして自動でつなぐ	스크롤하면 자동으로 이어집니다	Faites défiler pour capturer	Zum Aufnehmen scrollen	Desplázate para capturar
 scroll_manually	Scroll manually	请手动滚动	請手動捲動	手動でスクロールしてください	직접 스크롤해 주세요	Faites défiler manuellement	Bitte manuell scrollen	Desplaza manualmente
 recognize_and_copy	Copy text	复制文字	複製文字	テキストをコピー	텍스트 복사	Copier le texte	Text kopieren	Copiar texto
 long_screenshot_other	Scrolling capture	长截图	長截圖	スクロールキャプチャ	스크롤 캡처	Capture défilante	Scrollaufnahme	Captura con desplazamiento
@@ -119,6 +120,7 @@ text_outline	Text outline (right-click for color)	文字描边（右键改色）
 text_shadow	Text shadow	文字阴影	文字陰影	文字の影	텍스트 그림자	Ombre du texte	Textschatten	Sombra de texto
 bring_to_front	Bring to front	置于顶层	移到最上層	最前面へ移動	맨 앞으로 가져오기	Mettre au premier plan	In den Vordergrund	Traer al frente
 send_to_back	Send to back	置于底层	移到最下層	最背面へ移動	맨 뒤로 보내기	Mettre à l'arrière-plan	In den Hintergrund	Enviar al fondo
+select_swatch_first	Select a swatch first	先选择一个色格	先選擇一個色格	先に色を選択してください	먼저 색칸을 선택하세요	Sélectionnez d’abord une case	Zuerst ein Farbfeld wählen	Selecciona primero una casilla
 pick_for_selected_swatch_esc	Pick for selected swatch (Esc or right-click to cancel)	取色到当前色格（Esc 或右键取消）	取色到目前色格（Esc 或右鍵取消）	選択中の色に採取（Esc または右クリックで取消）	선택한 색칸에 담기 (Esc 또는 우클릭으로 취소)	Prélever pour la case choisie (Échap ou clic droit pour annuler)	Farbe für gewähltes Feld aufnehmen (Esc oder Rechtsklick zum Abbrechen)	Tomar color para la casilla elegida (Esc o clic derecho para cancelar)
 right_click_to_edit	Right-click to edit	右键改色	右鍵改色	右クリックで編集	우클릭으로 편집	Clic droit pour modifier	Rechtsklick zum Ändern	Clic derecho para editar
 solid_line	Solid line	实线	實線	実線	실선	Trait continu	Durchgezogene Linie	Línea continua
@@ -231,6 +233,7 @@ finish_capture_or_recording_and	Finish capture or recording and close your pins 
 cannot_install_check_folder_permissions	Cannot install. Check folder permissions or update manually.	无法安装，请检查目录权限或手动更新。	無法安裝，請檢查目錄權限或手動更新。	インストールできません。権限を確認するか手動で更新してください。	설치할 수 없습니다. 권한을 확인하거나 직접 업데이트하세요.	Échec de l’installation. Vérifiez les droits ou installez manuellement.	Installation fehlgeschlagen. Rechte prüfen oder manuell aktualisieren.	Error al instalar. Revisa los permisos o actualiza manualmente.
 language_choices	System|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español	跟随系统|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español	跟隨系統|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español	システムに従う|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español	시스템 설정|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español	Système|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español	System|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español	Sistema|English|简体中文|繁體中文|日本語|한국어|Français|Deutsch|Español
 theme_choices	Auto|Light|Dark	跟随系统|浅色|深色	跟隨系統|淺色|深色	システムに従う|ライト|ダーク	시스템 설정|밝게|어둡게	Système|Clair|Sombre	System|Hell|Dunkel	Sistema|Claro|Oscuro
+rec_starting	Starting…	准备中…	準備中…	準備中…	준비 중…	Préparation…	Vorbereitung…	Preparando…
 rec_saving	Saving…	正在保存…	正在儲存…	保存中…	저장 중…	Enregistrement…	Wird gespeichert…	Guardando…
 rec_paused	Paused	已暂停	已暫停	一時停止	일시 정지	En pause	Pausiert	En pausa
 rec_aud_off	Off	无声	無聲	無音	끔	Muet	Aus	Sin audio

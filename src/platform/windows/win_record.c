@@ -417,7 +417,7 @@ static void rec_cursor_load(Rec *r, HCURSOR cursor)
 {
     RecCursor *c = &r->cur;
     img_destroy(&c->image);
-    c->handle = cursor;
+    c->handle = NULL;
     ICONINFO icon = {0};
     if (!GetIconInfo(cursor, &icon))
         return;
@@ -434,6 +434,7 @@ static void rec_cursor_load(Rec *r, HCURSOR cursor)
         tw = w;
     int th = MAXI(1, h * tw / w);
     if (img_create(&c->image, tw, th)) {
+        c->handle = cursor;
         c->hot_x = (int)((int64_t)icon.xHotspot * tw / w);
         c->hot_y = (int)((int64_t)icon.yHotspot * th / h);
     }
@@ -533,12 +534,19 @@ static void rec_cursor_composite(Rec *r, const CURSORINFO *ci, RecPixels src, ui
     /* Windows composites alpha cursors and legacy AND/XOR masks differently.
      * Draw onto the real background in a cursor-sized DIB for both paths. */
     size_t bytes = (size_t)(right - left) * sizeof *frame;
-    for (int y = top; y < bottom; y++)
-        memcpy(im->px + (size_t)(y - cy) * im->w + (left - cx),
-               src.base + y * src.dy + left, bytes);
-    if (!DrawIconEx(im->dc, 0, 0, ci->hCursor, im->w, im->h, 0, NULL, DI_NORMAL))
-        return;
-    GdiFlush();
+    for (int attempt = 0; ; ++attempt) {
+        /* A failed draw can leave part of the cursor behind. Restore its
+         * background before one retry, including for AND/XOR cursors. */
+        for (int y = top; y < bottom; y++)
+            memcpy(im->px + (size_t)(y - cy) * im->w + (left - cx),
+                   src.base + y * src.dy + left, bytes);
+        BOOL drawn = DrawIconEx(im->dc, 0, 0, ci->hCursor, im->w, im->h, 0, NULL, DI_NORMAL);
+        if (GdiFlush() && drawn) break;
+        if (attempt) {
+            c->handle = NULL;
+            return;
+        }
+    }
     if (frame) {
         for (int y = top; y < bottom; y++)
             memcpy(frame + (size_t)y * r->out_w + left,
@@ -2113,10 +2121,11 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
     Rec r;
     HRESULT hr = rec_open(&r, p);
     if (FAILED(hr)) {
+        bool cancelled = stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
         rec_log("open", hr);
         (void)rec_close(&r);
         DeleteFileW(p->path);
-        return hr;
+        return cancelled ? S_FALSE : hr;
     }
     if (!EqualRect(&r.region, &p->region)) {
         (void)rec_close(&r);
@@ -2128,11 +2137,10 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
     /* The capture clients started before the encoder was ready. */
     r.audio_gap = true;
     r.notify_wnd = notify_wnd;
-    if (notify_wnd)
-        PostMessageW(notify_wnd, REC_WM_STARTED, r.active_audio, 0);
 
     HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ULONGLONG clock_start = GetTickCount64();
     double start = now_ms(), paused_at = 0, paused_total = 0, retry_at = 0;
     CURSORINFO previous_cursor = {sizeof previous_cursor};
     bool previous_ripples = false;
@@ -2233,6 +2241,8 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
             hr = rec_prepare_pixels(&r, &cursor, ripples, now, elapsed);
             if (hr == S_OK) {
                 previous_cursor = cursor;
+                /* Retry a failed cursor on a still desktop with no DXGI updates. */
+                if (!r.cur.handle) previous_cursor.hCursor = NULL;
                 previous_ripples = ripples;
             }
         } else if (r.format == REC_FORMAT_GIF) {
@@ -2245,6 +2255,10 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         }
         if (FAILED(hr))
             break;
+        /* GIF keeps its first image pending until its duration is known. */
+        if (notify_wnd && (written || r.gif_have_pending) &&
+            PostMessageW(notify_wnd, REC_WM_STARTED, r.active_audio, (LPARAM)clock_start))
+            notify_wnd = NULL;
         last = frame;
     }
 

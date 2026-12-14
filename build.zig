@@ -85,10 +85,9 @@ pub fn build(b: *std.Build) void {
     // 2. Native platform executable linking the shared Zig core.
     const package = b.step("package", "Build distribution packages for the current platform");
     const prefix = b.graph.path(.install_prefix, "");
-    // Windows includes the 1.x PP-OCRv6 pipeline. The models and
-    // inference runtime remain external on both platforms.
-    const max_bytes: usize = if (os_tag == .windows) 500 * 1024 - 1 else 560 * 1024;
-    const limit = b.fmt("{d}", .{max_bytes});
+    // Report size growth without forcing slower code into a release.
+    const target_bytes: usize = if (os_tag == .windows) 500 * 1024 else 560 * 1024;
+    const budget = b.fmt("{d}", .{target_bytes});
     if (os_tag == .macos) {
         // Apple's linker coalesces Objective-C metadata and compact unwind
         // entries. Keep the same Zig core and build graph for both platforms.
@@ -97,7 +96,7 @@ pub fn build(b: *std.Build) void {
         if (is_release) {
             // Share the arm64 objc_msgSend tail across selector stubs.
             if (arch == .aarch64) link.addArg("-Wl,-objc_stubs_small");
-            link.addArgs(&.{ "-Oz", "-fvisibility=hidden", "-Wl,-dead_strip", "-Wl,-dead_strip_dylibs", "-Wl,-no_exported_symbols", "-Wl,-x" });
+            link.addArgs(&.{ if (optimize == .fast) "-O3" else "-Oz", "-fvisibility=hidden", "-Wl,-dead_strip", "-Wl,-dead_strip_dylibs", "-Wl,-no_exported_symbols", "-Wl,-x" });
         } else link.addArg("-g");
         link.addArg("-I");
         link.addDirectoryArg(b.path("include"));
@@ -123,7 +122,7 @@ pub fn build(b: *std.Build) void {
         bundle.addFileArg(binary);
         bundle.addFileArg(icon.addOutputFileArg2("sniplite.icns", .{}));
         bundle.addDirectoryArg(prefix);
-        bundle.addArg(limit);
+        bundle.addArg(budget);
         bundle.step.dependOn(b.getInstallStep());
         package.dependOn(&bundle.step);
     } else if (os_tag == .windows) {
@@ -134,7 +133,7 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(plain);
 
         const dist = windows_step(b, packager, "package");
-        dist.addArg(limit);
+        dist.addArg(budget);
         if (b.option([]const u8, "makensis", "Path to the NSIS compiler")) |path|
             dist.addArg(path);
         dist.step.dependOn(&b.addInstallBinFile(plain.getEmittedBin(), "sniplite.exe").step);
@@ -192,7 +191,7 @@ fn windows_app(
     }
     const win_flags = [_][]const u8{
         "-std=c11",
-        "-Oz",
+        if (optimize == .fast) "-O3" else "-Oz",
         "-ffunction-sections",
         "-fdata-sections",
         "-Wall",
@@ -209,6 +208,7 @@ fn windows_app(
             "src/platform/windows/win_capture.c",
             "src/platform/windows/win_bitmap.c",
             "src/platform/windows/win_compositor.c",
+            "src/platform/windows/win_present.c",
             "src/platform/windows/win_text.c",
             "src/platform/windows/win_io.c",
             "src/platform/windows/win_record.c",

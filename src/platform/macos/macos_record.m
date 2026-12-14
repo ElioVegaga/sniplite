@@ -11,6 +11,13 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Carbon/Carbon.h>
 
+/* A timer can see the physical button change before AppKit dispatches
+ * the event. Let this window handle its own pending press or release. */
+static BOOL queued_button(NSWindow *window, NSEventMask mask) {
+    NSEvent *event = [NSApp nextEventMatchingMask:mask untilDate:nil inMode:NSDefaultRunLoopMode dequeue:NO];
+    return event.window == window;
+}
+
 /* A nonactivating panel cannot rely on flagsChanged: while another app
  * has focus. Watch Option only while the pointer is over the controls. */
 @implementation SnipFloatingBar {
@@ -61,7 +68,8 @@
     NSWindow *panel = self.window;
     if (!panel.visible || panel.ignoresMouseEvents) return [self stopWatching];
     if (_dragging) {
-        if (!(NSEvent.pressedMouseButtons & 1)) [self endBarDrag];
+        if (!(NSEvent.pressedMouseButtons & 1) && !queued_button(panel, NSEventMaskLeftMouseUp))
+            [self endBarDrag:nil];
     } else if (_option != ((NSEvent.modifierFlags & NSEventModifierFlagOption) != 0)) {
         [self hoverAt:panel.mouseLocationOutsideOfEventStream flags:NSEvent.modifierFlags];
     }
@@ -93,10 +101,21 @@
     [NSCursor.closedHandCursor set];
 }
 
-- (BOOL)endBarDrag {
+- (BOOL)endBarDrag:(NSEvent *)event {
     if (!_dragging) return NO;
     _dragging = NO;
     NSWindow *panel = self.window;
+    if (event) {
+        /* A queued release may refer to the panel's previous position. */
+        CGEventRef raw = event.CGEvent;
+        NSPoint p = raw ? CGEventGetLocation(raw) : [panel convertPointToScreen:event.locationInWindow];
+        if (raw) p.y = NSMaxY(NSScreen.screens.firstObject.frame) - p.y;
+        NSPoint end = NSMakePoint(p.x - _grab.x, p.y - _grab.y);
+        if (!NSEqualPoints(end, panel.frame.origin)) {
+            _placed = YES;
+            [panel setFrameOrigin:end];
+        }
+    }
     NSRect r = panel.frame;
     NSRect work = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
     NSPoint pos = NSMakePoint(fmax(NSMinX(work), fmin(NSMinX(r), NSMaxX(work) - NSWidth(r))),
@@ -254,7 +273,7 @@ static NSColor *accent(void) {
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    (void)event;
+    if (_side == EdgeMove && _drag) [self mouseDragged:event];
     _drag = 0;
     if (_side == EdgeMove) [_owner checkPan];
 }
@@ -355,10 +374,14 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     if (!option && !_pan.visible) return;
     SnipRecordEdge *view = (SnipRecordEdge *)_pan.contentView;
     BOOL enabled = !_starting && !_bar.finishing && !snip_core_is_capturing() && !NSApp.modalWindow;
-    if (enabled && view->_drag && (NSEvent.pressedMouseButtons & 1)) return;
+    NSUInteger buttons = NSEvent.pressedMouseButtons;
+    if (enabled && _pan.visible) {
+        if (view->_drag && ((buttons & 1) || queued_button(_pan, NSEventMaskLeftMouseUp))) return;
+        if (!view->_drag && (!option || (buttons & 1)) && queued_button(_pan, NSEventMaskLeftMouseDown)) return;
+    }
     view->_drag = 0;
     NSPoint p = NSEvent.mouseLocation;
-    BOOL inside = enabled && option && !NSEvent.pressedMouseButtons && NSPointInRect(p, _region);
+    BOOL inside = enabled && option && !buttons && NSPointInRect(p, _region);
     if (inside) {
         NSInteger top = [NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0];
         if (top == _pan.windowNumber)
@@ -628,7 +651,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    if ([self endBarDrag]) return;
+    if ([self endBarDrag:event]) return;
     int action = [self controlAt:[self convertPoint:event.locationInWindow fromView:nil]];
     int pressed = _bar.pressed;
     _bar.pressed = 0;

@@ -203,7 +203,7 @@ static NSPoint leave_point;
     if (!self.window.visible || macos_dialog_active()) return;
     int32_t width = 0;
     snip_cursor_t kind = snip_core_overlay_cursor(_displayIndex, x, y, &width);
-    [macos_cursor(kind == SNIP_CURSOR_HAND ? SNIP_CURSOR_MOVE : kind, _scaleFactor, width) set];
+    [macos_cursor(kind, _scaleFactor, width) set];
 }
 
 /* AppKit can reset the cursor on entry. A key can change the tool while

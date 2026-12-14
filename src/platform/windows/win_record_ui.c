@@ -246,7 +246,7 @@ static void rec_pan_tick(void) {
     if (show == !!IsWindowVisible(pan)) return;
     if (show) {
         rec_pan_layout();
-        if (GetCursorPos(&pt) && WindowFromPoint(pt) == pan) SetCursor(LoadCursorW(NULL, IDC_HAND));
+        if (GetCursorPos(&pt) && WindowFromPoint(pt) == pan) SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
     } else ShowWindow(pan, SW_HIDE);
 }
 
@@ -265,7 +265,7 @@ static LRESULT CALLBACK rec_guide_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return 0;
         case WM_SETCURSOR: {
             if (pan) {
-                SetCursor(LoadCursorW(NULL, IDC_HAND));
+                SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
                 return TRUE;
             }
             if (!ready() || !GetCursorPos(&p)) break;
@@ -305,7 +305,7 @@ static LRESULT CALLBACK rec_guide_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if ((ready() || g_rec.bar.paused) && !g_rec.stripe)
                 g_rec.stripe = stripe_brush(g_rec.bar.paused);
             bool striped = ready() || g_rec.bar.paused;
-            SetDCBrushColor(dc, g_rec.bar.live ? RGB(229,72,77) : RGB(26,140,255));
+            SetDCBrushColor(dc, g_rec.started ? RGB(229,72,77) : RGB(26,140,255));
             FillRect(dc, &r, striped && g_rec.stripe ? g_rec.stripe : GetStockObject(DC_BRUSH));
             if (ready()) {
                 int len = MINI(px(16), MINI(r.right, r.bottom) / 4);
@@ -451,8 +451,10 @@ static void rec_finish(bool discard) {
     if (!g_rec.worker || g_rec.bar.finishing) return;
     g_rec.discard = discard;
     g_rec.bar.finishing = true;
-    ShowWindow(g_rec.popup, SW_HIDE);
     SetEvent(g_rec.stop);
+    ShowWindow(g_rec.popup, SW_HIDE);
+    ShowWindow(g_rec.guide_hwnd, SW_HIDE);
+    if (discard || !g_rec.started) ShowWindow(g_rec.bar_hwnd, SW_HIDE);
     SetEvent(g_rec.changed);
     InvalidateRect(g_rec.bar_hwnd, NULL, FALSE);
 }
@@ -557,7 +559,7 @@ void win_record_command(bool stop) {
         ResetEvent(g_rec.pause);
     }
     SetEvent(g_rec.changed);
-    InvalidateRect(g_rec.guide_hwnd, NULL, FALSE);
+    if (g_rec.guide_hwnd) InvalidateRect(g_rec.guide_hwnd, NULL, FALSE);
     InvalidateRect(g_rec.bar_hwnd, NULL, FALSE);
     rec_tip();
 }
@@ -573,7 +575,7 @@ void win_record_shutdown(void) {
 
 static void rec_action(int id) {
     snip_record_bar_t *b = &g_rec.bar;
-    if (b->finishing || g_rec.dialog) return;
+    if (b->finishing || g_rec.dialog || (id == SNIP_REC_PAUSE && !g_rec.started)) return;
     if (g_rec.delay && id != SNIP_REC_CANCEL && id != SNIP_REC_START) return;
     if (b->live && id < SNIP_REC_MUTE && id != SNIP_REC_CURSOR) return;
     if (!g_rec.delay || id != SNIP_REC_START) snip_core_record_event((uint32_t)id);
@@ -689,9 +691,11 @@ static LRESULT CALLBACK rec_bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         case REC_WM_STARTED:
         case REC_WM_AUDIO_LOST:
+            if (b->finishing || g_rec.dialog) return 0;
             if (msg == REC_WM_STARTED) {
                 g_rec.started = true;
-                g_rec.start = GetTickCount64();
+                g_rec.start = (ULONGLONG)lp;
+                if (g_rec.guide_hwnd) InvalidateRect(g_rec.guide_hwnd, NULL, FALSE);
                 b->audio = (int)wp;
                 b->missing_audio = g_rec.params.audio & ~b->audio;
             } else {
@@ -712,7 +716,10 @@ static LRESULT CALLBACK rec_bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP: {
             int id = snip_core_record_bar(b, g_rec.scale, GET_X_LPARAM(lp), GET_Y_LPARAM(lp), NULL);
-            rec_hover(hwnd, id);
+            if (id == SNIP_REC_PAUSE && !g_rec.started) {
+                rec_hover(hwnd, 0);
+                if (msg != WM_LBUTTONUP) return 0;
+            } else rec_hover(hwnd, id);
             if (msg == WM_LBUTTONDOWN) {
                 if (!id) SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, GetMessagePos());
                 else {

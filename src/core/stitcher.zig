@@ -44,6 +44,7 @@ pub const Stitcher = struct {
     paint_revision: u8 = 0,
     started: bool = false,
     lost: bool = false,
+    partial: bool = false,
     full: bool = false,
 
     // Allocate stitcher buffers for frames of (width x height) pixels.
@@ -192,6 +193,44 @@ pub const Stitcher = struct {
         return true;
     }
 
+    // A desktop read may straddle two paints. A single transition
+    // between their exact pixels is not a stationary header or footer.
+    fn split_row(raw: []const u32, old: []const u32, moved: []const u32) bool {
+        var last: u32 = 0;
+        var runs: u32 = 0;
+        for (raw, old, moved) |v, a, b| {
+            if (v == a and a == b) continue;
+            const side: u32 = if (v == a) 1 else if (v == b) 2 else return false;
+            if (side != last) {
+                runs += 1;
+                last = side;
+                if (runs > 2) return false;
+            }
+        }
+        return runs == 2;
+    }
+
+    // Check both paint directions. A stationary header or footer may also
+    // contain matching icons, so confirm the motion on adjacent rows.
+    fn mixed_edge(self: *const Stitcher, frame: [*]const u32, stride: usize, fixed: usize, bottom: bool, delta: i32) bool {
+        if (fixed < 4) return false;
+        const n = 3;
+        const h: i32 = @intCast(self.height);
+        const y: i32 = @intCast(if (bottom) self.height - fixed - 1 else fixed);
+        const first = if (bottom) y - n else y + 1;
+        const prior = first + delta;
+        if (y + delta < 0 or y + delta >= h or @min(first, prior) < 0 or @max(first, prior) + n > h) return false;
+        const a = self.frame_hashes[@as(usize, @intCast(first)) * STRIP_COUNT ..][0 .. n * STRIP_COUNT];
+        const b = self.prev_hashes[@as(usize, @intCast(prior)) * STRIP_COUNT ..][0 .. n * STRIP_COUNT];
+        if (!std.mem.eql(u32, a, b) or std.mem.allEqual(u32, b, b[0])) return false;
+
+        const row = self.origin_row + self.last_pos + y;
+        const old = @as(usize, @intCast(row)) * self.width;
+        const moved = @as(usize, @intCast(row + delta)) * self.width;
+        const raw = frame[@as(usize, @intCast(y)) * stride ..][0..self.width];
+        return split_row(raw, self.canvas[old..][0..self.width], self.canvas[moved..][0..self.width]);
+    }
+
     // A matched scroll gives us an offset. At rest, first prove that the
     // overlap outside the new band has not moved since the last capture.
     fn repair_edge(self: *Stitcher, frame: [*]const u32, stride: usize, pos: i32, top: usize, bottom: usize) bool {
@@ -290,6 +329,7 @@ pub const Stitcher = struct {
     // Feed a new captured frame into the stitcher; returns true if matched and merged.
     pub fn feed_frame(self: *Stitcher, frame: [*]const u32, stride_pixels: usize) bool {
         if (self.full or stride_pixels < self.width) return false;
+        self.partial = false;
         self.hash_frame(frame, stride_pixels);
 
         if (!self.started) {
@@ -394,17 +434,25 @@ pub const Stitcher = struct {
                 self.lost = true;
                 return false;
             }
+            const fixed = if (added < 0) top else bottom;
+            self.partial = self.mixed_edge(frame, stride_pixels, fixed, added > 0, best_delta);
+            if (self.partial) return false;
+            const opposite = if (added < 0) bottom else top;
+            const split = self.mixed_edge(frame, stride_pixels, opposite, added < 0, best_delta);
             self.reserve_rows(new_top, new_bottom) catch {
                 self.full = true;
                 return false;
             };
-            const fixed = if (added < 0) top else bottom;
             const extent: i32 = @intCast(rows + fixed);
             const band = if (added < 0) -extent else extent;
             // The first view can itself be incomplete before the first scroll.
             const pending = self.pending_rows;
             if (pending == 0) self.pending_rows = if (added > 0) h_i32 else -h_i32;
-            _ = self.repair_edge(frame, stride_pixels, new_pos, top, bottom);
+            // Keep the one ambiguous row at the opposite edge. The rest of
+            // the overlap may still contain content missing on the first pass.
+            const skip_top = top + @as(usize, @intFromBool(split and added > 0));
+            const skip_bottom = bottom + @as(usize, @intFromBool(split and added < 0));
+            _ = self.repair_edge(frame, stride_pixels, new_pos, skip_top, skip_bottom);
             // Replace only the proven stationary edge. A wider seam can
             // erase existing text while the page is still repainting.
             if (added < 0) {

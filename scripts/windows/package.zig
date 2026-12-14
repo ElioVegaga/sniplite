@@ -57,11 +57,11 @@ fn resources(b: Build) ![]const u8 {
     return bytes;
 }
 
-fn package(b: Build, limit: usize, nsis: []const u8) !void {
+fn package(b: Build, budget: usize, nsis: []const u8) !void {
     try b.out.createDirPath(b.io, "ocr-build");
     const plain = "bin/sniplite.exe";
-    const app = try b.out.readFileAlloc(b.io, plain, b.arena, .limited(limit + 1));
-    if (app.len > limit) return error.ExecutableTooLarge;
+    const app = try b.out.readFileAlloc(b.io, plain, b.arena, .limited(max_archive));
+    if (app.len > budget) std.log.warn("sniplite.exe exceeds the size target ({d} > {d} bytes)", .{ app.len, budget });
     const data = try b.resources();
     var archive = try Archive.init(b.arena, data);
     try archive.add("sniplite.exe", app);

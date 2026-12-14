@@ -6,6 +6,7 @@
 
 #import "macos_platform.h"
 #import <ApplicationServices/ApplicationServices.h>
+#import <AVFoundation/AVFoundation.h>
 #include <sys/stat.h>
 
 bool macos_has_screen_permission(macos_context_t *mac) {
@@ -163,9 +164,12 @@ static NSRect work_area(NSRect box) {
     return NSInsetRect(area, 6, 6);
 }
 
+enum { ScreenAccess, ControlAccess, MicAccess, AccessCount };
+enum { RowHeight = 90 };
+
 @interface SnipPermissions : NSView {
-    NSTextField *status[2], *help, *detail;
-    NSButton *allow[2], *restart;
+    NSTextField *status[AccessCount], *help, *detail, *micName, *micHint;
+    NSButton *allow[AccessCount], *restart;
     NSPanel *guide;
     NSImageView *arrow;
     NSTimer *watch, *follow;
@@ -175,9 +179,20 @@ static NSRect work_area(NSRect box) {
     CGRect previous;
     NSInteger target;
     BOOL attempted[2], granted[2], temporary, stale, right, confirmed;
+    BOOL micAvailable, requesting;
+    AVAuthorizationStatus micStatus;
 }
 - (void)stop;
 @end
+
+static void place_text(NSTextField *name, NSTextField *desc, CGFloat width, CGFloat y) {
+    NSRect bounds = NSMakeRect(0, 0, width, 48);
+    CGFloat h = ceil([name.cell cellSizeForBounds:bounds].height);
+    CGFloat d = ceil([desc.cell cellSizeForBounds:bounds].height);
+    CGFloat baseline = y + floor((RowHeight - h - d - 5) / 2);
+    name.frame = NSMakeRect(60, baseline + d + 5, width, h);
+    desc.frame = NSMakeRect(60, baseline, width, d);
+}
 
 @implementation SnipPermissions
 - (BOOL)isFlipped { return YES; }
@@ -185,7 +200,8 @@ static NSRect work_area(NSRect box) {
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     CGFloat width = NSWidth(frame);
-    NSBox *box = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, width, 198)];
+    CGFloat height = RowHeight * AccessCount + 2;
+    NSBox *box = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
     box.boxType = NSBoxCustom;
     box.titlePosition = NSNoTitle;
     box.contentViewMargins = NSZeroSize;
@@ -194,46 +210,81 @@ static NSRect work_area(NSRect box) {
     box.fillColor = NSColor.controlBackgroundColor;
     [self addSubview:box];
     NSView *row = box.contentView;
-    NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(60, 98, width - 76, 1)];
-    line.boxType = NSBoxSeparator;
-    [row addSubview:line];
-    for (int i = 0; i < 2; i++) {
-        CGFloat y = i ? 0 : 98;
-        NSString *title = i ? access_title() : macos_label("Screen Recording");
-        NSImage *symbol = [NSImage imageWithSystemSymbolName:i ? @"accessibility" : @"rectangle.dashed.badge.record" accessibilityDescription:nil];
-        NSImageView *icon = image(row, NSMakeRect(16, y + 34, 30, 30), symbol);
+    NSString *titles[] = {macos_label("Screen Recording"), access_title(), macos_label("Microphone")};
+    NSString *symbols[] = {@"rectangle.dashed.badge.record", @"accessibility", @"mic"};
+    NSColor *colors[] = {NSColor.systemBlueColor, NSColor.systemIndigoColor, NSColor.systemOrangeColor};
+    for (int i = 0; i < AccessCount; i++) {
+        CGFloat y = (AccessCount - i - 1) * RowHeight;
+        if (y) {
+            NSBox *line = [[NSBox alloc] initWithFrame:NSMakeRect(60, y, width - 76, 1)];
+            line.boxType = NSBoxSeparator;
+            [row addSubview:line];
+        }
+        NSImage *symbol = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil];
+        NSImageView *icon = image(row, NSMakeRect(16, y + 30, 30, 30), symbol);
         icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:24 weight:NSFontWeightMedium];
-        icon.contentTintColor = i ? NSColor.systemIndigoColor : NSColor.systemBlueColor;
-        CGFloat textWidth = width - 198;
-        NSString *purpose = i ? macos_label("Optional for top row keys, control detection and automatic scrolling.") :
-            macos_label("Required for screenshots, color picking, scrolling capture and recording.");
-        NSTextField *name = label(row, NSZeroRect, title, 14, YES);
-        NSTextField *desc = label(row, NSZeroRect, purpose, 12, NO);
-        CGFloat h = ceil([name.cell cellSizeForBounds:NSMakeRect(0, 0, textWidth, 48)].height);
-        CGFloat d = ceil([desc.cell cellSizeForBounds:NSMakeRect(0, 0, textWidth, 48)].height);
-        CGFloat baseline = y + floor((98 - h - d - 5) / 2);
-        name.frame = NSMakeRect(60, baseline + d + 5, textWidth, h);
-        desc.frame = NSMakeRect(60, baseline, textWidth, d);
-        status[i] = label(row, NSMakeRect(width - 138, y + 56, 124, 18), @"", 12, YES);
+        icon.contentTintColor = colors[i];
+        NSTextField *name = label(row, NSZeroRect, titles[i], 14, YES);
+        NSTextField *desc = label(row, NSZeroRect, @"", 12, NO);
+        if (i == MicAccess) {
+            micName = name;
+            micHint = desc;
+        } else {
+            desc.stringValue = i ? macos_label("Optional for top row keys, control detection and automatic scrolling.") :
+                macos_label("Required for screenshots, color picking, scrolling capture and recording.");
+            place_text(name, desc, width - 198, y);
+        }
+        status[i] = label(row, NSMakeRect(width - 138, y + 52, 124, 18), @"", 12, YES);
         status[i].alignment = NSTextAlignmentCenter;
-        allow[i] = button(row, NSMakeRect(width - 134, y + 18, 116, 32), @"", self, @selector(open:));
-        allow[i].tag = i;
-        allow[i].accessibilityLabel = title;
+        allow[i] = button(row, NSMakeRect(width - 134, y + 14, 116, 32), @"", self, @selector(open:));
+        allow[i].accessibilityLabel = titles[i];
+        allow[i].accessibilityHelp = desc.stringValue;
     }
 
     NSURL *url = NSBundle.mainBundle.bundleURL;
     temporary = temporary_copy(url);
-    image(self, NSMakeRect(0, 224, 40, 40), NSApp.applicationIconImage);
-    label(self, NSMakeRect(48, 223, width - 222, 20), url.lastPathComponent, 13, YES);
-    NSTextField *path = label(self, NSMakeRect(48, 245, width - 222, 18), url.path.stringByAbbreviatingWithTildeInPath, 12, NO);
+    micAvailable = [[NSBundle.mainBundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"] length] > 0;
+    image(self, NSMakeRect(0, height + 20, 40, 40), NSApp.applicationIconImage);
+    label(self, NSMakeRect(48, height + 19, width - 222, 20), url.lastPathComponent, 13, YES);
+    NSTextField *path = label(self, NSMakeRect(48, height + 41, width - 222, 18), url.path.stringByAbbreviatingWithTildeInPath, 12, NO);
     path.lineBreakMode = NSLineBreakByTruncatingMiddle;
     path.toolTip = url.path;
-    button(self, NSMakeRect(width - 166, 228, 166, 32), macos_label("Show in Finder"), self, @selector(reveal:));
-    help = label(self, NSMakeRect(0, 296, width, 22), @"", 13, YES);
-    detail = label(self, NSMakeRect(0, 324, width, 54), @"", 12, NO);
-    restart = button(self, NSMakeRect(0, 375, 178, 32), macos_label("Restart to recheck"), self, @selector(relaunch:));
+    button(self, NSMakeRect(width - 166, height + 24, 166, 32), macos_label("Show in Finder"), self, @selector(reveal:));
+    help = label(self, NSMakeRect(0, height + 82, width, 22), @"", 13, YES);
+    detail = label(self, NSMakeRect(0, height + 108, width, 54), @"", 12, NO);
+    restart = button(self, NSMakeRect(0, height + 166, 178, 32), macos_label("Restart to recheck"), self, @selector(relaunch:));
     [self refresh];
     return self;
+}
+
+/* Reading the status does not request access. Unbundled builds have no
+ * purpose string and must never ask macOS to open the microphone. */
+- (AVAuthorizationStatus)audioAuthorization {
+    return [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+}
+
+- (void)requestAudio:(void (^)(BOOL))completion {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:completion];
+}
+
+- (void)refreshMicrophone:(BOOL)force {
+    AVAuthorizationStatus current = micAvailable ? [self audioAuthorization] : AVAuthorizationStatusNotDetermined;
+    if (!force && current == micStatus) return;
+    micStatus = current;
+    BOOL ok = current == AVAuthorizationStatusAuthorized;
+    BOOL restricted = current == AVAuthorizationStatusRestricted;
+    NSTextField *state = status[MicAccess];
+    NSButton *action = allow[MicAccess];
+    state.stringValue = stale ? macos_label("Restart needed") : temporary ? macos_label("Install first") :
+        !micAvailable ? macos_label("Unavailable") : restricted ? macos_label("Restricted") :
+        ok ? macos_label("Allowed") : current == AVAuthorizationStatusDenied ? macos_label("Denied") : macos_label("Inactive");
+    state.textColor = ok && !stale && !temporary ? NSColor.systemGreenColor : NSColor.secondaryLabelColor;
+    action.enabled = micAvailable && !temporary && !stale && !restricted && !requesting;
+    action.title = current == AVAuthorizationStatusNotDetermined ? macos_label("Allow…") : macos_label("Manage…");
+    micHint.stringValue = restricted ? macos_label("Microphone access is restricted by system policy.") :
+        macos_label("Optional to include your voice in screen recordings.");
+    action.accessibilityHelp = [NSString stringWithFormat:@"%@ %@", state.stringValue, micHint.stringValue];
+    place_text(micName, micHint, NSWidth(self.bounds) - 198, 0);
 }
 
 - (void)refresh {
@@ -255,6 +306,7 @@ static NSRect work_area(NSRect box) {
         allow[i].bezelColor = ok || i || !allow[i].enabled ? nil : NSColor.controlAccentColor;
         if (i) macos_sync_event_tap();
     }
+    [self refreshMicrophone:dirty];
     if (!dirty) return;
     BOOL ready = granted[0] && granted[1];
     help.hidden = detail.hidden = ready && !temporary && !stale;
@@ -458,10 +510,39 @@ static NSRect work_area(NSRect box) {
     [self activated:nil];
 }
 
+- (BOOL)openSettings:(NSString *)url {
+    if (![NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]]) {
+        detail.stringValue = macos_label("Could not open System Settings");
+        detail.hidden = NO;
+        return NO;
+    }
+    [self.window orderBack:nil];
+    return YES;
+}
+
+- (void)audioRequestFinished {
+    requesting = NO;
+    [self refreshMicrophone:YES];
+}
+
 - (void)open:(NSButton *)sender {
     [self cancel:nil];
-    if (temporary || stale) return;
-    target = sender.tag;
+    if (!sender.enabled || temporary || stale) return;
+    if (sender == allow[MicAccess]) {
+        if (micStatus == AVAuthorizationStatusNotDetermined) {
+            requesting = YES;
+            sender.enabled = NO;
+            __weak SnipPermissions *pane = self;
+            [self requestAudio:^(BOOL allowed) {
+                (void)allowed;
+                dispatch_async(dispatch_get_main_queue(), ^{ [pane audioRequestFinished]; });
+            }];
+        } else {
+            [self openSettings:@"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"];
+        }
+        return;
+    }
+    target = sender == allow[ScreenAccess] ? ScreenAccess : ControlAccess;
     BOOL prompt = target && prompt_only();
     if (!granted[target]) {
         if (prompt) {
@@ -475,13 +556,7 @@ static NSRect work_area(NSRect box) {
     NSString *url = target ?
         @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility" :
         @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture";
-    if (![NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]]) {
-        detail.stringValue = macos_label("Could not open System Settings");
-        detail.hidden = NO;
-        return;
-    }
-    [self.window orderBack:nil];
-    if (!granted[target]) [self showGuide:prompt];
+    if ([self openSettings:url] && !granted[target]) [self showGuide:prompt];
 }
 @end
 

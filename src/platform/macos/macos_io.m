@@ -234,7 +234,10 @@ bool macos_hdr_output(void *ctx, const uint8_t *png, size_t length, int32_t mode
 
 /* Native pin gestures use screen coordinates. A resize never changes the
  * source image used by copy, save, OCR or the editor. */
-@interface SnipPinPanel : NSPanel
+@interface SnipPinPanel : NSPanel {
+    NSRect _zoomFrame;
+    NSPoint _zoomAnchor, _zoomRatio;
+}
 @property (nonatomic, assign) NSSize baseSize;
 @property (nonatomic, assign) CGFloat zoomFactor;
 @property (nonatomic, assign) CGImageRef pinImage;
@@ -490,9 +493,17 @@ void macos_pin_edit_end(void) {
      * Keep the original opposite corner even after a temporary correction. */
     NSSize v = self.cornerVector;
     BOOL corner = v.width && NSEqualPoints(anchor, self.cornerAnchor);
-    CGFloat x = anchor.x - (corner ? (v.width < 0 ? w : 0) : (anchor.x - NSMinX(old)) * w / old.size.width);
-    CGFloat y = anchor.y - (corner ? (v.height < 0 ? h : 0) : (anchor.y - NSMinY(old)) * h / old.size.height);
+    /* A rounded window origin loses a fraction of a pixel on every step.
+     * Keep the same image coordinate until the pointer or window moves. */
+    if (!NSEqualPoints(anchor, _zoomAnchor) || !NSEqualRects(old, _zoomFrame)) {
+        _zoomAnchor = anchor;
+        _zoomRatio = NSMakePoint((anchor.x - NSMinX(old)) / old.size.width,
+                                 (anchor.y - NSMinY(old)) / old.size.height);
+    }
+    CGFloat x = anchor.x - (corner ? (v.width < 0 ? w : 0) : _zoomRatio.x * w);
+    CGFloat y = anchor.y - (corner ? (v.height < 0 ? h : 0) : _zoomRatio.y * h);
     NSRect target = NSMakeRect(round(x * scale) / scale, round(y * scale) / scale, w, h);
+    _zoomFrame = corner ? NSMakeRect(0, 0, 0, 0) : target;
     [self setFrame:(corner || z == 1 ? reachable_pin(target) : target) display:YES];
     [self showBadge:[NSString stringWithFormat:@"%d%%", (int)llround(self.zoomFactor * 100)]];
 }
@@ -707,6 +718,7 @@ void macos_pin_edit_end(void) {
 
 - (void)onMenuReset:(id)sender {
     (void)sender;
+    _zoomFrame.size.width = 0;
     [self zoomTo:1 around:NSMakePoint(NSMinX(self.frame), NSMaxY(self.frame))];
 }
 
@@ -1429,6 +1441,7 @@ static NSPanel *long_panel(NSRect rect) {
     (void)timer;
     NSPoint p = NSMakePoint(NSMidX(_area), NSMidY(_area));
     pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (_bar.partial) return;
     _misses = _lastPosition == _bar.position ? _misses + 1 : 0;
     _lastPosition = _bar.position;
     if (_misses >= 2 || _bar.lost || _bar.full || (active != _pid && active != getpid()) ||
@@ -1504,6 +1517,7 @@ static BOOL edit_stitch(macos_context_t *mac, NSScreen *screen, int32_t display)
         if (!_bar.automatic || _bar.lost || _bar.full) return;
         _bar.automatic = 2;
         _lastPosition = -1;
+        _misses = 0;
         _wheel = [NSTimer scheduledTimerWithTimeInterval:0.65 target:self
             selector:@selector(scrollStep:) userInfo:nil repeats:YES];
         self.needsDisplay = YES;
@@ -1525,6 +1539,7 @@ static BOOL edit_stitch(macos_context_t *mac, NSScreen *screen, int32_t display)
     _submitPending = NO;
     _busy = YES;
     if (action != SNIP_LONG_CANCEL) {
+        if (_bar.partial) return [self resumeCapture];
         if (action == SNIP_LONG_SAVE) [self beginDialog];
         [_panel orderOut:nil];
         BOOL done = action == SNIP_LONG_EDIT ? edit_stitch(_macContext, _screen, _display) :
@@ -1570,7 +1585,7 @@ static BOOL edit_stitch(macos_context_t *mac, NSScreen *screen, int32_t display)
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    if ([self endBarDrag]) return;
+    if ([self endBarDrag:event]) return;
     [self mouseMoved:event];
     int action = _bar.down;
     _bar.down = 0;
@@ -1700,12 +1715,15 @@ static BOOL edit_stitch(macos_context_t *mac, NSScreen *screen, int32_t display)
         [self command:SNIP_LONG_CANCEL];
         return;
     }
+    /* A queued frame can finish a row after disconnect, but no more
+     * frames can follow it if the display vanished during a dialog. */
+    if (!_stream) snip_core_stitch_detach();
     snip_long_bar_t old = _bar;
     snip_core_stitch_bar(&_bar, -1, -1, NULL);
     if (_wheel && (_bar.lost || _bar.full)) [self stopAuto];
     if (_bar.full) [self stopStream];
     if (!_started || _bar.position != old.position || _bar.rows != old.rows || _bar.paint_revision != old.paint_revision) [self refreshPreview];
-    if (!_started || _bar.rows != old.rows || _bar.lost != old.lost || _bar.full != old.full) self.needsDisplay = YES;
+    if (!_started || _bar.rows != old.rows || _bar.lost != old.lost || _bar.full != old.full || _bar.partial != old.partial) self.needsDisplay = YES;
     _started = YES;
 }
 
@@ -1717,6 +1735,9 @@ static BOOL edit_stitch(macos_context_t *mac, NSScreen *screen, int32_t display)
     _bar.automatic = 0;
     _bar.hover = 0;
     /* A disconnected display must not destroy an already stitched capture. */
+    snip_core_stitch_detach();
+    _bar.partial = false;
+    self.needsDisplay = YES;
     [_guide orderOut:nil];
     [_preview orderOut:nil];
     [_panel center];

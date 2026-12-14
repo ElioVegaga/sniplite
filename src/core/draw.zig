@@ -232,7 +232,8 @@ pub fn draw_polyline(
     const span_w: usize = @intCast(bounds.right - bounds.left);
     if (span_w > MAX_SCAN_WIDTH) return;
 
-    // A final vector may straddle the end of a segment by three bytes.
+    // A final vector may straddle the segment by three bytes. Outside
+    // the padded stroke coverage is zero, and clipping applies at blend.
     var mask_row: [MAX_SCAN_WIDTH + 3]u8 = undefined;
     const segment_count = @max(1, point_count - 1);
     const delta: usize = if (point_count == 1) 0 else 2;
@@ -285,8 +286,9 @@ pub fn draw_polyline(
                     if (center - extent > left) left = center - extent;
                     if (center + extent < right) right = center + extent;
                 }
-                const seg_left = @max(bounds.left, floor_i32(left - pad));
-                const seg_right = @min(bounds.right, ceil_i32(right + pad));
+                // The extra pixel in pad covers truncation on either side of zero.
+                const seg_left = @max(bounds.left, @as(i32, @intFromFloat(left - pad)));
+                const seg_right = @min(bounds.right, @as(i32, @intFromFloat(right + pad)));
                 if (seg_left >= seg_right) continue;
                 first = @min(first, seg_left);
                 end = @max(end, seg_right);
@@ -307,9 +309,8 @@ pub fn draw_polyline(
                     const cov = coverage(splat(half_w + 0.5) - @sqrt(vx * vx + vy * vy));
                     const col: usize = @intCast(x - bounds.left);
                     const prev: @Vector(4, u8) = mask_row[col..][0..4].*;
-                    const valid = px < splat(@floatFromInt(seg_right));
                     px += splat(4);
-                    mask_row[col..][0..4].* = @max(prev, @select(u8, valid, cov, @as(@Vector(4, u8), @splat(0))));
+                    mask_row[col..][0..4].* = @max(prev, cov);
                 }
             }
         }
@@ -318,8 +319,10 @@ pub fn draw_polyline(
         // sections of a path, and clear only the coverage bytes we touched.
         while (touched != 0) : (touched &= touched - 1) {
             const tile = bounds.left + @as(i32, @ctz(touched)) * 128;
-            const l = @max(tile, first);
-            const r = @min(tile + 128, end);
+            // Padding is already clear. Let the span kernels handle full
+            // vectors, but never touch the destination beyond its clip.
+            const l = @max(tile, bounds.left + ((first - bounds.left) & ~@as(i32, 7)));
+            const r = @min(tile + 128, bounds.right, bounds.left + ((end - bounds.left + 7) & ~@as(i32, 7)));
             const mask = mask_row[@intCast(l - bounds.left)..@intCast(r - bounds.left)];
             const dst = surf.pixel_ptr(l, y);
             if (multiply) {
