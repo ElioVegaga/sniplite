@@ -259,7 +259,6 @@ typedef struct {
 typedef struct {
     win_context_t *win;
     snip_display_list_t *out_list;
-    HDC screen_dc;
     int count;
     bool stale;
     double deadline;
@@ -737,6 +736,46 @@ static BOOL skip_monitor(const RECT *r) {
     return !snip_core_capture_requires((snip_rect_t){r->left, r->top, r->right, r->bottom});
 }
 
+typedef struct {
+    win_display_slot_t *slot;
+    bool started, ok;
+} gdi_grab_t;
+
+/* Keep the screen and memory DCs on their owning thread. The UI thread
+ * touches only the hidden window while the desktop is being copied. */
+static void CALLBACK grab_desktop(PTP_CALLBACK_INSTANCE instance, void *arg, PTP_WORK work) {
+    (void)instance;
+    (void)work;
+    gdi_grab_t *job = arg;
+    job->started = true;
+    win_display_slot_t *slot = job->slot;
+    HDC screen = GetDC(NULL);
+    if (!screen) return;
+    HDC dc = CreateCompatibleDC(screen);
+    if (dc) {
+        job->ok = SelectObject(dc, slot->screen_dib) &&
+                  BitBlt(dc, 0, 0, slot->pixel_width, slot->pixel_height, screen, slot->monitor_rect.left,
+                         slot->monitor_rect.top, SRCCOPY | CAPTUREBLT) && GdiFlush();
+        DeleteDC(dc);
+    }
+    ReleaseDC(NULL, screen);
+}
+
+static bool capture_gdi(win_display_slot_t *slot, bool stage) {
+    if (!ensure_bitmap(slot)) return false;
+    gdi_grab_t job = { .slot = slot };
+    PTP_WORK work = stage ? CreateThreadpoolWork(grab_desktop, &job, NULL) : NULL;
+    if (work) SubmitThreadpoolWork(work);
+    if (stage) win_overlay_stage(slot);
+    if (work) {
+        /* A busy pool must not delay the read once the window is ready. */
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+    }
+    if (!job.started) grab_desktop(NULL, &job, NULL);
+    return job.ok;
+}
+
 /* Capture each active monitor into one top-down BGRA surface. */
 static BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC hdc, LPRECT rect, LPARAM lparam) {
     (void)hdc;
@@ -774,15 +813,7 @@ static BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC hdc, LPRECT rect, L
     hr = capture_fast(ectx, slot, &hdr);
     if (hr != S_OK) {
         if (hr == E_ABORT) { release_bitmaps(slot); return skip_monitor(rect); }
-        if (!slot->display_index && !direct && !snip_core_picker_mode())
-            win_overlay_stage(slot);
-        if (!ectx->screen_dc) ectx->screen_dc = GetDC(NULL);
-        HDC dc = ectx->screen_dc ? CreateCompatibleDC(ectx->screen_dc) : NULL;
-        bool captured = dc && ensure_bitmap(slot) && SelectObject(dc, slot->screen_dib) &&
-                        BitBlt(dc, 0, 0, width, height, ectx->screen_dc, rect->left, rect->top, SRCCOPY | CAPTUREBLT) &&
-                        GdiFlush();
-        if (dc) DeleteDC(dc);
-        if (!captured) {
+        if (!capture_gdi(slot, !slot->display_index && !direct && !snip_core_picker_mode())) {
             win_overlay_release(slot);
             release_bitmaps(slot);
             return skip_monitor(rect);
@@ -879,7 +910,6 @@ bool win_capture_begin(void *ctx, snip_display_list_t *out_displays) {
         ReleaseSRWLockExclusive(&gpu.lock);
         win->refresh_gpu = ectx.stale;
     }
-    if (ectx.screen_dc) ReleaseDC(NULL, ectx.screen_dc);
     win->first.grab = win_now_ms(ctx);
     bool ready = win->display_count > 0 && (direct ? complete : win_overlay_open(win));
     if (work) {
