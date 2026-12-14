@@ -652,6 +652,97 @@ pub fn draw_arrow(
     }
 }
 
+const MosaicPair = @Vector(8, u16);
+
+inline fn mosaic_pair(p: [*]const u32) MosaicPair {
+    const bytes: @Vector(8, u8) = @bitCast(p[0..2].*);
+    return bytes;
+}
+
+// Sum at most 256 pixels before combining the two BGRA groups.
+inline fn mosaic_sum(pair: MosaicPair) @Vector(4, u16) {
+    const lo = @shuffle(u16, pair, undefined, [4]i32{ 0, 1, 2, 3 });
+    const hi = @shuffle(u16, pair, undefined, [4]i32{ 4, 5, 6, 7 });
+    return lo + hi;
+}
+
+// Whole preset cells share a constant width, divisor and vector store.
+fn mosaic_row(comptime side: usize, dst: [*]u32, src: [*]const u32, dst_stride: usize, src_stride: usize, width: usize) void {
+    comptime std.debug.assert(side <= 16 and side % 2 == 0);
+    const n = side * side;
+    // For sum <= 255*n the reciprocal error stays below 1/n. This
+    // preserves floor division without scalar divides on small builds.
+    const shift = 8 + @as(comptime_int, comptime std.math.log2_int_ceil(usize, n * n));
+    const inv = ((1 << shift) + n - 1) / n;
+    const Wide = @Vector(4, u32);
+    var x: usize = 0;
+    while (x < width) : (x += side) {
+        var pair: MosaicPair = @splat(0);
+        for (0..side) |y| {
+            const p = src + y * src_stride + x;
+            inline for (0..side / 2) |i| pair += mosaic_pair(p + 2 * i);
+        }
+        const sum: Wide = mosaic_sum(pair);
+        const avg: @Vector(4, u8) = @intCast((sum * @as(Wide, @splat(inv))) >> @splat(shift));
+        const color = @as(u32, @bitCast(avg)) | 0xff000000;
+        for (0..side) |y| (dst + y * dst_stride + x)[0..side].* = @as(@Vector(side, u32), @splat(color));
+    }
+}
+
+const MosaicQuad = @Vector(16, u16);
+
+inline fn mosaic_quad(p: [*]const u32) MosaicQuad {
+    const bytes: *align(4) const @Vector(16, u8) = @ptrCast(p);
+    return bytes.*;
+}
+
+inline fn mosaic_color(sum: @Vector(4, u64), inv: u64) u32 {
+    return pixel.pack_bgra(
+        @intCast((sum[2] * inv) >> 32),
+        @intCast((sum[1] * inv) >> 32),
+        @intCast((sum[0] * inv) >> 32),
+        255,
+    );
+}
+
+// Process scaled cells of 8 to 32 pixels. The last eight
+// columns may overlap earlier ones. Mask double-counted lanes only once
+// per cell, then reuse the same in-bounds overlap when filling it.
+fn mosaic_scaled(dst: [*]u32, src: [*]const u32, dst_stride: usize, src_stride: usize, width: usize, side: usize, inv: u64) void {
+    const last = side - 8;
+    const tail: @Vector(4, usize) = @splat((side - 1) % 8 + 1);
+    const all: @Vector(4, u64) = @splat(~@as(u64, 0));
+    const a: MosaicQuad = @bitCast(@select(u64, @as(@Vector(4, usize), .{ 7, 6, 5, 4 }) < tail, all, ~all));
+    const b: MosaicQuad = @bitCast(@select(u64, @as(@Vector(4, usize), .{ 3, 2, 1, 0 }) < tail, all, ~all));
+    var x: usize = 0;
+    while (x < width) : (x += side) {
+        var body: MosaicQuad = @splat(0);
+        var lo: MosaicQuad = @splat(0);
+        var hi: MosaicQuad = @splat(0);
+        for (0..side) |y| {
+            const p = src + x + y * src_stride;
+            var i: usize = 0;
+            while (i < last) : (i += 8) body += mosaic_quad(p + i) + mosaic_quad(p + i + 4);
+            lo += mosaic_quad(p + last);
+            hi += mosaic_quad(p + last + 4);
+        }
+        // At side 32 each lane holds at most 8 * 32 * 255 = 65280.
+        const channels = body + (lo & a) + (hi & b);
+        var sum: @Vector(4, u32) = @splat(0);
+        inline for (0..4) |k| {
+            const n = 4 * k;
+            sum += @as(@Vector(4, u32), @shuffle(u16, channels, undefined, [4]i32{ n, n + 1, n + 2, n + 3 }));
+        }
+        const fill: @Vector(8, u32) = @splat(mosaic_color(sum, inv));
+        for (0..side) |y| {
+            const p = dst + x + y * dst_stride;
+            var i: usize = 0;
+            while (i < last) : (i += 8) p[i..][0..8].* = fill;
+            p[last..][0..8].* = fill;
+        }
+    }
+}
+
 // Pixelate rect on dst using average block colors sampled from src.
 pub fn draw_mosaic(dst: *const Surface, src: *const Surface, area: Rect, block_size: i32) void {
     const cells = area.intersect(dst.extent()).intersect(src.clip);
@@ -659,38 +750,65 @@ pub fn draw_mosaic(dst: *const Surface, src: *const Surface, area: Rect, block_s
     if (r.is_empty()) return;
 
     const block = @max(block_size, 2);
+    // The same exact reciprocal bound covers n <= 4096 pixels at 32 bits.
+    const square = @as(usize, @intCast(block)) * @as(usize, @intCast(block));
+    const inv = if (square <= 4096) 0xffffffff / square + 1 else 0;
+    const start = @divFloor(r.left, block) * block;
+    const end = @divFloor(r.right, block) * block;
     var by: i32 = @divFloor(r.top, block) * block;
     while (by < r.bottom) : (by += block) {
         const y0 = @max(by, cells.top);
         const y1 = @min(by + block, cells.bottom);
-        var bx: i32 = @divFloor(r.left, block) * block;
+        var bx = start;
         while (bx < r.right) : (bx += block) {
+            if ((block == 2 or block == 6 or (block >= 8 and block <= 32)) and bx >= r.left and bx < end and by >= r.top and by + block <= r.bottom) {
+                const out = dst.pixel_ptr(bx, by);
+                const input = src.pixel_ptr(bx, by);
+                const pitch: usize = @intCast(dst.stride);
+                const stride: usize = @intCast(src.stride);
+                const run: usize = @intCast(end - bx);
+                switch (block) {
+                    inline 2, 6, 10, 16 => |side| mosaic_row(side, out, input, pitch, stride, run),
+                    else => mosaic_scaled(out, input, pitch, stride, run, @intCast(block), inv),
+                }
+                bx = end - block;
+                continue;
+            }
+            // Read the whole original cell, even for a single damaged pixel.
             const x0 = @max(bx, cells.left);
             const x1 = @min(bx + block, cells.right);
-
-            var sum_b: u32 = 0;
-            var sum_g: u32 = 0;
-            var sum_r: u32 = 0;
-            var count: u32 = 0;
-            var sy: i32 = y0;
+            const width: usize = @intCast(x1 - x0);
+            const count = width * @as(usize, @intCast(y1 - y0));
+            const Wide = @Vector(4, u64);
+            var sums: Wide = @splat(0);
+            var pair: MosaicPair = @splat(0);
+            var sy = y0;
             while (sy < y1) : (sy += 1) {
-                const row = src.pixel_ptr(x0, sy);
-                var sx: usize = 0;
-                const span: usize = @intCast(x1 - x0);
-                while (sx < span) : (sx += 1) {
-                    const px = row[sx];
-                    sum_b += px & 0xFF;
-                    sum_g += (px >> 8) & 0xFF;
-                    sum_r += (px >> 16) & 0xFF;
-                    count += 1;
+                const p = src.pixel_ptr(x0, sy);
+                var i: usize = 0;
+                while (i < width) {
+                    const limit = @min(i + 256, width);
+                    while (i + 8 <= limit) : (i += 8) {
+                        inline for (0..4) |j| pair += mosaic_pair(p + i + 2 * j);
+                    }
+                    while (i + 2 <= limit) : (i += 2) pair += mosaic_pair(p + i);
+                    if (i < limit) {
+                        const tail: @Vector(8, u8) = @bitCast(@as(u64, p[i]));
+                        pair += @as(MosaicPair, tail);
+                        i += 1;
+                    }
+                    // Keep small cells in the same lanes across all rows.
+                    if (count > 256) {
+                        sums += @as(Wide, mosaic_sum(pair));
+                        pair = @splat(0);
+                    }
                 }
             }
-            if (count == 0) continue;
-
-            const avg = pixel.pack_bgra(
-                @intCast(sum_r / count),
-                @intCast(sum_g / count),
-                @intCast(sum_b / count),
+            sums += @as(Wide, mosaic_sum(pair));
+            const avg = if (count == square and inv != 0) mosaic_color(sums, inv) else pixel.pack_bgra(
+                @intCast(sums[2] / count),
+                @intCast(sums[1] / count),
+                @intCast(sums[0] / count),
                 255,
             );
             const left = @max(x0, r.left);
