@@ -5,6 +5,7 @@
 //
 
 const std = @import("std");
+const Pages = @import("stitch_pages.zig").Pages;
 const pixel = @import("pixel.zig");
 
 pub const STRIP_COUNT = 8;
@@ -13,8 +14,9 @@ pub const MAX_CANVAS_PIXELS = 40_000_000;
 
 const HashSlot = struct {
     key: u32 = 0,
-    count: i32 = 0,
-    rows: [3]i32 = .{ 0, 0, 0 },
+    // Canvas coordinates stay within +/- 32000. Four matches are already common.
+    count: u16 = 0,
+    rows: [3]i16 = .{ 0, 0, 0 },
 };
 
 // Incremental row-matching stitcher for scrolling captures.
@@ -23,18 +25,23 @@ pub const Stitcher = struct {
     width: usize,
     height: usize,
     max_rows: usize,
-    strip_start_x: usize,
     strip_width: usize,
+    pages: Pages,
     canvas: []u32,
     canvas_hashes: []u32,
+    scratch: []u32,
     frame_hashes: []u32,
     prev_hashes: []u32,
     table: []HashSlot,
-    votes: []i32,
+    votes: []u32,
     origin_row: i32,
     top_row: i32 = 0,
     bottom_row: i32 = 0,
     last_pos: i32 = 0,
+    // A newly exposed band may still be waiting for its first paint.
+    pending_rows: i32 = 0,
+    edge_step: i32 = 0,
+    paint_revision: u8 = 0,
     started: bool = false,
     lost: bool = false,
     full: bool = false,
@@ -46,52 +53,46 @@ pub const Stitcher = struct {
         const cap_rows = @min(MAX_CANVAS_ROWS, MAX_CANVAS_PIXELS / width);
         if (height > cap_rows) return error.FrameTooLarge;
 
-        const strip_x0 = width / 16;
-        const strip_w = @max((width - 2 * strip_x0) / STRIP_COUNT, 1);
-
         var table_size: usize = 1024;
         while (table_size < height * STRIP_COUNT * 6) table_size *= 2;
 
-        const canvas = try allocator.alloc(u32, height * width);
-        errdefer allocator.free(canvas);
-        const canvas_hashes = try allocator.alloc(u32, height * STRIP_COUNT);
-        errdefer allocator.free(canvas_hashes);
-        const frame_hashes = try allocator.alloc(u32, height * STRIP_COUNT);
-        errdefer allocator.free(frame_hashes);
-        const prev_hashes = try allocator.alloc(u32, height * STRIP_COUNT);
-        errdefer allocator.free(prev_hashes);
+        const pages = try Pages.init(width, STRIP_COUNT, height, cap_rows);
+        errdefer pages.deinit();
         const table = try allocator.alloc(HashSlot, table_size);
         errdefer allocator.free(table);
-        const votes = try allocator.alloc(i32, height * 2 + 1);
-        errdefer allocator.free(votes);
-
-        @memset(prev_hashes, 0);
+        // Two alternating frames and a histogram share a fixed-size buffer.
+        const count = height * STRIP_COUNT;
+        const scratch = try allocator.alloc(u32, count * 2 + height * 2 + 1);
 
         return .{
             .allocator = allocator,
             .width = width,
             .height = height,
-            .max_rows = cap_rows,
-            .strip_start_x = strip_x0,
-            .strip_width = strip_w,
-            .canvas = canvas,
-            .canvas_hashes = canvas_hashes,
-            .frame_hashes = frame_hashes,
-            .prev_hashes = prev_hashes,
+            .max_rows = pages.offset + height,
+            .strip_width = (width + STRIP_COUNT - 1) / STRIP_COUNT,
+            .pages = pages,
+            .canvas = pages.pixels[pages.offset * width ..][0 .. height * width],
+            .canvas_hashes = pages.hashes[pages.offset * STRIP_COUNT ..][0..count],
+            .scratch = scratch,
+            .frame_hashes = scratch[0..count],
+            .prev_hashes = scratch[count..][0..count],
+            .votes = scratch[count * 2 ..],
             .table = table,
-            .votes = votes,
             .origin_row = 0,
         };
     }
 
     // Release all stitcher buffers.
     pub fn deinit(self: *Stitcher) void {
-        self.allocator.free(self.canvas);
-        self.allocator.free(self.canvas_hashes);
-        self.allocator.free(self.frame_hashes);
-        self.allocator.free(self.prev_hashes);
+        self.pages.deinit();
+        self.allocator.free(self.scratch);
         self.allocator.free(self.table);
-        self.allocator.free(self.votes);
+    }
+
+    // The editor displays the active slice but owns its entire mapping.
+    pub fn take_canvas(self: *Stitcher) []u32 {
+        defer self.pages.pixels = &.{};
+        return self.pages.pixels;
     }
 
     // Return total stitched height in rows so far.
@@ -111,44 +112,179 @@ pub const Stitcher = struct {
     // Hash all strips of a captured frame using the active CPU ASM hash kernel.
     fn hash_frame(self: *Stitcher, frame: [*]const u32, stride_pixels: usize) void {
         for (0..self.height) |y| {
-            const row = frame + y * stride_pixels + self.strip_start_x;
+            const row = frame + y * stride_pixels;
             const out = self.frame_hashes[y * STRIP_COUNT ..];
             for (0..STRIP_COUNT) |s| {
-                out[s] = pixel.row_hash_strip(row + s * self.strip_width, self.strip_width);
+                const x = s * (self.width - self.strip_width) / (STRIP_COUNT - 1);
+                out[s] = pixel.row_hash_strip(row + x, self.strip_width);
             }
         }
     }
 
-    // Write one frame row into canvas row r and record its strip hashes.
-    fn store_row(self: *Stitcher, canvas_r: i32, frame_row: [*]const u32, hashes: []const u32) void {
-        const phys: usize = @intCast(self.origin_row + canvas_r);
-        const dst = self.canvas[phys * self.width .. (phys + 1) * self.width];
-        @memcpy(dst, frame_row[0..self.width]);
-        const hdst = self.canvas_hashes[phys * STRIP_COUNT .. (phys + 1) * STRIP_COUNT];
-        @memcpy(hdst, hashes[0..STRIP_COUNT]);
+    fn store_rows(self: *Stitcher, frame: [*]const u32, stride: usize, pos: i32, start: usize, end: usize) void {
+        const first: usize = @intCast(self.origin_row + pos + @as(i32, @intCast(start)));
+        const dest = self.canvas[first * self.width ..];
+        for (start..end, 0..) |src, dst| {
+            @memcpy(dest[dst * self.width ..][0..self.width], frame[src * stride ..][0..self.width]);
+        }
+        const hashes = self.frame_hashes[start * STRIP_COUNT .. end * STRIP_COUNT];
+        @memcpy(self.canvas_hashes[first * STRIP_COUNT ..][0..hashes.len], hashes);
     }
 
-    // Start with one frame. Grow toward the scrolling direction, leaving the
-    // existing result intact if the allocator cannot extend either buffer.
+    // A stationary page header or footer must only appear once in the result.
+    fn fixed_rows(self: *const Stitcher, bottom: bool, limit: usize) usize {
+        for (0..limit) |i| {
+            const row = if (bottom) self.height - 1 - i else i;
+            const off = row * STRIP_COUNT;
+            if (!std.mem.eql(u32, self.frame_hashes[off..][0..STRIP_COUNT], self.prev_hashes[off..][0..STRIP_COUNT])) return i;
+        }
+        return limit;
+    }
+
+    // Extend either end without moving or copying the existing image.
     fn reserve_rows(self: *Stitcher, top: i32, bottom: i32) !void {
         const rows: usize = @intCast(bottom - top);
         if (rows > self.max_rows) return error.CanvasFull;
-        const capacity = self.canvas.len / self.width;
-        if (self.origin_row + top >= 0 and self.origin_row + bottom <= capacity) return;
-        const room = @min(self.max_rows, @max(rows, capacity + capacity / 2));
-        if (room > capacity) {
-            self.canvas_hashes = try self.allocator.realloc(self.canvas_hashes, room * STRIP_COUNT);
-            self.canvas = try self.allocator.realloc(self.canvas, room * self.width);
+
+        const start = self.pages.offset - @abs(top);
+        const first = if (top < self.top_row) start else self.pages.offset + @as(usize, @intCast(self.bottom_row));
+        if (!self.pages.extend(self.width, STRIP_COUNT, first, rows - self.total_rows())) return error.CanvasFull;
+
+        self.canvas = self.pages.pixels[start * self.width ..][0 .. rows * self.width];
+        self.canvas_hashes = self.pages.hashes[start * STRIP_COUNT ..][0 .. rows * STRIP_COUNT];
+        self.origin_row = -top;
+    }
+
+    fn dominant_color(row: []const u32, color: u32) bool {
+        var count: usize = 0;
+        for (row) |v| count += @intFromBool(v == color);
+        return count >= row.len / 2;
+    }
+
+    // A browser may fill one tile before its neighbours. Check the actual
+    // changed span so a partial paint can fill a flat patch but not erase ink.
+    fn flat_patch(before: []const u32, after: []const u32, background: u32, solid: bool, edge_fill: bool) bool {
+        var left: usize = 0;
+        var right = before.len;
+        while (left < right and before[left] == after[left]) left += 1;
+        if (left == right) return false;
+        while (before[right - 1] == after[right - 1]) right -= 1;
+        const color = before[left];
+        // Treat the surrounding pixels as the local background. A page
+        // may have a border or side panel of an entirely different color.
+        const outer = left == 0 or right == before.len;
+        if (std.mem.allEqual(u32, after[left..right], after[left])) {
+            if (!outer and before[left - 1] != color and before[right] != color) return false;
+            // Only a flat band can change its whole background. Keep small
+            // independent lines and blocks from being cleared by a blank tile.
+            if (left == 0 and right == before.len) return solid and after[0] == background;
+            if (std.mem.allEqual(u32, after, after[left])) {
+                if (outer and !edge_fill) return false;
+                if (!std.mem.allEqual(u32, before[left..right], color)) return false;
+            }
+            if (!outer and !solid and color != before[0] and color != before[before.len - 1] and
+                !dominant_color(before, color)) return false;
         }
-        const extra: i32 = @intCast(room - rows);
-        const origin = -top + if (top < self.top_row) extra else 0;
-        if (origin == self.origin_row) return;
-        const start: usize = @intCast(self.origin_row + self.top_row);
-        const dest: usize = @intCast(origin + self.top_row);
-        const len = self.total_rows();
-        @memmove(self.canvas[dest * self.width ..][0 .. len * self.width], self.canvas[start * self.width ..][0 .. len * self.width]);
-        @memmove(self.canvas_hashes[dest * STRIP_COUNT ..][0 .. len * STRIP_COUNT], self.canvas_hashes[start * STRIP_COUNT ..][0 .. len * STRIP_COUNT]);
-        self.origin_row = origin;
+        // Two late tiles can have already painted text between them.
+        for (before[left..right], after[left..right]) |a, b| {
+            if (a != b and a != color) return false;
+        }
+        return true;
+    }
+
+    // A matched scroll gives us an offset. At rest, first prove that the
+    // overlap outside the new band has not moved since the last capture.
+    fn repair_edge(self: *Stitcher, frame: [*]const u32, stride: usize, pos: i32, top: usize, bottom: usize) bool {
+        const h: i32 = @intCast(self.height);
+        const count = self.pending_rows;
+        if (count == 0) return false;
+        const first = @max(pos, self.top_row) + @as(i32, @intCast(top));
+        const last = @min(pos + h, self.bottom_row) - @as(i32, @intCast(bottom));
+        const start = if (count > 0) @max(first, self.bottom_row - count) else first;
+        const end = if (count < 0) @min(last, self.top_row - count) else last;
+        if (end <= start) return false;
+        if (pos == self.last_pos) {
+            const anchor = if (count > 0) pos else end;
+            const stable = if (count > 0) start - pos else pos + h - end;
+            if (stable < 4) return false;
+            const len = @as(usize, @intCast(stable)) * STRIP_COUNT;
+            const offset = @as(usize, @intCast(anchor - pos)) * STRIP_COUNT;
+            const saved = @as(usize, @intCast(anchor + self.origin_row)) * STRIP_COUNT;
+            const overlap = self.frame_hashes[offset..][0..len];
+            for (overlap, self.prev_hashes[offset..][0..len], self.canvas_hashes[saved..][0..len]) |now, prev, canvas| {
+                if (now != prev and now != canvas) return false;
+            }
+
+            // A desktop read can straddle a repaint. If the apparently
+            // stationary end now completes the same motion, replace the
+            // split row and the stale tail without counting a second scroll.
+            const step = self.edge_step;
+            const from = if (step > 0) start + step - pos else 0;
+            const to = if (step > 0) h else end + step - pos;
+            if (step != 0 and from < to) {
+                var matches: usize = 0;
+                var line = from;
+                while (line < to) : (line += 1) {
+                    const a = @as(usize, @intCast(line)) * STRIP_COUNT;
+                    const shifted = @as(usize, @intCast(line - step)) * STRIP_COUNT;
+                    const old = self.prev_hashes[a..][0..STRIP_COUNT];
+                    if (!std.mem.eql(u32, old, self.frame_hashes[shifted..][0..STRIP_COUNT]) or
+                        std.mem.eql(u32, old, self.frame_hashes[a..][0..STRIP_COUNT]) or
+                        std.mem.allEqual(u32, old[1 .. STRIP_COUNT - 1], old[1])) continue;
+                    matches += 1;
+                    if (matches < 4) continue;
+                    const lo: usize = if (step > 0) @intCast(from - 1) else 0;
+                    const hi: usize = if (step > 0) self.height else @intCast(to + 1);
+                    self.store_rows(frame, stride, pos, lo, hi);
+                    self.paint_revision +%= 1;
+                    return true;
+                }
+            }
+        }
+
+        const background = frame[(self.height / 2) * stride + self.width / 2];
+        var changed = false;
+        var solid_end = start;
+        var edge_end = start;
+        var row = start;
+        while (row < end) : (row += 1) {
+            const y: usize = @intCast(row - pos);
+            const prev = @as(usize, @intCast(row + self.origin_row)) * STRIP_COUNT;
+            const before = self.canvas_hashes[prev..][0..STRIP_COUNT];
+            const after = self.frame_hashes[y * STRIP_COUNT ..][0..STRIP_COUNT];
+            if (std.mem.eql(u32, before, after)) continue;
+            const offset = @as(usize, @intCast(row + self.origin_row)) * self.width;
+            // Only a band, not a thin rule, may change to a solid background.
+            if (row >= solid_end and std.mem.allEqual(u32, before, before[0])) {
+                var to = row + 1;
+                while (to < end) : (to += 1) {
+                    const at = prev + @as(usize, @intCast(to - row)) * STRIP_COUNT;
+                    if (!std.mem.eql(u32, before, self.canvas_hashes[at..][0..STRIP_COUNT])) break;
+                }
+                if (to - row >= 4) solid_end = to;
+            }
+            const pixels = self.canvas[offset..][0..self.width];
+            const incoming = frame[y * stride ..][0..self.width];
+            if (row >= edge_end and (pixels[0] != incoming[0] or pixels[self.width - 1] != incoming[self.width - 1])) {
+                const edge = if (pixels[0] != incoming[0]) @as(usize, 0) else self.width - 1;
+                var to = row + 1;
+                while (to < end and self.canvas[offset + @as(usize, @intCast(to - row)) * self.width + edge] == pixels[edge]) to += 1;
+                if (to - row >= 4) edge_end = to;
+            }
+            if (flat_patch(pixels, incoming, background, row < solid_end, row < edge_end)) {
+                self.store_rows(frame, stride, pos, y, y + 1);
+                changed = true;
+            }
+        }
+        if (changed) self.paint_revision +%= 1;
+        return changed;
+    }
+
+    fn hash_slot(self: *const Stitcher, strip: usize, key: u32) *HashSlot {
+        const mask = self.table.len - 1;
+        var i = (@as(usize, key) ^ (strip *% 0x9E3779B9)) & mask;
+        while (self.table[i].count != 0 and self.table[i].key != key) i = (i + 1) & mask;
+        return &self.table[i];
     }
 
     // Feed a new captured frame into the stitcher; returns true if matched and merged.
@@ -157,14 +293,12 @@ pub const Stitcher = struct {
         self.hash_frame(frame, stride_pixels);
 
         if (!self.started) {
-            for (0..self.height) |y| {
-                self.store_row(@intCast(y), frame + y * stride_pixels, self.frame_hashes[y * STRIP_COUNT ..]);
-            }
+            self.store_rows(frame, stride_pixels, 0, 0, self.height);
             self.top_row = 0;
             self.bottom_row = @intCast(self.height);
             self.last_pos = 0;
             self.started = true;
-            @memcpy(self.prev_hashes, self.frame_hashes);
+            std.mem.swap([]u32, &self.prev_hashes, &self.frame_hashes);
             return true;
         }
 
@@ -173,6 +307,11 @@ pub const Stitcher = struct {
         const total_strips = self.height * STRIP_COUNT;
         for (0..total_strips) |i| {
             if (self.frame_hashes[i] == self.prev_hashes[i]) unchanged += 1;
+        }
+        if (unchanged < total_strips and self.repair_edge(frame, stride_pixels, self.last_pos, 0, 0)) {
+            self.lost = false;
+            std.mem.swap([]u32, &self.prev_hashes, &self.frame_hashes);
+            return true;
         }
         if (unchanged * 100 >= total_strips * 98) {
             self.lost = false;
@@ -184,7 +323,6 @@ pub const Stitcher = struct {
         const h_i32: i32 = @intCast(self.height);
         const search_lo = @max(self.top_row, self.last_pos - h_i32);
         const search_hi = @min(self.bottom_row, self.last_pos + 2 * h_i32);
-        const mask = self.table.len - 1;
 
         var cr: i32 = search_lo;
         while (cr < search_hi) : (cr += 1) {
@@ -192,24 +330,10 @@ pub const Stitcher = struct {
             const row_h = self.canvas_hashes[phys * STRIP_COUNT ..];
             for (0..STRIP_COUNT) |s| {
                 const key = row_h[s];
-                var slot_idx = (@as(usize, key) ^ (s * 0x9E3779B9)) & mask;
-                while (true) {
-                    const slot = &self.table[slot_idx];
-                    if (slot.count == 0) {
-                        slot.key = key;
-                        slot.count = 1;
-                        slot.rows[0] = cr;
-                        break;
-                    }
-                    if (slot.key == key) {
-                        if (slot.count < 3) {
-                            slot.rows[@intCast(slot.count)] = cr;
-                        }
-                        slot.count += 1;
-                        break;
-                    }
-                    slot_idx = (slot_idx + 1) & mask;
-                }
+                const slot = self.hash_slot(s, key);
+                slot.key = key;
+                if (slot.count < slot.rows.len) slot.rows[slot.count] = @intCast(cr);
+                slot.count +|= 1;
             }
         }
 
@@ -221,30 +345,18 @@ pub const Stitcher = struct {
             for (0..STRIP_COUNT) |s| {
                 const key = fy_hashes[s];
                 if (key == py_hashes[s]) continue; // Ignore static headers/sidebars.
-                var slot_idx = (@as(usize, key) ^ (s * 0x9E3779B9)) & mask;
-                while (true) {
-                    const slot = &self.table[slot_idx];
-                    if (slot.count == 0) break;
-                    if (slot.key == key) {
-                        if (slot.count <= 3) {
-                            var k: usize = 0;
-                            while (k < @as(usize, @intCast(slot.count))) : (k += 1) {
-                                const delta = (slot.rows[k] - @as(i32, @intCast(y))) - self.last_pos;
-                                if (delta >= -h_i32 and delta <= h_i32) {
-                                    self.votes[@intCast(delta + h_i32)] += 1;
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    slot_idx = (slot_idx + 1) & mask;
+                const slot = self.hash_slot(s, key);
+                if (slot.count > slot.rows.len) continue;
+                for (slot.rows[0..slot.count]) |row| {
+                    const delta = @as(i32, row) - @as(i32, @intCast(y)) - self.last_pos;
+                    if (delta >= -h_i32 and delta <= h_i32) self.votes[@intCast(delta + h_i32)] += 1;
                 }
             }
         }
 
         // Pick winning offset if it clearly beats the runner-up.
-        var best_votes: i32 = 0;
-        var second_votes: i32 = 0;
+        var best_votes: u32 = 0;
+        var second_votes: u32 = 0;
         var best_delta: i32 = 0;
         for (self.votes, 0..) |v, idx| {
             if (v > best_votes) {
@@ -263,26 +375,63 @@ pub const Stitcher = struct {
 
         self.lost = false;
         const new_pos = self.last_pos + best_delta;
+        if (best_delta == 0) {
+            std.mem.swap([]u32, &self.prev_hashes, &self.frame_hashes);
+            return false;
+        }
         const new_top = @min(self.top_row, new_pos);
         const new_bottom = @max(self.bottom_row, new_pos + h_i32);
-
-        self.reserve_rows(new_top, new_bottom) catch {
-            self.full = true;
-            return false;
-        };
-
-        // Append newly revealed rows below bottom_row or prepend above top_row.
-        for (0..self.height) |y| {
-            const target_r = new_pos + @as(i32, @intCast(y));
-            if (target_r < self.top_row or target_r >= self.bottom_row) {
-                self.store_row(target_r, frame + y * stride_pixels, self.frame_hashes[y * STRIP_COUNT ..]);
+        const added = (new_top - self.top_row) + (new_bottom - self.bottom_row);
+        const rows = @abs(added);
+        const overlap = self.height - rows;
+        const top = self.fixed_rows(false, overlap);
+        const bottom = self.fixed_rows(true, overlap - top);
+        // A late strip from the previous frame can briefly seem to undo
+        // the last step. It cannot establish motion without any overlap.
+        if (best_delta == -self.edge_step and top + bottom + @abs(best_delta) >= self.height) return false;
+        if (added != 0) {
+            if (top + bottom >= overlap) {
+                self.lost = true;
+                return false;
             }
-        }
+            self.reserve_rows(new_top, new_bottom) catch {
+                self.full = true;
+                return false;
+            };
+            const fixed = if (added < 0) top else bottom;
+            const extent: i32 = @intCast(rows + fixed);
+            const band = if (added < 0) -extent else extent;
+            // The first view can itself be incomplete before the first scroll.
+            const pending = self.pending_rows;
+            if (pending == 0) self.pending_rows = if (added > 0) h_i32 else -h_i32;
+            _ = self.repair_edge(frame, stride_pixels, new_pos, top, bottom);
+            // Replace only the proven stationary edge. A wider seam can
+            // erase existing text while the page is still repainting.
+            if (added < 0) {
+                self.store_rows(frame, stride_pixels, new_pos, 0, rows + top);
+            } else {
+                self.store_rows(frame, stride_pixels, new_pos, overlap - bottom, self.height);
+            }
 
+            self.pending_rows = band;
+            self.edge_step = added;
+            // Fast consecutive scrolls can expose adjacent blank bands.
+            if (pending != 0 and (pending > 0) == (added > 0) and @abs(pending + added) + 4 <= self.height) {
+                const start = if (added < 0) fixed else overlap - fixed;
+                const hashes = self.frame_hashes[start * STRIP_COUNT ..][0 .. rows * STRIP_COUNT];
+                if (std.mem.allEqual(u32, hashes, hashes[0])) {
+                    self.pending_rows = pending + added;
+                    self.edge_step = 0;
+                }
+            }
+        } else {
+            _ = self.repair_edge(frame, stride_pixels, new_pos, top, bottom);
+            self.edge_step = 0;
+        }
         self.top_row = new_top;
         self.bottom_row = new_bottom;
         self.last_pos = new_pos;
-        @memcpy(self.prev_hashes, self.frame_hashes);
+        std.mem.swap([]u32, &self.prev_hashes, &self.frame_hashes);
         return true;
     }
 };

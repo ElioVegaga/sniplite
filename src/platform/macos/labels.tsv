@@ -1,5 +1,4 @@
 Accessibility	辅助功能	輔助使用	アクセシビリティ	손쉬운 사용	Accessibilité	Bedienungshilfen	Accesibilidad
-All pins on top	所有贴图置顶	所有貼圖置頂	すべてのピンを最前面に表示	모든 고정 이미지를 맨 위에	Toutes les épingles au premier plan	Alle Pins im Vordergrund	Todas las imágenes fijadas en primer plano
 Allowed	已授权	已授權	許可済み	허용됨	Autorisé	Erlaubt	Permitido
 Allow…	前往授权…	前往授權…	許可…	허용…	Autoriser…	Erlauben…	Permitir…
 Already listed? Turn on sniplite.	已在列表中？直接打开开关。	已在列表中？直接開啟開關。	一覧にある場合は sniplite をオンにします。	목록에 있으면 sniplite를 켜세요.	Déjà dans la liste ? Activez sniplite.	Schon in der Liste? Aktivieren Sie sniplite.	¿Ya aparece en la lista? Activa sniplite.
@@ -7,7 +6,6 @@ Cancel	取消	取消	キャンセル	취소	Annuler	Abbrechen	Cancelar
 Cannot save the image. Check the destination folder.	无法保存图片，请检查保存目录。	無法儲存圖片，請檢查儲存目錄。	画像を保存できません。保存先を確認してください。	이미지를 저장할 수 없습니다. 저장 폴더를 확인하세요.	Impossible d’enregistrer l’image. Vérifiez le dossier de destination.	Bild konnte nicht gesichert werden. Prüfen Sie den Zielordner.	No se pudo guardar la imagen. Comprueba la carpeta de destino.
 Capture	截屏	截圖	キャプチャ	캡처	Capturer	Aufnehmen	Capturar
 Check screen recording access and available space.	请检查屏幕录制权限及可用空间。	請檢查螢幕錄製權限及可用空間。	画面収録の許可と空き容量を確認してください。	화면 기록 권한과 여유 공간을 확인하세요.	Vérifiez l’autorisation d’enregistrer l’écran et l’espace disponible.	Prüfen Sie die Berechtigung zur Bildschirmaufnahme und den freien Speicherplatz.	Comprueba el permiso de grabación de pantalla y el espacio disponible.
-Choose a color	选择颜色	選擇顏色	色を選択	색상 선택	Choisir une couleur	Farbe auswählen	Elegir un color
 Close	关闭	關閉	閉じる	닫기	Fermer	Schließen	Cerrar
 Close (Esc)	关闭 (Esc)	關閉 (Esc)	閉じる (Esc)	닫기 (Esc)	Fermer (Esc)	Schließen (Esc)	Cerrar (Esc)
 Close All Pins	关闭所有贴图	關閉所有貼圖	すべてのピンを閉じる	고정 이미지 모두 닫기	Fermer les épingles	Alle Pins schließen	Cerrar las fijadas
@@ -32,11 +30,11 @@ Finish the current capture before restarting.	请先结束当前截图、滚动�
 Flip horizontally	水平翻转	水平翻轉	左右反転	좌우 반전	Retourner horizontalement	Horizontal spiegeln	Voltear horizontalmente
 Flip vertically	垂直翻转	垂直翻轉	上下反転	상하 반전	Retourner verticalement	Vertikal spiegeln	Voltear verticalmente
 Hide All Pins	隐藏所有贴图	隱藏所有貼圖	すべてのピンを隠す	고정 이미지 모두 숨기기	Masquer les épingles	Alle Pins ausblenden	Ocultar las fijadas
-Image too large	图片过大	圖片過大	画像が大きすぎます	이미지가 너무 큽니다	Image trop grande	Bild zu groß	Imagen demasiado grande
 Inactive	未生效	未生效	未有効	비활성	Inactif	Inaktiv	Inactivo
 Install OCR in Preferences under Text Recognition.	请在首选项的文字识别页面安装识别模块。	請在偏好設定的文字辨識頁面安裝辨識模組。	設定の文字認識から認識モジュールをインストールしてください。	설정의 텍스트 인식에서 인식 모듈을 설치하세요.	Installez l’OCR dans les préférences de reconnaissance de texte.	OCR in den Einstellungen unter Texterkennung installieren.	Instala el OCR en Preferencias, en Reconocimiento de texto.
 Install first	请先安装	請先安裝	要インストール	설치 필요	À installer	Erst installieren	Instalar antes
 Keep capturing	继续截图	繼續截圖	撮影を続ける	캡처 계속	Continuer la capture	Aufnahme fortsetzen	Seguir capturando
+Keep pins on top by default	贴图默认置顶	貼圖預設置頂	ピンを既定で手前に表示	기본적으로 고정 이미지를 위에	Épingles au premier plan par défaut	Pins standardmäßig im Vordergrund	Imágenes fijas encima por defecto
 Keep this pin on top	置顶这个贴图	置頂這張貼圖	このピンを手前に表示	이 고정 이미지를 위에	Cette épingle au premier plan	Diesen Pin im Vordergrund	Esta imagen siempre visible
 Keyboard Shortcuts	快捷键	快速鍵	ショートカットキー	단축키	Raccourcis clavier	Tastenkürzel	Atajos de teclado
 Leave	退出	結束	終了	종료	Quitter	Verlassen	Salir
@@ -48,6 +46,7 @@ No HDR frame was available. This image will be exported in SDR.	未获取到 HDR
 No text recognized	没有识别到文字	沒有辨識到文字	文字が見つかりません	텍스트를 찾지 못했습니다	Aucun texte trouvé	Kein Text gefunden	No se encontró texto
 OK	确定	確定	OK	확인	OK	OK	Aceptar
 Open Settings	打开设置	開啟設定	設定を開く	설정 열기	Ouvrir les réglages	Einstellungen öffnen	Abrir ajustes
+Original size	恢复原始大小	原始大小	元のサイズに戻す	원래 크기로	Taille d'origine	Originalgröße	Tamaño original
 Optional for top row keys, control detection and automatic scrolling.	可选，用于顶排快捷键、控件吸附和自动滚动。	選用。用於頂排快速鍵、控制項吸附及自動捲動。	任意。ファンクションキー、項目検出、自動スクロールに使用します。	선택 사항. 기능 키, 컨트롤 감지, 자동 스크롤에 사용합니다.	Facultatif pour les touches F, les contrôles et le défilement automatique.	Optional für F-Tasten, Elementerkennung und automatisches Scrollen.	Opcional para teclas F, detección de controles y desplazamiento automático.
 Pause Recording	暂停录屏	暫停錄影	録画を一時停止	녹화 일시 정지	Mettre l’enregistrement en pause	Aufnahme pausieren	Pausar la grabación
 Permissions…	系统权限…	系統權限…	システム権限…	시스템 권한…	Autorisations…	Berechtigungen…	Permisos…
@@ -63,7 +62,6 @@ Record Screen	录屏	螢幕錄影	画面録画	화면 녹화	Filmer l'écran	Bil
 Recording failed	录屏失败	螢幕錄影失敗	録画に失敗しました	녹화 실패	Échec de l'enregistrement	Aufnahme fehlgeschlagen	Error al grabar
 Recording saved	录屏已保存	螢幕錄影已儲存	録画を保存しました	녹화 저장됨	Enregistrement sauvegardé	Aufnahme gespeichert	Grabación guardada
 Required for screenshots, color picking, scrolling capture and recording.	截图、取色、滚动截图和录屏需要此权限。	必要。用於截圖、取色、捲動截圖及錄影。	必須。スクリーンショット、色の取得、スクロールキャプチャ、画面収録に使用します。	필수. 캡처, 색상 추출, 스크롤 캡처, 화면 녹화에 사용합니다.	Requis pour les captures, la pipette, le défilement et l’enregistrement.	Für Screenshots, Pipette, Scrollaufnahmen und Videos erforderlich.	Necesario para capturas, cuentagotas, capturas largas y grabaciones.
-Reset zoom (100%)	重置缩放 (100%)	重設縮放 (100%)	ズームをリセット (100%)	확대 비율 초기화 (100%)	Réinitialiser le zoom (100 %)	Zoom zurücksetzen (100 %)	Restablecer el zoom (100 %)
 Restart first. If access still fails, remove the old entry in System Settings and add this copy.	先重启 sniplite。若仍未生效，在系统设置中移除旧条目，再把上方路径的应用拖入权限列表。	請先重新啟動 sniplite。若仍無法使用，請在系統設定移除舊項目，再將上方的 App 拖入列表。	sniplite を再起動してください。改善しない場合は、システム設定で古い項目を削除し、上のアプリを追加してください。	먼저 sniplite를 재시작하세요. 그래도 안 되면 시스템 설정에서 이전 항목을 지우고 위 앱을 추가하세요.	Relancez sniplite. Si le problème persiste, supprimez l’ancienne entrée dans Réglages Système et ajoutez cette copie.	Starten Sie sniplite neu. Falls nötig, entfernen Sie den alten Eintrag in den Systemeinstellungen und fügen Sie diese Kopie hinzu.	Reinicia sniplite. Si el problema persiste, elimina la entrada anterior de Ajustes del Sistema y añade esta copia.
 Restart needed	需要重启	需要重新啟動	再起動が必要	재시작 필요	À relancer	Neustart nötig	Reiniciar
 Restart to recheck	重启并重新检测	重新啟動並檢查	再起動して確認	재시작 후 확인	Relancer et vérifier	Neu starten und prüfen	Reiniciar y verificar
@@ -72,9 +70,9 @@ Rotate and flip	旋转与翻转	旋轉與翻轉	回転と反転	회전 및 반�
 Rotate left 90°	向左旋转 90°	向左旋轉 90°	左に 90° 回転	왼쪽으로 90° 회전	Tourner de 90° à gauche	90° nach links drehen	Girar 90° a la izquierda
 Rotate right 90°	向右旋转 90°	向右旋轉 90°	右に 90° 回転	오른쪽으로 90° 회전	Tourner de 90° à droite	90° nach rechts drehen	Girar 90° a la derecha
 Save and close your pins before restarting.	重启前请先保存并关闭贴图。	重新啟動前請先儲存並關閉貼圖。	再起動の前にピンを保存して閉じてください。	재시작하기 전에 핀을 저장하고 닫으세요.	Enregistrez et fermez les épingles avant de relancer.	Vor dem Neustart angeheftete Bilder speichern und schließen.	Guarda y cierra las capturas fijadas antes de reiniciar.
+Save as...	另存为...	另存新檔...	名前を付けて保存...	다른 이름으로 저장...	Enregistrer sous...	Speichern unter...	Guardar como...
 Save failed	保存失败	儲存失敗	保存できません	저장 실패	Échec	Fehlgeschlagen	Error al guardar
 Saved	已保存	已儲存	保存しました	저장됨	Enregistré	Gespeichert	Guardado
-Save…	保存…	儲存…	保存…	저장…	Enregistrer…	Speichern…	Guardar…
 Screen Recording	屏幕录制	螢幕錄製	画面収録	화면 기록	Enregistrement de l’écran	Bildschirmaufnahme	Grabación de pantalla
 Scrolling Capture	长截图	長截圖	スクロールキャプチャ	스크롤 캡처	Capture défilante	Scrollaufnahme	Captura con desplazamiento
 Scrolling capture stopped	滚动截图已停止	捲動截圖已停止	スクロールキャプチャを停止しました	스크롤 캡처 중지됨	Capture défilante arrêtée	Scrollaufnahme beendet	Captura con desplazamiento detenida
@@ -83,13 +81,20 @@ Show in Finder	在访达中显示	在 Finder 顯示	Finderで表示	Finder에서
 Stop Recording	结束录屏	結束錄影	録画を終了	녹화 종료	Arrêter l’enregistrement	Aufnahme beenden	Finalizar la grabación
 Switch already on?	开关已打开，仍无法使用？	開關已開啟，仍無法使用？	許可しても使えない場合	이미 켜져 있나요?	Déjà activé ?	Bereits aktiviert?	¿Ya está activado?
 System & App Protection Override	系统与应用保护覆盖	系統與 App 保護覆寫	システムとアプリの保護を上書き	시스템 및 앱 보호 재정의	Dérogation à la protection du système et des apps	System- und App-Schutz übergehen	Omitir protección del sistema y apps
+System default	系统默认	系統預設	システム既定	시스템 기본값	Valeur par défaut du système	Systemstandard	Predeterminado del sistema
 Table	表格	表格	表	표	Tableau	Tabelle	Tabla
 Text Recognition	文字识别	文字辨識	OCR	OCR	OCR	OCR	OCR
 Text copied	文字已复制	文字已複製	テキストをコピーしました	텍스트 복사됨	Texte copié	Text kopiert	Texto copiado
 Text recognition failed.	文字识别失败。	文字辨識失敗。	文字認識に失敗しました。	텍스트 인식에 실패했습니다.	Échec de la reconnaissance de texte.	Texterkennung fehlgeschlagen.	Error al reconocer texto.
+Text too long to pin	文字过长，无法贴图	文字過長，無法貼圖	テキストが長すぎるためピン留めできません	텍스트가 너무 길어 고정할 수 없습니다	Texte trop long pour être épinglé	Text zu lang zum Anheften	El texto es demasiado largo para fijarlo
 The app was replaced. Restart to check the installed version.	应用已被替换。请重启 sniplite，检查新版本的权限。	應用程式已替換。請重新啟動 sniplite 以檢查新版權限。	アプリが置き換えられました。再起動して新しいバージョンの権限を確認してください。	앱이 교체되었습니다. 재시작하여 새 버전의 권한을 확인하세요.	L’app a été remplacée. Relancez-la pour vérifier les droits de la nouvelle version.	Die App wurde ersetzt. Starten Sie sie neu, um die Rechte der neuen Version zu prüfen.	La app se ha sustituido. Reiníciala para comprobar los permisos de la versión instalada.
 Try again…	重新授权…	重新授權…	再試行…	다시 시도…	Réessayer…	Erneut…	Reintentar…
 Turn on sniplite and follow the system prompts.	请打开 sniplite 的开关，按系统提示确认。	請開啟 sniplite 並依系統提示確認。	sniplite をオンにし、画面の指示に従います。	sniplite를 켜고 시스템 안내를 따르세요.	Activez sniplite et suivez les instructions.	sniplite aktivieren und Hinweise befolgen.	Activa sniplite y sigue las indicaciones.
 Turn on sniplite in the list. If missing, ask again from Preferences.	请在列表中启用 sniplite。若未找到，回到首选项重新授权。	請在清單中啟用 sniplite。若找不到，請回到偏好設定重新授權。	リストでsnipliteをオンにします。見つからない場合は設定で再度許可を求めてください。	목록에서 sniplite를 켜세요. 없다면 설정에서 권한을 다시 요청하세요.	Activez sniplite dans la liste. Si l’app n’y est pas, redemandez l’accès dans les préférences.	Aktivieren Sie sniplite in der Liste. Fehlt die App, fragen Sie in den Einstellungen erneut an.	Activa sniplite en la lista. Si no aparece, vuelve a solicitar acceso en los ajustes.
 You can still copy or save the captured image.	仍可复制或保存已截取的长图。	仍可複製或儲存已截取的長圖。	撮影済みの画像は引き続きコピーまたは保存できます。	이미 캡처한 이미지는 복사하거나 저장할 수 있습니다.	Vous pouvez toujours copier ou enregistrer l’image capturée.	Sie können das aufgenommene Bild weiterhin kopieren oder sichern.	Aún puedes copiar o guardar la imagen capturada.
 sniplite Preferences	sniplite 首选项	sniplite 偏好設定	sniplite 設定	sniplite 설정	Préférences de sniplite	sniplite-Einstellungen	Ajustes de sniplite
+Confirm next time I exit with Esc	下次按 Esc 退出时确认	下次按 Esc 結束時確認	次回 Esc で終了するときに確認する	다음에 Esc로 종료할 때 확인	Confirmer la prochaine fois avec Échap	Beim nächsten Beenden mit Esc nachfragen	Confirmar la próxima vez que salga con Esc
+Confirm exit with a right click	右键退出截图时确认	按右鍵結束截圖時確認	右クリックで終了するときに確認する	마우스 오른쪽 버튼으로 종료할 때 확인	Confirmer la sortie par clic droit	Beenden per Rechtsklick bestätigen	Confirmar al salir con el botón derecho
+Discard changes and leave the editor?	退出编辑并放弃本次修改？	退出編輯並捨棄這次修改？	今回の変更を破棄して編集を終了しますか？	변경 사항을 버리고 편집을 종료할까요?	Abandonner les modifications et quitter la retouche ?	Änderungen verwerfen und den Editor schließen?	¿Descartar los cambios y salir del editor?
+Keep editing	继续编辑	繼續編輯	編集を続ける	편집 계속	Continuer la retouche	Weiter bearbeiten	Seguir editando
+Enter the full path of an existing folder.	请输入已有文件夹的完整路径。	請輸入現有資料夾的完整路徑。	既存フォルダーのフルパスを入力してください。	기존 폴더의 전체 경로를 입력하세요.	Saisissez le chemin complet d’un dossier existant.	Vollständigen Pfad eines vorhandenen Ordners eingeben.	Introduzca la ruta completa de una carpeta existente.

@@ -12,6 +12,17 @@ pub inline fn pack_bgra(r: u8, g: u8, b: u8, a: u8) u32 {
     return (@as(u32, a) << 24) | (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
 }
 
+// The palette, picker and clipboard all use uppercase, six-digit RGB.
+pub fn hex_rgb(rgb: u32) [6]u8 {
+    var out: [6]u8 = undefined;
+    var value = rgb;
+    for (0..out.len) |i| {
+        out[out.len - 1 - i] = "0123456789ABCDEF"[value & 15];
+        value >>= 4;
+    }
+    return out;
+}
+
 // Convert 0xRRGGBB color and alpha to an opaque or premultiplied BGRA pixel.
 pub inline fn color_to_bgra(color_rgb: u32, alpha: u8) u32 {
     const b: u32 = color_rgb & 0xFF;

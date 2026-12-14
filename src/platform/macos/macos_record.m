@@ -11,6 +11,103 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Carbon/Carbon.h>
 
+/* A nonactivating panel cannot rely on flagsChanged: while another app
+ * has focus. Watch Option only while the pointer is over the controls. */
+@implementation SnipFloatingBar {
+    NSTimer *_watch;
+    NSPoint _grab;
+    BOOL _dragging, _option;
+}
+
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *area in self.trackingAreas) [self removeTrackingArea:area];
+    NSTrackingAreaOptions options = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                                     NSTrackingActiveAlways | NSTrackingInVisibleRect;
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds options:options owner:self userInfo:nil]];
+}
+
+- (NSCursor *)barCursorAt:(NSPoint)point { (void)point; return NSCursor.arrowCursor; }
+
+- (void)stopWatching {
+    [_watch invalidate];
+    _watch = nil;
+    _dragging = _option = NO;
+    if (self.window.visible) [self barCursorAt:NSMakePoint(-1, -1)];
+    [NSCursor.arrowCursor set];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    if (!window && _watch) [self stopWatching];
+    [super viewWillMoveToWindow:window];
+}
+
+- (void)hoverAt:(NSPoint)point flags:(NSEventModifierFlags)flags {
+    if (_dragging) return;
+    NSPoint local = [self convertPoint:point fromView:nil];
+    if (!NSPointInRect(local, self.bounds)) return [self stopWatching];
+    _option = (flags & NSEventModifierFlagOption) != 0;
+    NSCursor *cursor = [self barCursorAt:_option ? NSMakePoint(-1, -1) : local];
+    [(_option ? NSCursor.openHandCursor : cursor) set];
+    if (!_watch) _watch = [NSTimer scheduledTimerWithTimeInterval:0.032 target:self
+        selector:@selector(checkPointer:) userInfo:nil repeats:YES];
+}
+
+- (void)checkPointer:(NSTimer *)timer {
+    (void)timer;
+    NSWindow *panel = self.window;
+    if (!panel.visible || panel.ignoresMouseEvents) return [self stopWatching];
+    if (_dragging) {
+        if (!(NSEvent.pressedMouseButtons & 1)) [self endBarDrag];
+    } else if (_option != ((NSEvent.modifierFlags & NSEventModifierFlagOption) != 0)) {
+        [self hoverAt:panel.mouseLocationOutsideOfEventStream flags:NSEvent.modifierFlags];
+    }
+}
+
+- (void)mouseMoved:(NSEvent *)event { [self hoverAt:event.locationInWindow flags:event.modifierFlags]; }
+- (void)mouseEntered:(NSEvent *)event { [self mouseMoved:event]; }
+- (void)mouseExited:(NSEvent *)event { (void)event; if (!_dragging) [self stopWatching]; }
+
+- (void)flagsChanged:(NSEvent *)event {
+    if (_watch) [self hoverAt:self.window.mouseLocationOutsideOfEventStream flags:event.modifierFlags];
+    [super flagsChanged:event];
+}
+
+- (BOOL)beginBarDrag:(NSEvent *)event background:(BOOL)background {
+    if (!background && !(event.modifierFlags & NSEventModifierFlagOption)) return NO;
+    [self hoverAt:event.locationInWindow flags:NSEventModifierFlagOption];
+    _grab = event.locationInWindow;
+    _dragging = YES;
+    [NSCursor.closedHandCursor set];
+    return YES;
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    if (!_dragging) return [self mouseMoved:event];
+    NSPoint p = NSEvent.mouseLocation;
+    _placed = YES;
+    [self.window setFrameOrigin:NSMakePoint(p.x - _grab.x, p.y - _grab.y)];
+    [NSCursor.closedHandCursor set];
+}
+
+- (BOOL)endBarDrag {
+    if (!_dragging) return NO;
+    _dragging = NO;
+    NSWindow *panel = self.window;
+    NSRect r = panel.frame;
+    NSRect work = (panel.screen ?: NSScreen.mainScreen).visibleFrame;
+    NSPoint pos = NSMakePoint(fmax(NSMinX(work), fmin(NSMinX(r), NSMaxX(work) - NSWidth(r))),
+                              fmax(NSMinY(work), fmin(NSMinY(r), NSMaxY(work) - NSHeight(r))));
+    if (!NSEqualPoints(pos, r.origin)) [panel setFrameOrigin:pos];
+    [self hoverAt:panel.mouseLocationOutsideOfEventStream flags:NSEvent.modifierFlags];
+    return YES;
+}
+
+@end
+
 /* The ready bar takes local keys only. A live recording must leave keyboard
  * focus with the application being recorded. */
 @interface SnipRecordPanel : NSPanel
@@ -28,12 +125,12 @@ typedef struct {
     float frames[MixFrames][2];
 } AudioMix;
 
-@interface SnipRecordView : NSView <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate> {
+@interface SnipRecordView : SnipFloatingBar <SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate> {
     snip_record_bar_t _bar;
     snip_settings_t _prefs;
     NSScreen *_screen;
     NSRect _region, _screenFrame, _selection;
-    NSPanel *_guide[4], *_popup;
+    NSPanel *_guide[4], *_popup, *_pan;
     NSPanel *_panel;
     NSTimer *_timer;
     CGFloat _scale;
@@ -43,6 +140,10 @@ typedef struct {
 
     SCStream *_stream;
     SCStreamConfiguration *_config;
+    SCContentFilter *_filter;
+    BOOL _updating, _moved;
+    CMTime _awaited;
+    NSString *_folder, *_stem;
     NSURL *_file;
     BOOL _starting, _discard, _quitting, _noticesPaused;
 
@@ -58,8 +159,8 @@ typedef struct {
     CMBlockBufferRef _silence;
     FILE *_gifFile;
     int64_t _gifTicks;
-    CMTime _origin, _cut, _pauseTime, _last;
-    BOOL _gif, _paused, _muted, _failed, _closed;
+    CMTime _origin, _cut, _pauseTime, _last, _after;
+    BOOL _gif, _paused, _muted, _failed, _closed, _pending;
 }
 - (void)present:(NSScreen *)screen region:(snip_rect_t)region gif:(BOOL)gif;
 - (void)finish:(BOOL)discard;
@@ -71,9 +172,14 @@ typedef struct {
 - (void)dragFrame:(int)edges selection:(NSRect)r dx:(CGFloat)dx dy:(CGFloat)dy;
 - (void)positionBar;
 - (void)updateFrame;
+- (void)checkPan;
+- (void)updatePopup;
+- (void)resumeVideo;
 @end
 
 static SnipRecordView *g_recording;
+/* The host owns Carbon registration. The standalone encoder has none. */
+bool (*macos_pause_shortcut)(bool enable);
 
 static CMTime host_time(void) {
     return CMClockGetTime(CMClockGetHostTimeClock());
@@ -85,14 +191,14 @@ static OSType recording_format(bool gif, bool clicks) {
     return gif || clicks ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 }
 
-/* Four thin windows leave the interior completely untouched, even when an
- * application below the selection accepts drag or wheel events. */
+/* Four thin guides leave the interior untouched. A separate nonactivating
+ * panel receives Option-drags without making the guides part of the movie. */
 enum { EdgeLeft = 1, EdgeBottom = 2, EdgeRight = 4, EdgeTop = 8, EdgeMove = 15 };
 
 @interface SnipRecordEdge : NSView {
 @package
     __weak SnipRecordView *_owner;
-    int _side;
+    int _side, _drag;
     BOOL _edit, _paused;
 }
 @end
@@ -104,12 +210,15 @@ static NSColor *accent(void) {
 @implementation SnipRecordEdge {
     NSPoint _start;
     NSRect _selection;
-    int _drag;
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 
 - (void)resetCursorRects {
+    if (_side == EdgeMove) {
+        [self addCursorRect:self.bounds cursor:_drag ? NSCursor.closedHandCursor : NSCursor.openHandCursor];
+        return;
+    }
     if (!_edit) return;
     BOOL horizontal = _side == EdgeTop || _side == EdgeBottom;
     [self addCursorRect:self.bounds cursor:horizontal ? NSCursor.resizeUpDownCursor : NSCursor.resizeLeftRightCursor];
@@ -119,10 +228,14 @@ static NSColor *accent(void) {
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    if (!_edit) return;
+    if (_side == EdgeMove) {
+        if (!(event.modifierFlags & NSEventModifierFlagOption)) return [_owner checkPan];
+        [NSCursor.closedHandCursor set];
+    } else if (!_edit) return;
     _selection = [_owner frameSelection];
     _start = [self.window convertPointToScreen:event.locationInWindow];
     _drag = _side;
+    if (_side == EdgeMove) return;
     if (_side == EdgeTop && fabs(_start.x - NSMidX(_selection)) <= NSWidth(_selection) / 6) _drag = EdgeMove;
     else if (_side == EdgeTop || _side == EdgeBottom) {
         if (_start.x < NSMinX(_selection) + 18) _drag |= EdgeLeft;
@@ -134,13 +247,21 @@ static NSColor *accent(void) {
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (!_edit || !_drag) return;
+    if (!_drag || (!_edit && _side != EdgeMove)) return;
     NSPoint p = [self.window convertPointToScreen:event.locationInWindow];
     [_owner dragFrame:_drag selection:_selection dx:p.x - _start.x dy:p.y - _start.y];
+    if (_side == EdgeMove) [NSCursor.closedHandCursor set];
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    (void)event;
+    _drag = 0;
+    if (_side == EdgeMove) [_owner checkPan];
 }
 
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
+    if (_side == EdgeMove) return;
     NSRect r = self.bounds;
     NSColor *base = _edit ? NSColor.whiteColor : [NSColor colorWithWhite:0.23 alpha:1];
     [base setFill];
@@ -185,20 +306,14 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 
 @implementation SnipRecordView
 
-- (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return !_starting && !_bar.live && !_bar.finishing; }
-- (BOOL)acceptsFirstMouse:(NSEvent *)event {
-    (void)event;
-    return YES;
-}
 
 - (void)keyDown:(NSEvent *)event {
     NSEventModifierFlags mods = NSEventModifierFlagCommand | NSEventModifierFlagControl |
                                 NSEventModifierFlagOption | NSEventModifierFlagShift;
     if (NSApp.active && _panel.keyWindow && self.acceptsFirstResponder && !(event.modifierFlags & mods)) {
-        if (event.keyCode == kVK_Escape) return [self performAction:SNIP_REC_CANCEL];
-        if (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter) {
-            if (!event.isARepeat) [self performAction:SNIP_REC_START];
+        if (event.keyCode == kVK_Escape || event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter) {
+            if (!event.isARepeat) [self performAction:event.keyCode == kVK_Escape ? SNIP_REC_CANCEL : SNIP_REC_START];
             return;
         }
     }
@@ -233,8 +348,83 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 - (NSRect)frameSelection { return _selection; }
 - (BOOL)countingDown { return _deadline != 0; }
 
+/* Nonactivating windows don't get flagsChanged: in another app. Poll just the
+ * modifier from the recorder's timer. Never intercept an existing drag. */
+- (void)checkPan {
+    BOOL option = (NSEvent.modifierFlags & NSEventModifierFlagOption) != 0;
+    if (!option && !_pan.visible) return;
+    SnipRecordEdge *view = (SnipRecordEdge *)_pan.contentView;
+    BOOL enabled = !_starting && !_bar.finishing && !snip_core_is_capturing() && !NSApp.modalWindow;
+    if (enabled && view->_drag && (NSEvent.pressedMouseButtons & 1)) return;
+    view->_drag = 0;
+    NSPoint p = NSEvent.mouseLocation;
+    BOOL inside = enabled && option && !NSEvent.pressedMouseButtons && NSPointInRect(p, _region);
+    if (inside) {
+        NSInteger top = [NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0];
+        if (top == _pan.windowNumber)
+            top = [NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:top];
+        NSWindow *own = [NSApp windowWithWindowNumber:top];
+        inside = !own || own == _popup;
+    }
+    if (inside) {
+        /* Bound the backing surface even for full-size Retina recordings. */
+        if (!_pan.visible || !NSPointInRect(p, NSInsetRect(_pan.frame, 16, 16))) {
+            [_pan setFrame:NSIntersectionRect(_region, NSMakeRect(p.x - 96, p.y - 96, 192, 192)) display:YES];
+            [_pan orderFrontRegardless];
+        }
+        if (_deadline) _popup.ignoresMouseEvents = YES;
+        [NSCursor.openHandCursor set];
+    } else if (_pan.visible) {
+        [_pan orderOut:nil];
+        if (_deadline) _popup.ignoresMouseEvents = NO;
+        if (!snip_core_is_capturing() && !NSApp.modalWindow &&
+            (!option || !NSPointInRect(p, _region) || _starting || _bar.finishing)) [NSCursor.arrowCursor set];
+    }
+}
+
+- (CGRect)sourceRect:(NSRect)region {
+    return CGRectMake(NSMinX(region) - NSMinX(_screenFrame), NSMaxY(_screenFrame) - NSMaxY(region),
+                      NSWidth(region), NSHeight(region));
+}
+
+- (void)updateSource {
+    if (!_bar.live || _bar.finishing || _updating || CMTIME_IS_VALID(_awaited)) return;
+    /* _bar.width/height may have been scaled down for the encoder. Keep the
+     * original source size and snap to the same top-left physical pixel. */
+    NSRect r = _region;
+    r.origin = NSMakePoint(NSMinX(_selection), NSMaxY(_selection) - NSHeight(r));
+    BOOL move = !NSEqualRects(r, _region);
+    BOOL cursor = _config.showsCursor;
+    if (!move && cursor == _bar.cursor) return;
+    _updating = YES;
+    _config.sourceRect = [self sourceRect:r];
+    _config.showsCursor = _bar.cursor;
+    if (@available(macOS 15.0, *)) _config.showMouseClicks = _bar.clicks && _bar.cursor;
+    if (move) dispatch_async(_queue, ^{ self->_after = kCMTimePositiveInfinity; });
+    [_stream updateConfiguration:_config completionHandler:^(NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self != g_recording || self->_bar.finishing) return;
+            self->_updating = NO;
+            if (error) {
+                NSBeep();
+                if (move) return [self finish:NO];
+                self->_config.showsCursor = self->_bar.cursor = cursor;
+                self.needsDisplay = YES;
+            } else if (move) {
+                self->_region = r;
+                self->_moved = YES;
+                [self updateFrame];
+                [self positionBar];
+                [self resumeVideo];
+            }
+            [self updateSource];
+        });
+    }];
+}
+
 - (void)dragFrame:(int)edges selection:(NSRect)r dx:(CGFloat)dx dy:(CGFloat)dy {
-    if (!self.acceptsFirstResponder || _deadline) return;
+    if (_starting || _bar.finishing || snip_core_is_capturing() || NSApp.modalWindow ||
+        ((_deadline || _bar.live) && edges != EdgeMove)) return;
     NSRect m = _screenFrame;
     CGFloat min = 32 / _scale;
     dx = round(dx * _scale) / _scale;
@@ -250,13 +440,15 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         if (edges & EdgeTop) top = fmin(NSMaxY(m), fmax(top + dy, y + min));
         _selection = NSMakeRect(x, y, right - x, top - y);
     }
+    if (_bar.live) return [self updateSource];
     [self updateFrame];
-    [self positionBar];
+    if (_deadline) [self updatePopup];
+    else [self positionBar];
 }
 
 - (void)updateFrame {
     BOOL edit = !_deadline && !_bar.live && !_starting;
-    if (edit) {
+    if (edit || _deadline) {
         int mask = _bar.format == 1 ? ~0 : ~1;
         _bar.width = MAX(2, (int)lround(NSWidth(_selection) * _scale) & mask);
         _bar.height = MAX(2, (int)lround(NSHeight(_selection) * _scale) & mask);
@@ -294,27 +486,33 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 - (void)updatePopup {
     int32_t cx = 0;
     BOOL cd = _deadline != 0;
-    const char *hint = cd || _starting ? NULL : snip_core_record_hint(&_bar, _scale, &cx);
+    bool hasShortcut = _bar.hover != SNIP_REC_PAUSE ||
+                       (!cd && !_starting && macos_pause_shortcut && macos_pause_shortcut(true));
+    const char *hint = cd || _starting ? NULL : snip_core_record_hint(&_bar, _scale, hasShortcut, &cx);
     if (!cd && !hint) {
         [_popup orderOut:nil];
         return;
     }
     NSButton *label = (NSButton *)_popup.contentView;
-    label.font = cd ? [NSFont boldSystemFontOfSize:46] : [NSFont systemFontOfSize:12];
-    label.title = cd ? [NSString stringWithFormat:@"%d", _remaining] : [NSString stringWithUTF8String:hint];
     BOOL dark = snip_core_is_dark_theme();
-    _popup.ignoresMouseEvents = !cd;
+    _popup.appearance = [NSAppearance appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+    /* Button tint does not reliably color a borderless button's title. */
+    NSString *text = cd ? [NSString stringWithFormat:@"%d", _remaining] : [NSString stringWithUTF8String:hint];
+    label.attributedTitle = [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName: cd ? [NSFont boldSystemFontOfSize:46] : [NSFont systemFontOfSize:12],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:dark ? 0.94 : 0.12 alpha:1]
+    }];
+    _popup.ignoresMouseEvents = !cd || _pan.visible;
     _popup.alphaValue = cd ? 232.0 / 255.0 : 1;
     _popup.backgroundColor = [NSColor colorWithWhite:dark ? 0.17 : 1 alpha:1];
-    label.contentTintColor = [NSColor colorWithWhite:dark ? 0.94 : 0.12 alpha:1];
     label.layer.borderColor = cd ? accent().CGColor : [NSColor colorWithWhite:dark ? 0.35 : 0.55 alpha:1].CGColor;
     label.layer.borderWidth = cd ? 2 : 1 / _scale;
     NSRect r;
     if (cd) {
         r = NSMakeRect(NSMidX(_region) - 46, NSMidY(_region) - 46, 92, 92);
     } else {
-        NSRect bar = _panel.frame, work = _screen.visibleFrame;
-        CGFloat width = ceil([label.title sizeWithAttributes:@{NSFontAttributeName:label.font}].width) + 14;
+        NSRect bar = _panel.frame, work = (_panel.screen ?: _screen).visibleFrame;
+        CGFloat width = ceil(label.attributedTitle.size.width) + 14;
         CGFloat x = NSMinX(bar) + cx / _scale - width / 2;
         CGFloat y = NSMinY(bar) - 28;
         if (y < NSMinY(work) + 4) y = NSMaxY(bar) + 4;
@@ -337,6 +535,11 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         x = NSMaxX(work) - w - 14;
         y = NSMinY(work) + 14;
     }
+    if (self.placed) {
+        work = (_panel.screen ?: _screen).visibleFrame;
+        x = NSMinX(_panel.frame);
+        y = NSMaxY(_panel.frame) - h;
+    }
     x = fmax(NSMinX(work) + 4, fmin(x, NSMaxX(work) - w - 4));
     y = fmax(NSMinY(work) + 4, fmin(y, NSMaxY(work) - h - 4));
     [_panel setFrame:NSMakeRect(x, y, w, h) display:YES];
@@ -348,6 +551,9 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     _screenFrame = screen.frame;
     _scale = fmax(1, screen.backingScaleFactor);
     _prefs = snip_core_settings();
+    /* Another screenshot can change the foreground app and the save folder. */
+    _folder = [NSString stringWithUTF8String:snip_core_output_dir(true)];
+    _stem = macos_capture_stem();
     _bar.width = region.right - region.left;
     _bar.height = region.bottom - region.top;
     _bar.format = gif || _prefs.rec_format == 1 ? 1 : 0;
@@ -372,6 +578,13 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         _guide[i] = p;
     }
     _popup = auxiliary_panel(NSFloatingWindowLevel + 2);
+    _pan = auxiliary_panel(NSFloatingWindowLevel);
+    _pan.opaque = NO;
+    _pan.backgroundColor = [NSColor colorWithWhite:0 alpha:1.0 / 255];
+    SnipRecordEdge *move = [[SnipRecordEdge alloc] initWithFrame:_pan.contentView.bounds];
+    move->_owner = self;
+    move->_side = EdgeMove;
+    _pan.contentView = move;
     NSButton *label = [NSButton buttonWithTitle:@"" target:self action:@selector(skipCountdown:)];
     label.bordered = NO;
     label.wantsLayer = YES;
@@ -390,52 +603,33 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     [_panel makeFirstResponder:self];
     if (NSApp.active) [_panel makeKeyAndOrderFront:nil];
     else [_panel orderFrontRegardless];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:0.032 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
 }
 
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    for (NSTrackingArea *area in self.trackingAreas) [self removeTrackingArea:area];
-    NSTrackingAreaOptions options = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
-                                     NSTrackingActiveAlways | NSTrackingInVisibleRect;
-    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds options:options owner:self userInfo:nil]];
-}
-
-- (int)controlAt:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+- (int)controlAt:(NSPoint)p {
     if (!NSPointInRect(p, self.bounds)) return 0;
     return snip_core_record_bar(&_bar, _scale, (int)(p.x * _scale), (int)(p.y * _scale), NULL);
 }
 
-- (void)mouseMoved:(NSEvent *)event {
-    int hit = [self controlAt:event];
-    [(hit ? NSCursor.arrowCursor : NSCursor.openHandCursor) set];
-    if (_bar.hover == hit) return;
-    _bar.hover = hit;
-    [self updatePopup];
-    self.needsDisplay = YES;
-}
-
-- (void)mouseExited:(NSEvent *)event {
-    (void)event;
-    [NSCursor.arrowCursor set];
-    _bar.hover = 0;
-    [self updatePopup];
-    self.needsDisplay = YES;
+- (NSCursor *)barCursorAt:(NSPoint)p {
+    int hit = [self controlAt:p];
+    if (_bar.hover != hit) {
+        _bar.hover = hit;
+        [self updatePopup];
+        self.needsDisplay = YES;
+    }
+    return hit ? NSCursor.arrowCursor : NSCursor.openHandCursor;
 }
 
 - (void)mouseDown:(NSEvent *)event {
-    _bar.pressed = [self controlAt:event];
+    int hit = [self controlAt:[self convertPoint:event.locationInWindow fromView:nil]];
+    _bar.pressed = [self beginBarDrag:event background:!hit] ? 0 : hit;
     self.needsDisplay = YES;
-    if (!_bar.pressed) {
-        [_popup orderOut:nil];
-        [NSCursor.closedHandCursor push];
-        [_panel performWindowDragWithEvent:event];
-        [NSCursor pop];
-    }
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    int action = [self controlAt:event];
+    if ([self endBarDrag]) return;
+    int action = [self controlAt:[self convertPoint:event.locationInWindow fromView:nil]];
     int pressed = _bar.pressed;
     _bar.pressed = 0;
     self.needsDisplay = YES;
@@ -454,6 +648,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     if (_starting && !_stream) dispatch_async(_queue, ^{ [self closeInput]; });
     if (_noticesPaused) macos_pause_notices(NO);
     for (int i = 0; i < 4; ++i) [_guide[i] close];
+    [_pan close];
     [_popup close];
     [_panel close];
     _panel.contentView = nil;
@@ -477,15 +672,13 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     NSError *error = nil;
     BOOL keep = NO;
     if (ok && !_discard) {
-        NSString *folder = [NSString stringWithUTF8String:snip_core_output_dir(true)];
-        NSString *stem = macos_capture_stem();
         keep = YES;
-        for (int i = 0; folder.length && i < 1000; ++i) {
-            NSString *name = i ? [NSString stringWithFormat:@"%@_%d", stem, i] : stem;
-            NSString *path = [folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:_file.pathExtension]];
+        for (int i = 0; _folder.length && i < 1000; ++i) {
+            NSString *name = i ? [NSString stringWithFormat:@"%@_%d", _stem, i] : _stem;
+            NSString *path = [_folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:_file.pathExtension]];
             if ([files moveItemAtURL:_file toURL:[NSURL fileURLWithPath:path] error:&error]) {
                 keep = NO;
-                macos_notice(macos_label("Recording saved"));
+                macos_saved("Recording saved", path);
                 break;
             }
             if (![error.domain isEqualToString:NSCocoaErrorDomain] || error.code != NSFileWriteFileExistsError) break;
@@ -707,14 +900,17 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     if (type == SCStreamOutputTypeAudio) return [self writeAudio:sample mic:NO];
     if (_closed || _paused || _failed || !CMSampleBufferDataIsReady(sample)) return;
     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
-    if (!CMTIME_IS_NUMERIC(pts)) return;
+    if (!CMTIME_IS_NUMERIC(pts) || (CMTIME_IS_VALID(_after) && CMTimeCompare(pts, _after) < 0)) return;
     CFArrayRef info = CMSampleBufferGetSampleAttachmentsArray(sample, false);
     if (info && CFArrayGetCount(info)) {
         NSDictionary *item = (__bridge NSDictionary *)CFArrayGetValueAtIndex(info, 0);
         NSInteger status = [item[SCStreamFrameInfoStatus] integerValue];
         if (status != SCFrameStatusComplete && status != SCFrameStatusStarted) return;
     }
-    CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sample);
+    [self writeFrame:CMSampleBufferGetImageBuffer(sample) at:pts];
+}
+
+- (void)writeFrame:(CVPixelBufferRef)frame at:(CMTime)pts {
     if (!frame || CVPixelBufferGetWidth(frame) != (size_t)_bar.width ||
         CVPixelBufferGetHeight(frame) != (size_t)_bar.height) return;
     OSType format = CVPixelBufferGetPixelFormatType(frame);
@@ -732,15 +928,62 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             !snip_core_rec_feed(CVPixelBufferGetBaseAddress(frame), (int32_t)CVPixelBufferGetBytesPerRow(frame) / 4)) _failed = YES;
         CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
     } else {
-        if (_audio) {
-            if (_tail) CVPixelBufferRelease(_tail);
-            _tail = CVPixelBufferRetain(frame);
-        }
-        if (!_video.readyForMoreMediaData) return;
-        if (![_adaptor appendPixelBuffer:frame withPresentationTime:time]) _failed = YES;
+        /* A stationary desktop may never send another complete frame. Keep
+         * only the newest change while the encoder is full, at its own PTS. */
+        _pending = !_video.readyForMoreMediaData;
+        if (_tail) CVPixelBufferRelease(_tail);
+        _tail = _pending || _audio ? CVPixelBufferRetain(frame) : NULL;
+        if (!_pending && ![_adaptor appendPixelBuffer:frame withPresentationTime:time]) _failed = YES;
     }
     _last = time;
+    /* Give each confirmed position a frame before requesting another one.
+     * Otherwise continuous drag events can starve the encoder indefinitely. */
+    if (CMTIME_IS_VALID(_after) && !_failed) {
+        CMTime from = _after;
+        _after = kCMTimeInvalid;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self == g_recording && !CMTimeCompare(self->_awaited, from)) {
+                self->_awaited = kCMTimeInvalid;
+                [self updateSource];
+            }
+        });
+    }
     if (_failed) dispatch_async(dispatch_get_main_queue(), ^{ [self finish:NO]; });
+}
+
+/* An idle desktop may deliver the only changed frame before the new crop is
+ * acknowledged, or while paused. Request one fresh frame only if the stream
+ * didn't supply one. A newer crop, pause or stop invalidates the request. */
+- (void)resumeVideo {
+    if (_bar.paused || !_moved) return;
+    CMTime from = _awaited = host_time();
+    CGRect rect = _config.sourceRect;
+    OSType format = _config.pixelFormat;
+    BOOL cursor = _config.showsCursor;
+    dispatch_async(_queue, ^{ self->_after = from; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 8), _queue, ^{
+        if (self->_closed || self->_paused || self->_failed || CMTimeCompare(self->_after, from)) return;
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        cfg.sourceRect = rect;
+        cfg.width = self->_bar.width;
+        cfg.height = self->_bar.height;
+        cfg.pixelFormat = format;
+        cfg.showsCursor = cursor;
+        [SCScreenshotManager captureSampleBufferWithFilter:self->_filter configuration:cfg
+            completionHandler:^(CMSampleBufferRef sample, NSError *error) {
+                CVPixelBufferRef frame = error || !sample ? NULL : CMSampleBufferGetImageBuffer(sample);
+                if (frame) CVPixelBufferRetain(frame);
+                dispatch_async(self->_queue, ^{
+                    if (!self->_closed && !self->_paused && !self->_failed && !CMTimeCompare(self->_after, from)) {
+                        if (frame) [self writeFrame:frame at:from];
+                        if (!CMTimeCompare(self->_after, from)) dispatch_async(dispatch_get_main_queue(), ^{
+                            if (self == g_recording && !CMTimeCompare(self->_awaited, from)) [self finish:NO];
+                        });
+                    }
+                    if (frame) CVPixelBufferRelease(frame);
+                });
+            }];
+    });
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
@@ -813,12 +1056,16 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         return;
     }
     NSMutableArray *exclude = [NSMutableArray array];
+    BOOL panExcluded = NO;
     for (SCWindow *window in content.windows) {
-        BOOL own = window.windowID == _panel.windowNumber || window.windowID == _popup.windowNumber;
+        BOOL pan = window.windowID == _pan.windowNumber;
+        panExcluded |= pan;
+        BOOL own = pan || window.windowID == _panel.windowNumber || window.windowID == _popup.windowNumber;
         for (int i = 0; !own && i < 4; ++i) own = window.windowID == _guide[i].windowNumber;
         if (own) [exclude addObject:window];
     }
-    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:exclude];
+    if (!panExcluded) _pan.backgroundColor = NSColor.clearColor;
+    SCContentFilter *filter = _filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:exclude];
     _gif = _bar.format == 1;
     if (_gif) _bar.audio = 0;
     double ratio = fmin(1.0, 4096.0 / MAX(_bar.width, _bar.height));
@@ -826,8 +1073,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     _bar.width = MAX(2, (int)(_bar.width * ratio) & mask);
     _bar.height = MAX(2, (int)(_bar.height * ratio) & mask);
     _config = [[SCStreamConfiguration alloc] init];
-    _config.sourceRect = CGRectMake(NSMinX(_region) - NSMinX(_screen.frame), NSMaxY(_screen.frame) - NSMaxY(_region),
-                                    _region.size.width, _region.size.height);
+    _config.sourceRect = [self sourceRect:_region];
     _config.width = _bar.width;
     _config.height = _bar.height;
     _config.minimumFrameInterval = CMTimeMake(1, _bar.fps);
@@ -882,6 +1128,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             }
             self->_started = CACurrentMediaTime();
             self->_bar.live = true;
+            if (macos_pause_shortcut) macos_pause_shortcut(true);
             self->_bar.hover = 0;
             [self updateFrame];
             if (self->_panel.keyWindow) [self->_panel orderOut:nil];
@@ -894,6 +1141,8 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 
 - (void)tick:(NSTimer *)timer {
     (void)timer;
+    [self checkPan];
+    if (!_deadline && !_bar.live) return;
     double now = CACurrentMediaTime();
     if (_deadline) {
         int remaining = MAX(0, (int)ceil(_deadline - now));
@@ -920,6 +1169,8 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 - (void)finish:(BOOL)discard {
     if (_bar.finishing) return;
     _bar.finishing = true;
+    [self checkPan];
+    if (macos_pause_shortcut) macos_pause_shortcut(false);
     [_popup orderOut:nil];
     _discard = discard;
     [_timer invalidate];
@@ -929,6 +1180,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         return;
     }
     CMTime end = host_time();
+    if (_moved) dispatch_async(_queue, ^{ self->_after = kCMTimePositiveInfinity; });
     [_stream stopCaptureWithCompletionHandler:^(NSError *error) {
         (void)error;
         dispatch_async(self->_queue, ^{ [self finalizeFile:end]; });
@@ -939,7 +1191,16 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     /* With an empty or muted audio track AVAssetWriter can truncate a
      * stationary desktop at the last changed frame, ignoring the end time. */
     CMTime tailTime = CMTimeSubtract(stop, CMTimeMake(1, _bar.fps));
-    if (_tail && _video.readyForMoreMediaData && CMTimeCompare(tailTime, _last) > 0) {
+    BOOL extend = _audio && CMTimeCompare(tailTime, _last) > 0;
+    if (_pending && _writer.status == AVAssetWriterStatusWriting) {
+        _pending = NO;
+        if (![_adaptor appendPixelBuffer:_tail withPresentationTime:_last]) {
+            if (_writer.status == AVAssetWriterStatusWriting) [_writer cancelWriting];
+        } else if (extend && !_video.readyForMoreMediaData) {
+            return; /* The ready callback will resume with the duration frame. */
+        }
+    }
+    if (extend && _tail && _writer.status == AVAssetWriterStatusWriting && _video.readyForMoreMediaData) {
         [_adaptor appendPixelBuffer:_tail withPresentationTime:tailTime];
     }
     if (_tail) CVPixelBufferRelease(_tail);
@@ -978,7 +1239,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         [_audio markAsFinished];
         /* A burst of changes just before stop may still fill the encoder.
          * Wait off the main thread for the final slot instead of dropping it. */
-        if (_tail && !_video.readyForMoreMediaData) {
+        if (_tail && (_pending || !_video.readyForMoreMediaData)) {
             [_video requestMediaDataWhenReadyOnQueue:_queue usingBlock:^{ [self finishMovie:stop]; }];
         } else [self finishMovie:stop];
         return;
@@ -1032,9 +1293,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             break;
         case SNIP_REC_CURSOR:
             _bar.cursor = !_bar.cursor;
-            _config.showsCursor = _bar.cursor;
-            if (@available(macOS 15.0, *)) _config.showMouseClicks = _bar.clicks && _bar.cursor;
-            if (_stream) [_stream updateConfiguration:_config completionHandler:nil];
+            [self updateSource];
             break;
         case SNIP_REC_CLICK:
             if (@available(macOS 15.0, *)) {
@@ -1043,9 +1302,6 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             break;
         case SNIP_REC_TIMER: _bar.countdown = _bar.countdown ? 0 : (_prefs.rec_countdown ?: 3); break;
         case SNIP_REC_START:
-            if (!_timer) {
-                _timer = [NSTimer scheduledTimerWithTimeInterval:0.1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
-            }
             if (_bar.countdown && !_deadline) {
                 _remaining = _bar.countdown;
                 _deadline = CACurrentMediaTime() + _remaining;
@@ -1055,6 +1311,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             } else {
                 _deadline = 0;
                 _starting = YES;
+                [self checkPan];
                 _noticesPaused = YES;
                 macos_pause_notices(YES);
                 _panel.alphaValue = 1;
@@ -1079,15 +1336,21 @@ static NSPanel *auxiliary_panel(NSInteger level) {
         case SNIP_REC_PAUSE: {
             _bar.paused = !_bar.paused;
             [self updateFrame];
-            BOOL pause = _bar.paused;
+            BOOL pause = _bar.paused, moved = _moved;
             CMTime now = host_time();
             if (pause) _pausedAt = CACurrentMediaTime();
             else _started += CACurrentMediaTime() - _pausedAt;
             dispatch_async(_queue, ^{
-                if (pause) self->_pauseTime = now;
-                else self->_cut = CMTimeAdd(self->_cut, CMTimeSubtract(now, self->_pauseTime));
+                if (pause) {
+                    self->_pauseTime = now;
+                    if (moved) self->_after = kCMTimePositiveInfinity;
+                } else self->_cut = CMTimeAdd(self->_cut, CMTimeSubtract(now, self->_pauseTime));
                 self->_paused = pause;
             });
+            if (pause) {
+                _awaited = kCMTimeInvalid;
+                [self updateSource];
+            } else if (!_updating || NSEqualRects(_config.sourceRect, [self sourceRect:_region])) [self resumeVideo];
             break;
         }
         case SNIP_REC_DISCARD: [self finish:YES]; return;

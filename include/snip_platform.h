@@ -25,6 +25,12 @@ typedef void (*snip_ocr_callback_t)(const char *text_utf8,
                                     bool ok,
                                     void *user_data);
 
+typedef enum {
+    SNIP_EXIT_ESC,
+    SNIP_EXIT_RIGHT,
+    SNIP_EXIT_CLOSE
+} snip_exit_source_t;
+
 /* Virtual table of OS-specific services consumed by the shared Zig core. */
 typedef struct {
     void *context;
@@ -156,8 +162,8 @@ typedef struct {
                                 snip_ocr_callback_t callback,
                                 void *user_data);
 
-    /* Open the native preferences window driven by the shared schema. */
-    void (*settings_show)(void *context, const snip_pref_schema_t *schema);
+    /* Native views can request a snapshot with snip_core_get_pref_schema. */
+    void (*settings_show)(void *context);
 
     /* Return the per-user configuration file path into out_path. */
     size_t (*config_path)(void *context, char *out_path, size_t out_cap);
@@ -174,14 +180,16 @@ typedef struct {
     void (*ocr_panel)(void *context, int32_t display, snip_rect_t region, const char *text, size_t len);
 
     /* Begin an interactive scrolling long-screenshot capture over the given rect. */
-    void (*long_capture_start)(void *context, int32_t display_index, snip_rect_t region);
+    bool (*long_capture_start)(void *context, int32_t display_index, snip_rect_t region);
 
     /* Begin an interactive screen recording (MP4 or GIF) over the given rect. */
     void (*record_start)(void *context, int32_t display_index, snip_rect_t region, bool as_gif);
 
     /* Modal capture controls leave the session intact when dismissed. */
     bool (*choose_color)(void *context, uint32_t *rgb);
-    bool (*confirm_exit)(void *context);
+    /* Synchronous enumeration. Family names are borrowed for one callback. */
+    void (*list_fonts)(void (*add)(void *, const char *), void *user);
+    bool (*confirm_exit)(void *context, snip_exit_source_t source, bool editing);
     /* HDR PNG output, 0 automatic, 1 save panel, 2 clipboard with SDR fallback,
        3 SDR source notification, 4 encoding error. Buffers are borrowed. */
     bool (*hdr_output)(void *context, const uint8_t *png, size_t length, int32_t mode,
@@ -191,8 +199,14 @@ typedef struct {
     bool (*picker_sample)(void *context, int32_t display, snip_rect_t rect, uint32_t *pixels);
     /* Restart one hover timer on the UI thread. A zero delay cancels it. */
     void (*tooltip_timer)(void *context, uint32_t delay_ms);
-    /* Hosts that can present over the editor close it only after a successful save. */
-    bool save_before_close;
+    /* Hide a frozen overlay for Save As. Restore it only if saving failed or was cancelled. */
+    void (*save_panel)(void *context, bool opening);
+    /* Arrow keys during selection move the real pointer in capture pixels. */
+    void (*nudge_cursor)(void *context, int32_t display, int32_t dx, int32_t dy);
+    /* Zero only when another recording can start. Includes the ready bar. */
+    int (*record_state)(void);
+    /* Absolute offset from the opening position, in display pixels. */
+    bool (*pin_move_editor)(void *context, int32_t dx, int32_t dy);
 } snip_platform_t;
 
 #ifdef __cplusplus

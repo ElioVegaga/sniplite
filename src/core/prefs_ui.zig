@@ -34,8 +34,8 @@ pub const HostAction = enum(u32) {
     manual_update = 13,
     install_ocr = 14,
     remove_ocr = 15,
-    apply_apps = 16,
-    reset_apps = 17,
+    apply_field = 16,
+    reset_field = 17,
 };
 
 // Exact palette computed by pref_palette() in preferences_style.inc.
@@ -177,7 +177,7 @@ const WidgetId = enum(u16) {
     hk_lens,
     hk_color,
     hk_fullscreen = 740,
-    apps_apply,
+    field_apply,
     // Update & About
     upd_check = 900,
     upd_install,
@@ -221,6 +221,7 @@ pub const PrefsUi = struct {
     open_combo_id: WidgetId = .none,
     hovered_combo_row: i32 = -1,
     recording_hk_slot: i32 = -1,
+    temporary: ?*config.TemporaryKeys = null,
     hotkey_conflict: bool = false,
     hotkey_reserved: bool = false,
     editor_labels: [config.EDITOR_COUNT][32]u8 = undefined,
@@ -242,14 +243,15 @@ pub const PrefsUi = struct {
     last_height: i32 = 520,
     last_scale: f32 = 1.0,
     permission_rect: Rect = .{},
-    apps_rect: Rect = .{},
+    field_rect: Rect = .{},
+    field: HostAction = .none,
     update: @import("update.zig").State = .{},
     // push() writes each slot before advancing the readable prefix.
     widgets: [96]Widget = undefined,
     widget_count: usize = 0,
 
     // Scale logical 96-DPI DIP units to physical pixels.
-    inline fn dip(scale: f32, v: f32) i32 {
+    noinline fn dip(scale: f32, v: f32) i32 {
         return @intFromFloat(@round(v * scale));
     }
 
@@ -273,11 +275,19 @@ pub const PrefsUi = struct {
         self.blur();
     }
 
-    // Append a widget into the layout array safely.
-    fn push(self: *PrefsUi, w: Widget) void {
-        if (self.widget_count < self.widgets.len) {
-            self.widgets[self.widget_count] = w;
-            self.widget_count += 1;
+    // Initialize the common defaults once, then fill only the fields used by this row.
+    noinline fn next_widget(self: *PrefsUi) ?*Widget {
+        if (self.widget_count >= self.widgets.len) return null;
+        const w = &self.widgets[self.widget_count];
+        self.widget_count += 1;
+        w.* = .{};
+        return w;
+    }
+
+    fn push(self: *PrefsUi, fields: anytype) void {
+        const w = self.next_widget() orelse return;
+        inline for (comptime std.meta.fieldNames(@TypeOf(fields))) |field| {
+            @field(w, field) = @field(fields, field);
         }
     }
 
@@ -288,7 +298,8 @@ pub const PrefsUi = struct {
         self.last_scale = scale;
         self.widget_count = 0;
         self.permission_rect = .{};
-        self.apps_rect = .{};
+        self.field_rect = .{};
+        self.field = .none;
 
         const locale = i18n.Locale{ .language = cfg.active_language() };
         self.choice_count = 0;
@@ -301,10 +312,10 @@ pub const PrefsUi = struct {
             if (page == 7 and !self.include_permissions_page) continue;
             self.push(.{
                 .kind = .nav,
-                .id = @fromBackingInt(@intCast(@backingInt(WidgetId.nav_general) + page)),
-                .rect = .{ .left = nav_pad_x, .top = ny, .right = rail_w - nav_pad_x, .bottom = ny + nav_h },
-                .label = std.mem.span(i18n.text(cfg.active_language(), @fromBackingInt(@intCast(page)))),
-                .glyph = @fromBackingInt(@intCast(page)),
+                .id = @as(WidgetId, @fromBackingInt(@intCast(@backingInt(WidgetId.nav_general) + page))),
+                .rect = Rect{ .left = nav_pad_x, .top = ny, .right = rail_w - nav_pad_x, .bottom = ny + nav_h },
+                .label = locale.tr(@fromBackingInt(@intCast(page))),
+                .glyph = @as(NavGlyph, @fromBackingInt(@intCast(page))),
                 .selected = self.active_page == page,
                 .in_rail = true,
             });
@@ -323,10 +334,10 @@ pub const PrefsUi = struct {
         var y = dip(scale, 18) - self.scroll_y;
 
         // Page title (23pt semibold).
-        const page_title = std.mem.span(i18n.text(cfg.active_language(), @fromBackingInt(@intCast(self.active_page))));
+        const page_title = locale.tr(@fromBackingInt(@intCast(self.active_page)));
         self.push(.{
             .kind = .title,
-            .rect = .{ .left = x0, .top = y, .right = x0 + pane_w, .bottom = y + dip(scale, 36) },
+            .rect = Rect{ .left = x0, .top = y, .right = x0 + pane_w, .bottom = y + dip(scale, 36) },
             .label = page_title,
         });
         y += dip(scale, 41);
@@ -412,7 +423,7 @@ pub const PrefsUi = struct {
                         self.push(.{
                             .kind = .hotkey,
                             .id = .rec_rate,
-                            .rect = .{ .left = x0 + split, .top = y, .right = x0 + split + field_w, .bottom = y + row_h },
+                            .rect = Rect{ .left = x0 + split, .top = y, .right = x0 + split + field_w, .bottom = y + row_h },
                             .label = locale.tr(.bitrate_kbps),
                             .value_text = if (self.editing_rate and self.rate_len == 0) "100 - 200000" else self.rate_buf[0..self.rate_len],
                             .selected = self.editing_rate,
@@ -454,9 +465,11 @@ pub const PrefsUi = struct {
                 } else if (self.ocr_state != 2 and self.ocr_state != 4) {
                     self.add_button(x0, &y, btn_w, row_h, gap, .ocr_install, locale.tr(.ocr_get));
                 }
-                y += dip(scale, 6);
-                self.add_check(x0, &y, pane_w, row_h, gap, .ocr_enabled, locale.tr(.enable_ocr_recognition_and_quick), cfg.ocr_enabled);
-                self.add_check(x0, &y, pane_w, row_h, gap, .ocr_table, locale.tr(.preserve_table_columns_automatically_tab), cfg.ocr_preserve_table);
+                if (self.ocr_state == 1 or self.ocr_state == 4) {
+                    y += dip(scale, 6);
+                    self.add_check(x0, &y, pane_w, row_h, gap, .ocr_enabled, locale.tr(.enable_ocr_recognition_and_quick), cfg.ocr_enabled);
+                    self.add_check(x0, &y, pane_w, row_h, gap, .ocr_table, locale.tr(.preserve_table_columns_automatically_tab), cfg.ocr_preserve_table);
+                }
             },
             6 => {
                 // PG_HOTKEYS
@@ -480,7 +493,7 @@ pub const PrefsUi = struct {
                     else
                         locale.editor_name(@fromBackingInt(@intCast(index + 1)));
                     const shortcut = if (global)
-                        cfg.hotkey_slice(i)
+                        cfg.effective_key(self.temporary, i)
                     else
                         cfg.editor_label(@fromBackingInt(@intCast(index + 1)), &self.editor_labels[index]);
                     const selected = self.recording_hk_slot == @as(i32, @intCast(i));
@@ -492,8 +505,8 @@ pub const PrefsUi = struct {
                         shortcut;
                     self.push(.{
                         .kind = .hotkey,
-                        .id = @fromBackingInt(@intCast(@backingInt(WidgetId.hk_slot_0) + i)),
-                        .rect = .{ .left = x0 + split, .top = y, .right = x0 + split + @min(dip(scale, 220), field_w), .bottom = y + row_h },
+                        .id = @as(WidgetId, @fromBackingInt(@intCast(@backingInt(WidgetId.hk_slot_0) + i))),
+                        .rect = Rect{ .left = x0 + split, .top = y, .right = x0 + split + @min(dip(scale, 220), field_w), .bottom = y + row_h },
                         .label = label,
                         .value_text = val,
                         .enabled = !global or self.unavailable_hotkeys & (@as(u32, 1) << @intCast(i)) == 0,
@@ -505,8 +518,9 @@ pub const PrefsUi = struct {
                 if (!self.include_permissions_page) self.add_check(x0, &y, pane_w, row_h, gap, .hk_fullscreen, locale.tr(.yield_global_hotkeys_while_a), cfg.yield_hotkey_fullscreen);
                 self.add_heading_help(platform, x0, &y, pane_w, scale, locale.tr(.yield_apps), locale.tr(.yield_apps_hint));
                 const apply_w = dip(scale, 110);
-                self.apps_rect = .{ .left = x0, .top = y, .right = x0 + pane_w - apply_w - gap, .bottom = y + row_h };
-                self.add_button(x0 + pane_w - apply_w, &y, apply_w, row_h, gap, .apps_apply, locale.tr(.apply));
+                self.field = .apply_field;
+                self.field_rect = .{ .left = x0, .top = y, .right = x0 + pane_w - apply_w - gap, .bottom = y + row_h };
+                self.add_button(x0 + pane_w - apply_w, &y, apply_w, row_h, gap, .field_apply, locale.tr(.apply));
                 y += dip(scale, 10);
                 self.add_heading(x0, &y, pane_w, scale, locale.tr(.p_gestures));
                 const gestures = [_]struct { i18n.StringId, []const u8 }{
@@ -579,9 +593,9 @@ pub const PrefsUi = struct {
                 widget.rect.top += delta;
                 widget.rect.bottom += delta;
             }
-            if (!self.apps_rect.is_empty()) {
-                self.apps_rect.top += delta;
-                self.apps_rect.bottom += delta;
+            if (!self.field_rect.is_empty()) {
+                self.field_rect.top += delta;
+                self.field_rect.bottom += delta;
             }
             self.scroll_y = clipped;
         }
@@ -589,7 +603,7 @@ pub const PrefsUi = struct {
 
     fn add_heading(self: *PrefsUi, x: i32, y: *i32, w: i32, scale: f32, label: []const u8) void {
         const h = dip(scale, 24);
-        self.push(.{ .kind = .heading, .rect = .{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + h }, .label = label });
+        self.push(.{ .kind = .heading, .rect = Rect{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + h }, .label = label });
         y.* += h + dip(scale, 6);
     }
 
@@ -606,10 +620,10 @@ pub const PrefsUi = struct {
         const lw = measure_label_w(platform, &font_head, label, scale);
         const side = dip(scale, 24);
         const hx = x + @min(lw + dip(scale, 6), w - side);
-        self.push(.{ .kind = .heading, .rect = .{ .left = x, .top = y.*, .right = hx - dip(scale, 2), .bottom = y.* + h }, .label = label });
+        self.push(.{ .kind = .heading, .rect = Rect{ .left = x, .top = y.*, .right = hx - dip(scale, 2), .bottom = y.* + h }, .label = label });
         self.push(.{
             .kind = .help,
-            .rect = .{ .left = hx, .top = y.*, .right = hx + side, .bottom = y.* + side },
+            .rect = Rect{ .left = hx, .top = y.*, .right = hx + side, .bottom = y.* + side },
             .hint = hint,
             .glyph = .help,
         });
@@ -618,7 +632,7 @@ pub const PrefsUi = struct {
 
     fn add_text(self: *PrefsUi, x: i32, y: *i32, w: i32, scale: f32, label: []const u8) void {
         const h = dip(scale, 24);
-        self.push(.{ .kind = .text, .rect = .{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + h }, .label = label });
+        self.push(.{ .kind = .text, .rect = Rect{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + h }, .label = label });
         y.* += h + dip(scale, 4);
     }
 
@@ -626,7 +640,7 @@ pub const PrefsUi = struct {
         self.push(.{
             .kind = .checkbox,
             .id = id,
-            .rect = .{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + row_h },
+            .rect = Rect{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + row_h },
             .label = label,
             .checked = checked,
         });
@@ -642,14 +656,14 @@ pub const PrefsUi = struct {
         self.push(.{
             .kind = .checkbox,
             .id = id,
-            .rect = .{ .left = x, .top = y.*, .right = x + cw, .bottom = y.* + row_h },
+            .rect = Rect{ .left = x, .top = y.*, .right = x + cw, .bottom = y.* + row_h },
             .label = label,
             .checked = checked,
         });
         const hx = x + cw + dip(scale, 2);
         self.push(.{
             .kind = .help,
-            .rect = .{ .left = hx, .top = y.* + @divTrunc(row_h - side, 2), .right = hx + side, .bottom = y.* + @divTrunc(row_h + side, 2) },
+            .rect = Rect{ .left = hx, .top = y.* + @divTrunc(row_h - side, 2), .right = hx + side, .bottom = y.* + @divTrunc(row_h + side, 2) },
             .hint = hint,
             .glyph = .help,
         });
@@ -660,7 +674,7 @@ pub const PrefsUi = struct {
         self.push(.{
             .kind = .radio,
             .id = id,
-            .rect = .{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + row_h },
+            .rect = Rect{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + row_h },
             .label = label,
             .checked = checked,
         });
@@ -672,14 +686,14 @@ pub const PrefsUi = struct {
         self.push(.{
             .kind = .radio,
             .id = id1,
-            .rect = .{ .left = x, .top = y.*, .right = x + half, .bottom = y.* + row_h },
+            .rect = Rect{ .left = x, .top = y.*, .right = x + half, .bottom = y.* + row_h },
             .label = l1,
             .checked = c1,
         });
         self.push(.{
             .kind = .radio,
             .id = id2,
-            .rect = .{ .left = x + half + dip(scale, 12), .top = y.*, .right = x + half * 2 + dip(scale, 12), .bottom = y.* + row_h },
+            .rect = Rect{ .left = x + half + dip(scale, 12), .top = y.*, .right = x + half * 2 + dip(scale, 12), .bottom = y.* + row_h },
             .label = l2,
             .checked = c2,
         });
@@ -710,7 +724,7 @@ pub const PrefsUi = struct {
         self.push(.{
             .kind = .combo,
             .id = id,
-            .rect = .{ .left = x + split, .top = y.*, .right = x + split + field_w, .bottom = y.* + row_h },
+            .rect = Rect{ .left = x + split, .top = y.*, .right = x + split + field_w, .bottom = y.* + row_h },
             .label = label,
             .value_text = if (choices.len > 0) choices[idx] else "",
             .choices = choices,
@@ -723,7 +737,7 @@ pub const PrefsUi = struct {
         self.push(.{
             .kind = .button,
             .id = id,
-            .rect = .{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + row_h },
+            .rect = Rect{ .left = x, .top = y.*, .right = x + w, .bottom = y.* + row_h },
             .label = label,
         });
         y.* += row_h + gap;
@@ -734,10 +748,20 @@ pub const PrefsUi = struct {
         var left = x;
         if (id == .choose_save_dir) {
             const label_w = dip(scale, 120);
-            self.push(.{ .kind = .text, .rect = .{ .left = left, .top = y.*, .right = left + label_w, .bottom = y.* + row_h }, .label = locale.tr(.save_folder) });
+            self.push(.{ .kind = .text, .rect = Rect{ .left = left, .top = y.*, .right = left + label_w, .bottom = y.* + row_h }, .label = locale.tr(.save_folder) });
             left += label_w;
         }
-        self.push(.{ .kind = .text, .rect = .{ .left = left, .top = y.*, .right = x + w - bw - gap, .bottom = y.* + row_h }, .label = path });
+        var area = Rect{ .left = left, .top = y.*, .right = x + w - bw - gap, .bottom = y.* + row_h };
+        if (id == .choose_config_dir) {
+            self.push(.{ .kind = .text, .rect = area, .label = path });
+        } else {
+            self.field = if (id == .choose_rec_dir) .choose_rec_dir else .choose_save_dir;
+            const apply_w = dip(scale, 100);
+            area.right -= apply_w + gap;
+            self.field_rect = area;
+            var row = y.*;
+            self.add_button(area.right + gap, &row, apply_w, row_h, gap, .field_apply, locale.tr(.apply));
+        }
         self.add_button(x + w - bw, y, bw, row_h, gap, id, locale.tr(.change));
     }
 
@@ -746,13 +770,13 @@ pub const PrefsUi = struct {
         self.push(.{
             .kind = .button,
             .id = id1,
-            .rect = .{ .left = x, .top = y.*, .right = x + bw, .bottom = y.* + row_h },
+            .rect = Rect{ .left = x, .top = y.*, .right = x + bw, .bottom = y.* + row_h },
             .label = l1,
         });
         self.push(.{
             .kind = .button,
             .id = id2,
-            .rect = .{ .left = x + bw + dip(scale, 10), .top = y.*, .right = x + bw * 2 + dip(scale, 10), .bottom = y.* + row_h },
+            .rect = Rect{ .left = x + bw + dip(scale, 10), .top = y.*, .right = x + bw * 2 + dip(scale, 10), .bottom = y.* + row_h },
             .label = l2,
         });
         y.* += row_h + gap;
@@ -778,6 +802,19 @@ pub const PrefsUi = struct {
         else
             @max(4, w.rect.top - total_h - dip(self.last_scale, 2));
         return .{ .left = w.rect.left, .top = top, .right = w.rect.right, .bottom = top + total_h };
+    }
+
+    // Native text controls are on top of the canvas. Hide a covered field
+    // without discarding the uncommitted text in the host.
+    pub fn native_field_rect(self: *const PrefsUi) Rect {
+        const r = self.field_rect;
+        if (r.bottom <= 0 or r.top >= self.last_height) return .{};
+        if (self.open_combo_id != .none) {
+            for (self.widgets[0..self.widget_count]) |*w| {
+                if (w.id == self.open_combo_id and !self.combo_popup_rect(w).intersect(r).is_empty()) return .{};
+            }
+        }
+        return r;
     }
 
     // Hit testing and paint share one scrollbar geometry in physical pixels.
@@ -996,12 +1033,17 @@ pub const PrefsUi = struct {
             const text = if (key == 27 or key == 8 or key == 46) "None" else hk.label(&buf) orelse return false;
             if (!std.mem.eql(u8, text, "None")) {
                 for (0..config.HOTKEY_COUNT) |i| {
-                    if (i != slot and std.mem.eql(u8, cfg.hotkey_slice(i), text)) {
+                    // Reject both a current conflict and one that would only
+                    // surface on the next launch after an override expires.
+                    if (i != slot and (std.mem.eql(u8, cfg.effective_key(self.temporary, i), text) or
+                        std.mem.eql(u8, cfg.hotkey_slice(i), text)))
+                    {
                         self.hotkey_conflict = true;
                         return true;
                     }
                 }
             }
+            if (self.temporary) |keys| keys[slot][0] = 0;
             cfg.set_hotkey(slot, text);
             self.recording_hk_slot = -1;
             self.hotkey_conflict = false;
@@ -1113,12 +1155,14 @@ pub const PrefsUi = struct {
             .ocr_remove => return .remove_ocr,
             .upd_manual => return .manual_update,
             .about_github => return .open_github,
-            .apps_apply => return .apply_apps,
+            .field_apply => return .apply_field,
             .restore_defaults => {
                 cfg.restore_page_defaults(self.active_page);
                 out_changed.* = true;
-                if (self.active_page == 6) return .reset_apps;
-                return .none;
+                if (self.active_page == 6) {
+                    if (self.temporary) |keys| @memset(keys, @splat(0));
+                }
+                return if (self.field != .none) .reset_field else .none;
             },
             else => return .none,
         }
@@ -1192,7 +1236,6 @@ pub const PrefsUi = struct {
         const font_body = types.Font{ .pixel_size = 14.0 * scale, .bold = false, .monospace = false };
         const font_head = types.Font{ .pixel_size = 14.0 * scale, .bold = true, .monospace = false };
         const font_title = types.Font{ .pixel_size = 23.0 * scale, .bold = true, .monospace = false };
-        const font_mono = types.Font{ .pixel_size = 13.0 * scale, .bold = false, .monospace = true };
 
         const pad = dip(scale, 26);
         const x0 = rail_w + pad;
@@ -1203,7 +1246,7 @@ pub const PrefsUi = struct {
         };
 
         // 2. Render all laid-out widgets (rail + right paper pane).
-        if (!self.apps_rect.is_empty()) draw.fill_rounded_rect(&pane_surf, self.apps_rect, 5.0 * scale, pal.field, 255);
+        if (!self.field_rect.is_empty()) draw.fill_rounded_rect(&pane_surf, self.field_rect, 5.0 * scale, pal.field, 255);
         for (self.widgets[0..self.widget_count], 0..) |*w, idx| {
             if (w.rect.intersect(clip).is_empty()) continue;
             const target = if (w.in_rail) &surf else &pane_surf;
@@ -1333,7 +1376,7 @@ pub const PrefsUi = struct {
                     if (has_ripple) {
                         self.paint_ripple(target, w.rect, pal.ink, ripple_progress, scale);
                     }
-                    draw_text_aligned(target, platform, &font_mono, w.value_text, w.rect, if (w.enabled or w.selected) pal.ink else 0xDA4949, true);
+                    draw_text_aligned(target, platform, &font_body, w.value_text, w.rect, if (w.enabled or w.selected) pal.ink else 0xDA4949, true);
                 },
                 .help => {
                     const hot = (self.hovered_help_idx == @as(i32, @intCast(idx)));
@@ -1392,7 +1435,7 @@ pub const PrefsUi = struct {
                 const tx = @max(rail_w + dip(scale, 8), @min(hw.rect.left - tw + hw.rect.width(), width - tw - dip(scale, 10)));
                 // Keep the hint clear of the native editor above the canvas.
                 const below = hw.rect.bottom + dip(scale, 4);
-                const over_edit = !self.apps_rect.is_empty() and below < self.apps_rect.bottom and below + th > self.apps_rect.top;
+                const over_edit = !self.field_rect.is_empty() and below < self.field_rect.bottom and below + th > self.field_rect.top;
                 const ty = if (below + th < height and !over_edit) below else @max(0, hw.rect.top - th - dip(scale, 4));
                 const tip_r = Rect{ .left = tx, .top = ty, .right = tx + tw, .bottom = ty + th };
                 draw.fill_rounded_rect(&surf, tip_r, 5.0 * scale, if (pal.is_dark) 0x343535 else 0x242625, 245);

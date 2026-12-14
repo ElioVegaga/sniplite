@@ -1,0 +1,3 @@
+#define IDD_LEAVE 201
+#define IDC_LEAVE_TEXT 202
+#define IDC_LEAVE_ASK 203

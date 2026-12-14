@@ -117,6 +117,9 @@ pub const PropActionId = enum(u8) {
     bring_front,
     send_back,
     color_sampler,
+    caption_frame,
+    select_font,
+    caption_tail,
 };
 
 // The command dispatcher and the localized hints share the same bindings.
@@ -155,6 +158,8 @@ pub const Hover = struct {
         const action = button_keys[@backingInt(id)];
         const name = switch (id) {
             .tool_star => l.tr(.star),
+            .tool_number => l.tr(.number_hint),
+            .tool_text => l.tr(.text_hint),
             .action_pin => l.tr(.pin_to_the_screen),
             .action_close => return l.tr(.cancel_esc),
             .action_ok => if (pin) return l.tr(.done_enter) else l.tr(.copy_enter),
@@ -197,11 +202,14 @@ pub const Hover = struct {
                 .text_italic => l.tr(.italic),
                 .text_shadow => l.tr(.text_shadow),
                 .text_outline => l.tr(.text_outline),
+                .caption_frame => if (state.tool == .text) l.tr(.text_background) else l.tr(.caption_frame),
+                .caption_tail => l.tr(.caption_tail),
+                .select_font => l.tr(.select_font),
                 .bring_front => l.tr(.bring_to_front),
                 .send_back => l.tr(.send_to_back),
                 .color_sampler => l.tr(.pick_for_selected_swatch_esc),
             },
-            .color => |i| std.fmt.bufPrint(buf, "#{X:0>6}  {s}", .{ cfg.palette[i] & 0xffffff, l.tr(.right_click_to_edit) }) catch "",
+            .color => |i| std.fmt.bufPrint(buf, "#{s}  {s}", .{ pixel.hex_rgb(cfg.palette[i]), l.tr(.right_click_to_edit) }) catch "",
             .variant => |i| blk: {
                 if (i >= state.variant_count()) break :blk "";
                 if (state.variant_count() != 9) break :blk button_label(tool_button(state.variant_tool(i)), cfg, false, buf);
@@ -254,6 +262,8 @@ pub const PropBarState = struct {
     random_mosaic: bool = false,
     marker_alpha: u8 = 230,
     text_style: u8 = 0,
+    caption_frame: bool = true,
+    caption_tail: bool = true,
     has_picked: bool = false,
     sampling_color: bool = false,
     can_front: bool = false,
@@ -286,6 +296,10 @@ pub const PropBarState = struct {
         };
     }
 
+    pub fn slider_enabled(self: PropBarState) bool {
+        return self.tool != .lens or (self.has_picked and self.zoom_limit > 1000);
+    }
+
     pub fn size_range(self: PropBarState) [2]i32 {
         return switch (self.tool) {
             .lens => .{ 1000, @max(1000, self.zoom_limit) },
@@ -297,12 +311,29 @@ pub const PropBarState = struct {
         };
     }
 
+    pub fn disabled(self: PropBarState, id: PropActionId) bool {
+        return switch (id) {
+            .bring_front => !self.can_front,
+            .send_back => !self.can_back,
+            .caption_tail => !self.caption_frame,
+            else => false,
+        };
+    }
+
     pub fn size_value(self: PropBarState) i32 {
         if (self.tool == .lens) return @min(self.zoom, @max(1000, self.zoom_limit));
         const a = annotation.Annotation{ .tool = self.tool, .size_index = self.size_index, .custom_size = self.custom_size, .color_rgb = 0 };
         return @intFromFloat(a.effective_stroke_px(1));
     }
 };
+
+pub fn decimal_digit(vk: u32) ?u32 {
+    return switch (vk) {
+        0x30...0x39 => vk - 0x30,
+        0x60...0x69 => vk - 0x60,
+        else => null,
+    };
+}
 
 // Inline physical-pixel editor. Keep pending values separate until confirmation.
 pub const SizeEditor = struct {
@@ -352,11 +383,7 @@ pub const SizeEditor = struct {
                 self.replace = false;
             },
             else => {
-                const digit = switch (vk) {
-                    0x30...0x39 => vk - 0x30,
-                    0x60...0x69 => vk - 0x60,
-                    else => return,
-                };
+                const digit = decimal_digit(vk) orelse return;
                 n.* = @min(99999, (if (self.replace) 0 else n.* * 10) + @as(i32, @intCast(digit)));
                 self.replace = false;
             },
@@ -381,19 +408,64 @@ pub const SizeEditor = struct {
 pub const Popup = struct {
     rect: Rect = .{},
     row: i32 = 0,
-    count: u8 = 0,
-    selected: u8 = 0,
-    hover: ?u8 = null,
+    count: u16 = 0,
+    rows: u16 = 0,
+    first: u16 = 0,
+    selected: u16 = 0,
+    hover: ?u16 = null,
+    grab: ?i32 = null,
     opacity: bool = false,
+    families: []const [:0]const u8 = &.{},
+    commands: [11]ToolbarButtonId = @splat(.none),
 
-    pub fn hit(self: Popup, x: i32, y: i32) ?u8 {
-        if (!self.rect.contains(x, y) or self.row <= 0) return null;
-        return @intCast(@divTrunc(y - self.rect.top, self.row));
+    fn edge(self: *const Popup) i32 {
+        return self.rect.right - if (self.rows < self.count) @divTrunc(self.row, 2) else @as(i32, 0);
     }
 
-    pub fn item(self: Popup, index: u8) Rect {
-        const y = self.rect.top + self.row * index;
-        return .{ .left = self.rect.left, .top = y, .right = self.rect.right, .bottom = y + self.row };
+    pub fn hit(self: *const Popup, x: i32, y: i32) ?u16 {
+        if (!self.rect.contains(x, y) or x >= self.edge()) return null;
+        return self.first + @as(u16, @intCast(@divTrunc(y - self.rect.top, self.row)));
+    }
+
+    pub fn item(self: *const Popup, index: u16) Rect {
+        const y = self.rect.top + self.row * (index - self.first);
+        return .{ .left = self.rect.left, .top = y, .right = self.edge(), .bottom = y + self.row };
+    }
+
+    pub fn reveal(self: *Popup, i: u16) void {
+        self.first = std.math.clamp(self.first, (i + 1) -| self.rows, i);
+    }
+
+    fn thumb(self: *const Popup) Rect {
+        const h = self.rect.height();
+        const len = @min(h, @max(self.row, @divTrunc(h * self.rows, self.count)));
+        const top = @divTrunc((h - len) * self.first, self.count - self.rows);
+        return box(self.edge(), self.rect.top + top, self.rect.right - self.edge(), len);
+    }
+
+    // Scrolling moves the viewport. Only the pointer determines the hot row.
+    pub fn pointer(self: *Popup, e: *const types.PointerEvent) bool {
+        if (self.grab) |offset| {
+            const range = self.rect.height() - self.thumb().height();
+            if (range > 0) {
+                const y = std.math.clamp(e.y - self.rect.top - offset, 0, range);
+                self.first = @intCast(@divTrunc(y * (self.count - self.rows) + @divTrunc(range, 2), range));
+            }
+            if (e.kind == .up) self.grab = null;
+        } else if (e.kind == .wheel) {
+            const step = @min(3, self.rows);
+            if (e.wheel_delta_y < 0) self.first = @min(self.first +| step, self.count - self.rows);
+            if (e.wheel_delta_y > 0) self.first -|= step;
+        } else if (e.kind == .down and e.button == .left and self.rect.contains(e.x, e.y) and e.x >= self.edge()) {
+            const r = self.thumb();
+            if (e.y < r.top) {
+                self.first -|= self.rows;
+            } else if (e.y >= r.bottom) {
+                self.first = @min(self.first +| self.rows, self.count - self.rows);
+            } else self.grab = e.y - r.top;
+        } else if (e.kind != .move) return false;
+        self.hover = if (self.grab == null) self.hit(e.x, e.y) else null;
+        return true;
     }
 };
 
@@ -418,7 +490,7 @@ fn button_icon(btn: ToolbarButtonId) icons.IconKind {
     };
 }
 
-fn px(value: f32, scale: f32) i32 {
+noinline fn px(value: f32, scale: f32) i32 {
     return @intFromFloat(@round(value * scale));
 }
 
@@ -479,7 +551,12 @@ pub const ToolbarLayout = struct {
     fn property_row(self: *ToolbarLayout, state: PropBarState, x: i32, y: i32) i32 {
         var row = Run{ .bar = self, .x = x + self.pad, .y = y + self.pad };
         const tool = state.tool;
-        const order = state.has_picked and (state.can_front or state.can_back);
+        if (tool == .text or tool == .number) {
+            row.action(.select_font, 2);
+            row.separate();
+        }
+        // Keep the controls in place even when the only layer cannot move.
+        const order = state.has_picked;
         if (order) {
             row.action(.bring_front, 1);
             row.action(.send_back, 1);
@@ -513,11 +590,14 @@ pub const ToolbarLayout = struct {
                 }
                 if (tool == .marker) row.action(.opacity, 1);
                 row.separate();
-            } else if (tool == .text) {
-                row.action(.text_bold, 1);
-                row.action(.text_italic, 1);
-                row.action(.text_shadow, 1);
-                row.action(.text_outline, 1);
+            } else if (tool == .text or tool == .number) {
+                if (tool == .text) {
+                    row.action(.text_bold, 1);
+                    row.action(.text_italic, 1);
+                    row.action(.text_shadow, 1);
+                    row.action(.text_outline, 1);
+                } else row.action(.caption_tail, 1);
+                row.action(.caption_frame, 1);
                 row.separate();
             }
         }
@@ -604,23 +684,63 @@ pub const ToolbarLayout = struct {
         const anchor = self.action_rect(if (opacity) .opacity else .variants);
         const count: u8 = if (opacity) 10 else state.variant_count();
         if (count == 0 or anchor.is_empty()) return .{};
+        const selected: u8 = if (opacity) @intCast(@divTrunc(@as(u16, state.marker_alpha) * 10 + 127, 255) -| 1) else state.variant();
+        return self.place_popup(bounds, sel, anchor.left, self.button * 3, .{ .count = count, .opacity = opacity, .selected = selected });
+    }
+
+    // Shift+F10 exposes the 1.x shortcuts without adding a permanent button.
+    pub fn more(self: *const ToolbarLayout, bounds: Rect, sel: Rect, state: PropBarState, redo: bool, cfg: *const config.Config, host: *const types.Platform) Popup {
+        const ids = [_]ToolbarButtonId{
+            .tool_ellipse, .tool_line,  .tool_marker,     .tool_number, .tool_spot,  .tool_lens,
+            .action_redo,  .action_ocr, .action_ocr_copy, .action_long, .action_rec,
+        };
+        var menu = Popup{ .hover = 0 };
+        var width = self.button * 6;
+        const row = @divTrunc(self.button * 4, 5);
+        for (ids) |id| {
+            if (id == .action_redo and !redo) continue;
+            if (id == .action_rec and !host.can_record()) continue;
+            if (!state.show_ocr and (id == .action_ocr or id == .action_ocr_copy)) continue;
+            if (state.pin_edit and (id == .action_long or id == .action_rec)) continue;
+            menu.commands[menu.count] = id;
+            menu.count += 1;
+            width = @max(width, command_row(id, cfg, host, null, .{ .bottom = row }, 0));
+        }
+        return self.place_popup(bounds, sel, self.bar_rect.left, width, menu);
+    }
+
+    pub fn place_popup(self: *const ToolbarLayout, bounds: Rect, sel: Rect, left: i32, width: i32, options: Popup) Popup {
+        const count = options.count;
         const bars = self.bar_rect.unite(self.prop_rect);
         const top = bars.top - bounds.top;
         const bottom = bounds.bottom - bars.bottom;
-        const row = @max(1, @min(self.button, @divTrunc(@max(top, bottom), count)));
-        const h = row * count;
-        const w = @min(self.button * 3, bounds.width());
-        const x = @min(anchor.left, bounds.right - w);
+        const height = if (options.commands[0] == .none and options.families.len == 0) self.button else @divTrunc(self.button * 4, 5);
+        const room = @max(1, top, bottom);
+        const row = @max(1, @min(height, @divTrunc(room, @min(3, count))));
+        // A long list can show fewer rows on the clear side of the bars.
+        // Short lists prefer whichever side can show all choices.
+        const min_rows = if (count > 12) @as(u16, 5) else count;
+        const w = @min(width, bounds.width());
+        const x = std.math.clamp(left, bounds.left, bounds.right - w);
         var above = self.prop_rect.top < self.bar_rect.top;
-        if (top < h or bottom < h) {
+        if (@min(top, bottom) < min_rows * row) {
             above = top > bottom;
         } else {
-            const a = box(x, bars.top - h, w, h).intersect(sel).height();
-            const b = box(x, bars.bottom, w, h).intersect(sel).height();
+            const h = @min(count, 12) * row;
+            const a = box(x, bars.top - @min(h, top), w, @min(h, top)).intersect(sel).height();
+            const b = box(x, bars.bottom, w, @min(h, bottom)).intersect(sel).height();
             if (a != b) above = a < b;
         }
+        const space = if (above) top else bottom;
+        const rows: u16 = @intCast(@min(count, 12, @max(1, @divTrunc(space, row))));
+        const h = row * rows;
         const y = if (above) bars.top - h else bars.bottom;
-        return .{ .rect = box(x, y, w, h), .row = row, .count = count, .opacity = opacity, .selected = if (opacity) @intCast(@divTrunc(@as(u16, state.marker_alpha) * 10 + 127, 255) -| 1) else state.variant() };
+        var menu = options;
+        menu.rect = box(x, y, w, h);
+        menu.row = row;
+        menu.rows = rows;
+        menu.first = @min(menu.selected -| (rows / 2), count - rows);
+        return menu;
     }
 
     pub fn background(self: *const ToolbarLayout, x: i32, y: i32) bool {
@@ -717,13 +837,13 @@ fn stroke_icon(s: *const draw.Surface, r: Rect, size: f32, choice: u8, ink: u32)
     if (choice >= 3) draw.draw_convex_polygon(s, &.{ x + 17 * u, y + 3 * u, x + 9 * u, y + 5 * u, x + 15 * u, y + 11 * u }, ink, 255);
 }
 
-pub fn render_toolbar(pixels: []u32, b: *const ToolbarLayout, active: ToolKind, hovered: ToolbarButtonId, pressed: ToolbarButtonId, undo: bool, redo: bool, pal: *const UiPalette) void {
+pub fn render_toolbar(pixels: []u32, b: *const ToolbarLayout, active: ToolKind, hovered: ToolbarButtonId, pressed: ToolbarButtonId, undo: bool, redo: bool, record: bool, pal: *const UiPalette) void {
     const s = surface(pixels, b.bar_rect, pal);
     const scale = float(b.button) / 30;
     for (b.sep_rects[0..b.sep_count]) |r| draw.fill_rect(&s, r, pal.sep);
     for (b.buttons, b.button_rects) |id, r| {
         if (id == .none) break;
-        const disabled = (id == .action_undo and !undo) or (id == .action_redo and !redo);
+        const disabled = (id == .action_undo and !undo) or (id == .action_redo and !redo) or (id == .action_rec and !record);
         const selected = button_to_tool(id) == active;
         if (!disabled and (id == hovered or selected)) {
             draw.fill_rect(&s, r.inflate(-px(2, scale)), if (id == pressed and id == hovered) pal.down_bg else if (selected) pal.sel_bg else pal.hover_bg);
@@ -752,20 +872,62 @@ fn variant_preview(s: *const draw.Surface, r: Rect, state: PropBarState, index: 
     }
 }
 
-pub fn render_popup(pixels: []u32, menu: Popup, state: PropBarState, pal: *const UiPalette, platform: ?*const types.Platform) void {
+// Measure the translated labels and the actual bindings once on opening.
+// Use the same two columns when painting, including custom shortcuts.
+fn command_row(id: ToolbarButtonId, cfg: *const config.Config, host: *const types.Platform, surface_opt: ?*const draw.Surface, r: Rect, ink: u32) i32 {
+    const measure = host.text_measure orelse return 0;
+    const action = button_keys[@backingInt(id)];
+    const locale = Locale{ .language = cfg.active_language() };
+    const h = r.height();
+    const font = types.Font{ .pixel_size = float(h) * 0.54 };
+    var buf: [32]u8 = undefined;
+    var width = h * 2;
+    for ([_][]const u8{ locale.editor_name(action), cfg.editor_label(action, &buf) }, 0..) |text, i| {
+        if (text.len == 0) continue;
+        const sz = measure(host.context, &font, text.ptr, text.len);
+        width += sz.width;
+        if (surface_opt) |s| {
+            const x = if (i == 0) r.left + h else r.right - @divTrunc(h, 3) - sz.width;
+            annotation.render_styled_text(s, host, x, r.top + @divTrunc(h - sz.height, 2), &font, sz, text, ink, if (i == 0) 255 else 200, false, .{});
+        }
+    }
+    return width;
+}
+
+pub fn render_popup(pixels: []u32, menu: Popup, state: PropBarState, pal: *const UiPalette, platform: ?*const types.Platform, cfg: *const config.Config) void {
     const s = surface(pixels, menu.rect, pal);
-    for (0..menu.count) |idx| {
-        const i: u8 = @intCast(idx);
+    for (menu.first..menu.first + menu.rows) |idx| {
+        const i: u16 = @intCast(idx);
         const r = menu.item(i);
-        if (i == menu.selected or menu.hover == i) draw.fill_rect(&s, r, if (i == menu.selected) pal.sel_bg else pal.hover_bg);
-        if (menu.opacity) {
+        const id = if (menu.commands[0] == .none) ToolbarButtonId.none else menu.commands[i];
+        const selected = if (id == .none) i == menu.selected else id == tool_button(state.tool);
+        if (selected or menu.hover == i) draw.fill_rect(&s, r, if (selected) pal.sel_bg else pal.hover_bg);
+        if (id != .none) {
+            const ink = if (selected) pal.accent_ink else pal.ink;
+            icon(&s, box(r.left, r.top, menu.row, menu.row), float(menu.row) * 0.65, button_icon(id), ink);
+            _ = command_row(id, cfg, platform orelse continue, &s, r, ink);
+        } else if (menu.families.len != 0) {
+            var line = s;
+            line.clip = r;
+            const host = platform orelse continue;
+            const measure = host.text_measure orelse continue;
+            const font = types.Font{ .pixel_size = float(menu.row) * 0.54 };
+            const name = menu.families[i];
+            const sz = measure(host.context, &font, name.ptr, name.len);
+            annotation.render_styled_text(&line, host, r.left + @divTrunc(menu.row, 3), r.top + @divTrunc(menu.row - sz.height, 2), &font, sz, name, if (selected) pal.accent_ink else pal.ink, 255, false, .{});
+        } else if (menu.opacity) {
             var buf: [8]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}%", .{(i + 1) * 10}) catch continue;
             annotation.render_native_text(&s, platform, @divTrunc(r.left + r.right, 2), @divTrunc(r.top + r.bottom, 2), float(menu.row) * 0.46, false, label, pal.ink, 255, true);
         } else {
             const pad = @divTrunc(r.height(), 4);
-            variant_preview(&s, box(r.left + pad, r.top, r.width() - 2 * pad, r.height()), state, i, pal.ink);
+            variant_preview(&s, box(r.left + pad, r.top, r.width() - 2 * pad, r.height()), state, @intCast(i), pal.ink);
         }
+    }
+    if (menu.rows < menu.count) {
+        const t = menu.thumb();
+        const pad = @max(1, @divTrunc(t.width(), 4));
+        draw.fill_rounded_rect(&s, box(t.left + pad, t.top + 2, t.width() - 2 * pad, t.height() - 4), float(pad), pal.ink, if (menu.grab != null) 175 else 105);
     }
     draw.draw_frame(&s, menu.rect, 1, pal.edge, 255);
 }
@@ -836,6 +998,17 @@ fn style_icon(s: *const draw.Surface, r: Rect, id: PropActionId, shape: ToolKind
                 draw.draw_line(s, x + side * 0.24, y + side * 0.62, x + side * 0.76, y + side * 0.62, pen, color, 255);
             }
         },
+        .caption_frame, .caption_tail => {
+            const face = if (id == .caption_tail) rect else rect.inflate(1);
+            draw.fill_rounded_rect(s, face, width, ink, 255);
+            if (id == .caption_tail) {
+                const edge = float(face.left);
+                draw.draw_convex_polygon(s, &.{ edge, cy - width * 2, edge - width * 2, cy, edge, cy + width * 2 }, ink, 255);
+            }
+            const top = if (id == .caption_tail) cy else cy - radius * 0.5;
+            draw.draw_line(s, cx - side * 0.25, top, cx + side * 0.25, top, width, bg, 255);
+            if (id == .caption_frame) draw.draw_line(s, cx, top, cx, cy + radius * 0.5, width, bg, 255);
+        },
         .text_shadow => {
             for ([_]u8{ 95, 255 }) |alpha| {
                 const off = if (alpha == 255) 0 else @max(1.6, side * 0.14);
@@ -851,10 +1024,11 @@ fn style_icon(s: *const draw.Surface, r: Rect, id: PropActionId, shape: ToolKind
 
 fn zoom_label(buf: []u8, milli: i32) []const u8 {
     const n: u32 = @intCast(milli);
-    if (n % 1000 == 0) return std.fmt.bufPrint(buf, "{d}×", .{n / 1000}) catch "";
-    if (n % 100 == 0) return std.fmt.bufPrint(buf, "{d}.{d}×", .{ n / 1000, n / 100 % 10 }) catch "";
-    if (n % 10 == 0) return std.fmt.bufPrint(buf, "{d}.{d:0>2}×", .{ n / 1000, n / 10 % 100 }) catch "";
-    return std.fmt.bufPrint(buf, "{d}.{d:0>3}×", .{ n / 1000, n % 1000 }) catch "";
+    const value = std.fmt.bufPrint(buf, "{d}.{d:0>3}", .{ n / 1000, n % 1000 }) catch return "";
+    const len = std.mem.trimEnd(u8, std.mem.trimEnd(u8, value, "0"), ".").len;
+    if (len + "×".len > buf.len) return "";
+    @memcpy(buf[len..][0.."×".len], "×");
+    return buf[0 .. len + "×".len];
 }
 
 fn zoom_caption(buf: []u8, state: PropBarState) []const u8 {
@@ -887,7 +1061,7 @@ pub fn render_propbar(pixels: []u32, b: *const ToolbarLayout, state: PropBarStat
         const range = state.size_range();
         const n = std.math.clamp(state.size_value(), range[0], range[1]);
         const x = float(track[0]) + float(track[1] - track[0]) * float(n - range[0]) / float(@max(1, range[1] - range[0]));
-        const enabled = !lens or (state.has_picked and state.zoom_limit > 1000);
+        const enabled = state.slider_enabled();
         draw.draw_line(&s, float(track[0]), y, float(track[1]), y, 2 * scale, pal.edge, 255);
         if (enabled) draw.draw_line(&s, float(track[0]), y, x, y, 2 * scale, pal.ink, 255);
         draw.draw_disc(&s, if (enabled) x else float(track[0]), y, 5 * scale, if (enabled) pal.ink else pal.disabled_ink, 255);
@@ -908,11 +1082,13 @@ pub fn render_propbar(pixels: []u32, b: *const ToolbarLayout, state: PropBarStat
             .text_italic => state.text_style & annotation.TEXT_ITALIC != 0,
             .text_shadow => state.text_style & annotation.TEXT_SHADOW != 0,
             .text_outline => state.text_style & annotation.TEXT_OUTLINE != 0,
+            .caption_frame => state.caption_frame,
+            .caption_tail => state.caption_frame and state.caption_tail,
             .random_mosaic => state.random_mosaic,
             .color_sampler => state.sampling_color,
             else => false,
         };
-        const disabled = (id == .bring_front and !state.can_front) or (id == .send_back and !state.can_back);
+        const disabled = state.disabled(id);
         if (selected or (!disabled and r.equals(hover))) draw.fill_rect(&s, r.inflate(-inset), if (selected) pal.sel_bg else pal.hover_bg);
         const fg = if (disabled) pal.disabled_ink else if (selected) pal.accent_ink else pal.ink;
         const glyph: ?icons.IconKind = switch (id) {
@@ -923,12 +1099,14 @@ pub fn render_propbar(pixels: []u32, b: *const ToolbarLayout, state: PropBarStat
             else => null,
         };
         if (glyph) |ic| icon(&s, r, size, ic, fg) else switch (id) {
-            .variants => {
+            .variants, .select_font => {
                 const h = float(r.height());
                 const x = float(r.right) - h * 0.32;
                 const y = float(r.top + r.bottom) * 0.5;
                 const a = h * 0.094;
-                variant_preview(&s, box(r.left + px(0.23, h), r.top, r.width() - px(0.76, h), r.height()), state, state.variant(), fg);
+                if (id == .select_font) {
+                    annotation.render_native_text(&s, platform, r.left + px(0.73, h), @intFromFloat(y), h * 0.56, true, "F", fg, 255, true);
+                } else variant_preview(&s, box(r.left + px(0.23, h), r.top, r.width() - px(0.76, h), r.height()), state, state.variant(), fg);
                 draw.draw_polyline(&s, &.{ x - a, y - a * 0.5, x, y + a * 0.5, x + a, y - a * 0.5 }, @max(1, a * 0.48), fg, 255, false);
             },
             else => style_icon(&s, r, id, state.tool, fg, pal.bg),
@@ -981,6 +1159,15 @@ pub const PickerInfo = struct {
     copied: []const u8,
     lang: u32,
 };
+
+pub fn color_label(buf: []u8, rgb: u32, hex: bool) []const u8 {
+    if (hex) {
+        buf[0] = '#';
+        buf[1..7].* = pixel.hex_rgb(rgb);
+        return buf[0..7];
+    }
+    return std.fmt.bufPrint(buf, "{d}, {d}, {d}", .{ rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255 }) catch unreachable;
+}
 
 // The picker shares the magnifier grid and adds both color codes and copy feedback.
 pub fn render_magnifier(
@@ -1052,10 +1239,7 @@ pub fn render_magnifier(
     draw.fill_rect(&surf, footer_rect, 0x1E1E1E);
 
     const center_px = screen_pixels[@as(usize, @intCast(sample_point.y)) * screen_stride + @as(usize, @intCast(sample_point.x))];
-    const r = (center_px >> 16) & 0xFF;
-    const g = (center_px >> 8) & 0xFF;
-    const b = center_px & 0xFF;
-    const sample_rgb = (r << 16) | (g << 8) | b;
+    const sample_rgb = center_px & 0xffffff;
 
     const pad_x: i32 = @intFromFloat(@round(8.0 * scale));
     const line1_y = grid_h + @as(i32, @intFromFloat(@round(4.0 * scale)));
@@ -1063,7 +1247,7 @@ pub fn render_magnifier(
 
     var pos_buf: [32]u8 = undefined;
     const pos_str = if (picker != null)
-        std.fmt.bufPrint(&pos_buf, "#{X:0>6}", .{sample_rgb}) catch ""
+        color_label(&pos_buf, sample_rgb, true)
     else
         std.fmt.bufPrint(&pos_buf, "{d}, {d}", .{ display_point.x, display_point.y }) catch "";
     annotation.render_native_text(&surf, platform, pad_x, line1_y, 12.0 * scale, false, pos_str, if (picker != null and show_hex) 0x87C8FF else 0xEAEAEA, 255, false);
@@ -1074,12 +1258,10 @@ pub fn render_magnifier(
     draw.draw_frame(&surf, sw_box, 1, 0xFFFFFF, 220);
 
     var col_buf: [32]u8 = undefined;
-    const col_str = if (picker != null)
-        std.fmt.bufPrint(&col_buf, "RGB  {d}, {d}, {d}", .{ r, g, b }) catch ""
-    else if (show_hex)
-        std.fmt.bufPrint(&col_buf, "#{X:0>2}{X:0>2}{X:0>2}", .{ r, g, b }) catch ""
-    else
-        std.fmt.bufPrint(&col_buf, "{d}, {d}, {d}", .{ r, g, b }) catch "";
+    const prefix = if (picker != null) "RGB  " else "";
+    @memcpy(col_buf[0..prefix.len], prefix);
+    const value = color_label(col_buf[prefix.len..], sample_rgb, picker == null and show_hex);
+    const col_str = col_buf[0 .. prefix.len + value.len];
     annotation.render_native_text(&surf, platform, sw_box.right + @as(i32, @intFromFloat(@round(6.0 * scale))), line2_y, 12.0 * scale, false, col_str, if (picker != null and !show_hex) 0x87C8FF else 0xEAEAEA, 255, false);
     if (picker) |info| {
         var msg: [64]u8 = undefined;
@@ -1163,20 +1345,28 @@ pub const LongBar = extern struct {
     position: i32,
     lost: bool,
     full: bool,
+    paint_revision: u8 = 0,
 
-    const Control = enum(i32) { copy = 1, save, pin, ocr, text, cancel, auto };
-    const controls = [_]icons.IconKind{ .ok, .save, .pin, .ocr, .ocr_copy, .close };
-    const hints = [_]@import("i18n.zig").StringId{ .copy, .save, .page_pin, .recognize_text, .copy_text, .ui_cancel, .start_auto_scroll, .pause_auto_scroll, .scroll_back_to_reconnect, .size_limit_reached, .scrolling_automatically, .scroll_to_capture, .scroll_manually };
+    const Control = enum(i32) { copy = 1, save, pin, ocr, text, edit, cancel, auto };
+    const controls = [_]struct { Control, icons.IconKind, @import("i18n.zig").StringId }{
+        .{ .copy, .ok, .copy },
+        .{ .save, .save, .save },
+        .{ .pin, .pin, .page_pin },
+        .{ .edit, .pen, .edit_image },
+        .{ .ocr, .ocr, .recognize_text },
+        .{ .text, .ocr_copy, .copy_text },
+        .{ .cancel, .close, .ui_cancel },
+    };
 
     fn caption(b: *const LongBar, width: i32, height: i32, lang: u32, buf: []u8) []const u8 {
         const l = Locale.from_id(lang);
-        if (b.hover > 0 and b.hover <= 6) return l.tr(hints[@intCast(b.hover - 1)]);
-        if (b.lost) return l.tr(hints[8]);
-        if (b.full) return l.tr(hints[9]);
-        if (b.hover == @backingInt(Control.auto)) return l.tr(hints[if (b.automatic == 2) @as(usize, 7) else 6]);
-        if (b.automatic == 2) return l.tr(hints[10]);
-        if (b.automatic == 3) return l.tr(hints[12]);
-        if (b.rows == height) return l.tr(hints[11]);
+        for (controls) |button| if (b.hover == @backingInt(button[0])) return l.tr(button[2]);
+        if (b.lost) return l.tr(.scroll_back_to_reconnect);
+        if (b.full) return l.tr(.size_limit_reached);
+        if (b.hover == @backingInt(Control.auto)) return l.tr(if (b.automatic == 2) .pause_auto_scroll else .start_auto_scroll);
+        if (b.automatic == 2) return l.tr(.scrolling_automatically);
+        if (b.automatic == 3) return l.tr(.scroll_manually);
+        if (b.rows == height) return l.tr(.scroll_to_capture);
         return std.fmt.bufPrint(buf, "{d} × {d}", .{ width, b.rows }) catch "";
     }
 
@@ -1186,7 +1376,7 @@ pub const LongBar = extern struct {
         const pad = px(4, scale);
         const left = pad + px(240, scale);
         if (b.width == 0) {
-            b.width = left + side * (if (ocr) @as(i32, 6) else 4) + pad;
+            b.width = left + side * (if (ocr) @as(i32, controls.len) else @as(i32, controls.len - 2)) + pad;
             b.height = side + pad * 2;
         }
         const status = box(pad, pad, left - pad, side);
@@ -1195,9 +1385,10 @@ pub const LongBar = extern struct {
         const automatic = b.automatic != 0 and !b.lost and !b.full;
         if (automatic and status.contains(x, y)) return @backingInt(Control.auto);
         var next = left;
-        for (controls, 0..) |glyph, i| {
-            if ((glyph == .ocr or glyph == .ocr_copy) and left + side * 6 + pad > b.width) continue;
-            const id: i32 = @intCast(i + 1);
+        for (controls) |button| {
+            const glyph = button[1];
+            if ((glyph == .ocr or glyph == .ocr_copy) and left + side * @as(i32, controls.len) + pad > b.width) continue;
+            const id = @backingInt(button[0]);
             const r = box(next, pad, side, side);
             next += side;
             if (r.contains(x, y)) return id;
@@ -1247,6 +1438,7 @@ pub const RecordBar = extern struct {
     pub const Hint = struct {
         text: ?[*:0]const u8 = null,
         center: i32 = 0,
+        shortcut: bool = false,
     };
 
     const Control = enum(i32) { format = 1, fps, audio, cursor, click, timer, start, cancel, mute, pause, discard, stop };
@@ -1260,7 +1452,7 @@ pub const RecordBar = extern struct {
         });
     }
 
-    fn hint(b: *const RecordBar, id: Control, l: Locale) []const u8 {
+    fn hint(b: *const RecordBar, id: Control, l: Locale, shortcut: bool) []const u8 {
         const mac = @import("builtin").os.tag == .macos;
         return switch (id) {
             .format => if (mac) "MP4 / GIF" else "MP4 / WMV / GIF",
@@ -1269,10 +1461,10 @@ pub const RecordBar = extern struct {
             .cursor => l.tr(.record_cursor),
             .click => l.tr(.click_highlight),
             .timer => l.tr(.countdown),
-            .start => l.tr(.start_enter),
-            .cancel => l.tr(.cancel_esc_other),
+            .start => l.tr(if (shortcut) .start_enter else .start),
+            .cancel => l.tr(if (shortcut) .cancel_esc_other else .ui_cancel),
             .mute => if (b.muted) l.tr(.unmute) else l.tr(.mute),
-            .pause => if (mac)
+            .pause => if (!shortcut)
                 l.tr(if (b.paused) .resume_recording else .pause_recording)
             else
                 l.tr(if (b.paused) .rec_resume else .rec_pause),
@@ -1363,7 +1555,7 @@ pub const RecordBar = extern struct {
             if (tip) |out| {
                 if (b.hover == @backingInt(id) and !b.finishing) {
                     // Locale labels and fixed hints both use static, zero-terminated storage.
-                    out.* = .{ .text = @ptrCast(b.hint(id, l).ptr), .center = left + @divTrunc(w, 2) };
+                    out.* = .{ .text = @ptrCast(b.hint(id, l, out.shortcut).ptr), .center = left + @divTrunc(w, 2) };
                     return 0;
                 }
             }

@@ -61,6 +61,7 @@ pub const RECORD_FPS = [_]i32{ 10, 15, 24, 25, 30, 50, 60 };
 pub const FPS_IDS = [_]u8{ 4, 0, 1, 5, 2, 6, 3 };
 
 pub const HOTKEY_COUNT = 11;
+pub const TemporaryKeys = [HOTKEY_COUNT][32]u8;
 
 pub const HotkeySlot = enum(usize) {
     capture = 0,
@@ -390,7 +391,16 @@ pub const Config = struct {
         return out;
     }
 
-    // Return active hotkey label slice for a global hotkey slot.
+    // A process override must never leak into the INI. The preferences
+    // view and the editor see the same shortcut as the host registration.
+    pub fn effective_key(self: *const Config, overrides: ?*const TemporaryKeys, idx: usize) []const u8 {
+        if (overrides) |keys| {
+            if (idx < keys.len and keys[idx][0] != 0) return std.mem.sliceTo(&keys[idx], 0);
+        }
+        return self.hotkey_slice(idx);
+    }
+
+    // Return the saved shortcut even if a temporary binding is active.
     pub fn hotkey_slice(self: *const Config, idx: usize) []const u8 {
         if (idx >= HOTKEY_COUNT) return "None";
         const n = @min(self.hotkey_lens[idx], self.hotkeys[idx].len);
@@ -501,9 +511,13 @@ pub const Config = struct {
         const rule = self.file_name_rule;
         const prefix = if (rule < 2) "sniplite_" else if (rule < 4) "Screenshot_" else "";
         const dash = if (rule & 1 == 0 and rule < 6) "-" else "";
-        return std.fmt.bufPrint(buf, "{s}{d:0>4}{s}{d:0>2}{s}{d:0>2}{s}{d:0>2}{s}{d:0>2}{s}{d:0>2}", .{
-            prefix, date[0], dash, date[1], dash, date[2], if (rule == 6) "" else "_", date[3], dash, date[4], dash, date[5],
-        });
+        var out = std.Io.Writer.fixed(buf);
+        try out.print("{s}{d:0>4}", .{ prefix, date[0] });
+        for (date[1..], 1..) |part, i| {
+            const sep = if (i == 3) (if (rule == 6) "" else "_") else dash;
+            try out.print("{s}{d:0>2}", .{ sep, part });
+        }
+        return out.buffered();
     }
 
     // Only these settings can change in the overlay. Keep paths and hotkeys

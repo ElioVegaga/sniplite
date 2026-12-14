@@ -40,6 +40,18 @@ fn parse(text: []const u8) ?u64 {
     return if (parts.next() == null) value else null;
 }
 
+// The console can check the same release without opening a profile or
+// initializing a GUI. Only validated tags are returned to either host.
+pub fn check_release(location: []const u8, result: *[24]u8) Status {
+    result[0] = 0;
+    if (!std.mem.startsWith(u8, location, tag_prefix ++ "v")) return .invalid;
+    const tag = location[tag_prefix.len..];
+    const remote = parse(tag[1..]) orelse return .invalid;
+    @memcpy(result[0..tag.len], tag);
+    result[tag.len] = 0;
+    return if (remote <= comptime parse(config.version).?) .latest else .available;
+}
+
 pub const State = struct {
     status: Status = .idle,
     tag: [24]u8 = @splat(0),
@@ -62,14 +74,9 @@ pub const State = struct {
     }
 
     pub fn checked(self: *State, location: []const u8) Status {
-        self.tag[0] = 0;
-        if (!std.mem.startsWith(u8, location, tag_prefix ++ "v")) return .invalid;
-        const tag = location[tag_prefix.len..];
-        const remote = parse(tag[1..]) orelse return .invalid;
-        if (remote <= comptime parse(config.version).?) return .latest;
-        @memcpy(self.tag[0..tag.len], tag);
-        self.tag[tag.len] = 0;
-        return .available;
+        const status = check_release(location, &self.tag);
+        if (status != .available) self.tag[0] = 0;
+        return status;
     }
 
     pub fn description(self: *State, l: Locale) []const u8 {

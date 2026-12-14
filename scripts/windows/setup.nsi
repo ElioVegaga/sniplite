@@ -146,7 +146,10 @@ Function InstallFiles
     ; Never close a daemon before its replacements are staged.
     ${If} $Previous != ""
         Call ClosePrevious
-        IfErrors discard
+        ${If} ${Errors}
+            StrCpy $8 1
+            Goto discard
+        ${EndIf}
     ${EndIf}
     ClearErrors
     !insertmacro Replace "${UNINST}"
@@ -227,6 +230,8 @@ done:
 FunctionEnd
 
 Function InstallChoice
+    ; The dialog distinguishes an active session from a filesystem error.
+    StrCpy $8 0
     StrCpy $INSTDIR $1
     StrCpy $AutoStart $4
     StrCpy $GetOCR $5

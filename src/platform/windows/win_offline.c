@@ -6,6 +6,7 @@
  */
 
 #include "win_platform.h"
+#include "win_labels.h"
 #include <bcrypt.h>
 #include <stdlib.h>
 #include <string.h>
@@ -266,8 +267,7 @@ void win_ocr_manage(win_context_t *win, bool install) {
             wsprintfW(path, L"%s\\%s", dir, files[i].name);
             if (!DeleteFileW(path) && GetLastError() != ERROR_FILE_NOT_FOUND) {
                 win_label_t msg;
-                win_notice_anchor();
-                win_notice(win_label(msg, "OCR unavailable"), 2200);
+                win_notice(win_label(msg, WL_OCR_UNAVAILABLE), 2200);
                 break;
             }
         }

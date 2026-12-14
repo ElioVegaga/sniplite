@@ -103,7 +103,7 @@ typedef struct {
 
 typedef struct {
     bool active, right;
-    int x, y; /* relative to cropped output frame */
+    int x, y; /* screen coordinates, even while the crop moves */
     double t0;
 } RecRipple;
 
@@ -137,7 +137,7 @@ typedef struct {
     ID3D11DeviceContext *ctx;
     IDXGIOutputDuplication *dupl;
     ID3D11Texture2D *staging;
-    int src_x, src_y, out_w, out_h;
+    int out_w, out_h;
     float scale;
     DXGI_MODE_ROTATION rotation;
     DXGI_FORMAT capture_format;
@@ -154,9 +154,9 @@ typedef struct {
     uint32_t *hdr_bgra;
     D3D11_BOX crop;
     HMONITOR mon;
-    RECT region;
+    RECT region, display;
     int format, fps;
-    bool gdi_mode, staging_ready, sdr_checked;
+    bool gdi_mode, staging_ready, crop_stale, sdr_checked;
     Img gdi;
     Img gdi_previous; /* swap completed video frames, avoiding a full-frame copy */
     bool gdi_previous_valid;
@@ -173,6 +173,7 @@ typedef struct {
     HWND notify_wnd;
     RecAudSrc aud_sys, aud_mic;
     int64_t aud_written;
+    bool audio_gap;
 
     /* WIC incremental dirty-rect GIF writer */
     IWICImagingFactory *wic;
@@ -207,10 +208,8 @@ static void img_destroy(Img *im) {
 }
 
 static bool img_create(Img *im, int w, int h) {
-    BITMAPINFO bi = {0};
-    bi.bmiHeader = (BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
     im->dc = CreateCompatibleDC(NULL);
-    im->bmp = CreateDIBSection(im->dc, &bi, DIB_RGB_COLORS, (void **)&im->px, NULL, 0);
+    im->bmp = win_bitmap(w, h, &im->px);
     if (!im->dc || !im->bmp || !SelectObject(im->dc, im->bmp)) {
         img_destroy(im);
         return false;
@@ -220,13 +219,14 @@ static bool img_create(Img *im, int w, int h) {
     return true;
 }
 
-static void rec_log(const WCHAR *stage, HRESULT hr) {
+/* Recorder stage names are ASCII. Keep the final debugger message Unicode. */
+static void rec_log(const char *stage, HRESULT hr) {
     WCHAR line[96];
-    wsprintfW(line, L"sniplite %s (0x%08X)\n", stage, (unsigned)hr);
+    wsprintfW(line, L"sniplite %S (0x%08X)\n", stage, (unsigned)hr);
     OutputDebugStringW(line);
 }
 
-/* ---- pixels (rotation-normalized BGRA & BT.709 NV12) --------------------------- */
+/* ---- pixels (rotation-normalized BGRA & video-range NV12) --------------------------- */
 
 typedef struct {
     const uint32_t *base;
@@ -265,25 +265,40 @@ static void bgra_copy(Rec *r, RecPixels pixels)
     }
 }
 
-static inline uint8_t rec_y(uint32_t c)
+/* Windows infers the H.264 matrix from height, even for wide crops.
+ * MF leaves WMV3 untagged. Windows and FFmpeg use BT.601 even in HD.
+ * Scalar and SIMD coefficients are in B,G,R,A order, scaled by 256. */
+typedef struct {
+    int16_t y[4], u[4], v[4];
+    UINT32 id;
+} RecMatrix;
+
+static const RecMatrix *rec_matrix(const Rec *r)
+{
+    static const RecMatrix sd = {{25,129,66,0}, {112,-74,-38,0}, {-18,-94,112,0}, MFVideoTransferMatrix_BT601};
+    static const RecMatrix hd = {{16,157,47,0}, {112,-87,-26,0}, {-10,-102,112,0}, MFVideoTransferMatrix_BT709};
+    return r->format == REC_FORMAT_MP4 && r->out_h > 576 ? &hd : &sd;
+}
+
+static inline uint8_t rec_y(const RecMatrix *m, uint32_t c)
 {
     int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
-    int v = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+    int v = ((m->y[2] * r + m->y[1] * g + m->y[0] * b + 128) >> 8) + 16;
     return (uint8_t)CLAMPI(v, 0, 255);
 }
 
-static inline void nv12_pair(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+static inline void nv12_pair(const RecMatrix *m, uint8_t *y0, uint8_t *y1, uint8_t *uv,
                              uint32_t p00, uint32_t p01, uint32_t p10, uint32_t p11)
 {
-    y0[0] = rec_y(p00);
-    y0[1] = rec_y(p01);
-    y1[0] = rec_y(p10);
-    y1[1] = rec_y(p11);
+    y0[0] = rec_y(m, p00);
+    y0[1] = rec_y(m, p01);
+    y1[0] = rec_y(m, p10);
+    y1[1] = rec_y(m, p11);
     int r = (((p00 >> 16) & 255) + ((p01 >> 16) & 255) + ((p10 >> 16) & 255) + ((p11 >> 16) & 255) + 2) >> 2;
     int g = (((p00 >> 8) & 255) + ((p01 >> 8) & 255) + ((p10 >> 8) & 255) + ((p11 >> 8) & 255) + 2) >> 2;
     int b = ((p00 & 255) + (p01 & 255) + (p10 & 255) + (p11 & 255) + 2) >> 2;
-    uv[0] = (uint8_t)(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
-    uv[1] = (uint8_t)(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+    uv[0] = (uint8_t)(((m->u[2] * r + m->u[1] * g + m->u[0] * b + 128) >> 8) + 128);
+    uv[1] = (uint8_t)(((m->v[2] * r + m->v[1] * g + m->v[0] * b + 128) >> 8) + 128);
 }
 
 static inline __m128i sum_pairs(__m128i lo, __m128i hi)
@@ -300,17 +315,24 @@ static inline void store_bytes(uint8_t *dst, __m128i pixels)
     memcpy(dst, &packed, sizeof packed);
 }
 
-/* Each lane contains four pixels. Use -99 + 256 for the green coefficient
- * so the signed byte pairs cannot saturate. The final biased Y fits in u16. */
-__attribute__((target("avx2")))
-static void nv12_avx2(uint8_t *dst, RecPixels pixels, int w, int h)
+static inline __m128i weights(const int16_t *v)
 {
-    const __m256i y_weight = _mm256_set1_epi32(0x002f9d10); /* B,G,R,A = 16,-99,47,0 */
+    __m128i pair = _mm_loadl_epi64((const __m128i *)v);
+    return _mm_unpacklo_epi64(pair, pair);
+}
+
+/* Interpret the green coefficient as signed and add 256 * G separately
+ * so neither matrix saturates the signed byte products. */
+__attribute__((target("avx2")))
+static void nv12_avx2(const RecMatrix *m, uint8_t *dst, RecPixels pixels, int w, int h)
+{
+    const __m128i luma = weights(m->y);
+    const __m256i y_weight = _mm256_broadcastsi128_si256(_mm_packus_epi16(luma, luma));
     const __m256i green = _mm256_set1_epi32(0xff00);
     const __m256i pairs = _mm256_broadcastsi128_si256(
         _mm_setr_epi8(0,4,1,5,2,6,3,7,8,12,9,13,10,14,11,15));
-    const __m256i u_weight = _mm256_setr_epi16(112,-87,-26,0,112,-87,-26,0,112,-87,-26,0,112,-87,-26,0);
-    const __m256i v_weight = _mm256_setr_epi16(-10,-102,112,0,-10,-102,112,0,-10,-102,112,0,-10,-102,112,0);
+    const __m256i u_weight = _mm256_broadcastsi128_si256(weights(m->u));
+    const __m256i v_weight = _mm256_broadcastsi128_si256(weights(m->v));
     const __m256i uv_order = _mm256_set1_epi32(0x0d050901); /* byte 1 of U0, V0, U1, V1 */
     for (int j = 0; j < h; j += 2) {
         const uint32_t *p = pixels.base + j * pixels.dy;
@@ -344,16 +366,17 @@ static void nv12_avx2(uint8_t *dst, RecPixels pixels, int w, int h)
 static void bgra_to_nv12(Rec *r, uint8_t *dst, RecPixels pixels)
 {
     const int w = r->out_w, h = r->out_h;
+    const RecMatrix *m = rec_matrix(r);
     int first = 0;
     if (r->avx2 && pixels.dx == 1 && w >= 8) {
-        nv12_avx2(dst, pixels, w, h);
+        nv12_avx2(m, dst, pixels, w, h);
         first = w & ~7;
         if (first == w) return;
     }
     const __m128i zero = _mm_setzero_si128(), y_bias = _mm_set1_epi32(128 + 16 * 256);
-    const __m128i y_weight = _mm_setr_epi16(16, 157, 47, 0, 16, 157, 47, 0);
-    const __m128i u_weight = _mm_setr_epi16(112, -87, -26, 0, 112, -87, -26, 0);
-    const __m128i v_weight = _mm_setr_epi16(-10, -102, 112, 0, -10, -102, 112, 0);
+    const __m128i y_weight = weights(m->y);
+    const __m128i u_weight = weights(m->u);
+    const __m128i v_weight = weights(m->v);
     const __m128i chroma_bias = _mm_set1_epi32(128 + 128 * 256);
     for (int j = 0; j < h; j += 2) {
         const uint32_t *p0 = pixels.base + j * pixels.dy, *p1 = p0 + pixels.dy;
@@ -383,7 +406,7 @@ static void bgra_to_nv12(Rec *r, uint8_t *dst, RecPixels pixels)
         }
         for (; i < w; i += 2) {
             ptrdiff_t a = i * pixels.dx, b = a + pixels.dx;
-            nv12_pair(y0 + i, y1 + i, uv + i, p0[a], p0[b], p1[a], p1[b]);
+            nv12_pair(m, y0 + i, y1 + i, uv + i, p0[a], p0[b], p1[a], p1[b]);
         }
     }
 }
@@ -432,8 +455,8 @@ static void rec_ripple_spawn(Rec *r, int sx, int sy, bool right, double now)
     }
     r->rip[slot].active = true;
     r->rip[slot].right = right;
-    r->rip[slot].x = sx - r->region.left;
-    r->rip[slot].y = sy - r->region.top;
+    r->rip[slot].x = sx;
+    r->rip[slot].y = sy;
     r->rip[slot].t0 = now;
 }
 
@@ -473,7 +496,8 @@ static void rec_ripple_draw(Rec *r, uint32_t *frame, double now)
         float rad = (6.f + 22.f * ease) * r->scale;
         int alpha = CLAMPI((int)((1.f - t) * 225.f), 0, 255);
         uint32_t col = rp->right ? 0xFF8C24u : 0x1A8CFFu;
-        snip_core_click_ring(frame, r->out_w, r->out_h, rp->x + 0.5f, rp->y + 0.5f, rad, 2.2f * r->scale, col, alpha);
+        snip_core_click_ring(frame, r->out_w, r->out_h, rp->x - r->region.left + 0.5f,
+                             rp->y - r->region.top + 0.5f, rad, 2.2f * r->scale, col, alpha);
     }
 }
 
@@ -523,6 +547,7 @@ static void rec_cursor_composite(Rec *r, const CURSORINFO *ci, RecPixels src, ui
     }
     /* Rebuild complete chroma blocks using the original, unrounded background
      * for neighbors beyond the cursor bounds. Video dimensions are even. */
+    const RecMatrix *m = rec_matrix(r);
     for (int y = top & ~1; y < bottom; y += 2) {
         for (int x = left & ~1; x < right; x += 2) {
             uint32_t block[4];
@@ -533,16 +558,18 @@ static void rec_cursor_composite(Rec *r, const CURSORINFO *ci, RecPixels src, ui
             }
             uint8_t *row = nv12 + (size_t)y * r->out_w + x;
             uint8_t *uv = nv12 + ((size_t)r->out_h + y / 2) * r->out_w + x;
-            nv12_pair(row, row + r->out_w, uv, block[0], block[1], block[2], block[3]);
+            nv12_pair(m, row, row + r->out_w, uv, block[0], block[1], block[2], block[3]);
         }
     }
 }
 
 /* ---- DXGI capture (4-rotation crop) + GDI fallback ------------------------------ */
 
-static D3D11_BOX texture_crop(const Rec *r, int screen_w, int screen_h)
+static D3D11_BOX texture_crop(const Rec *r)
 {
-    UINT l = (UINT)r->src_x, t = (UINT)r->src_y, right = l + (UINT)r->out_w, bottom = t + (UINT)r->out_h;
+    UINT screen_w = r->display.right - r->display.left, screen_h = r->display.bottom - r->display.top;
+    UINT l = r->region.left - r->display.left, t = r->region.top - r->display.top;
+    UINT right = l + r->out_w, bottom = t + r->out_h;
     switch (r->rotation) {
     case DXGI_MODE_ROTATION_ROTATE90:
         return (D3D11_BOX){t, (UINT)screen_w - right, 0, bottom, (UINT)screen_w - l, 1};
@@ -554,6 +581,23 @@ static D3D11_BOX texture_crop(const Rec *r, int screen_w, int screen_h)
     default:
         return (D3D11_BOX){l, t, 0, right, bottom, 1};
     }
+}
+
+/* Sample one origin per output frame, including the first frame after resume.
+ * Never resize the encoder or reuse pixels staged for a different location. */
+static bool rec_pan(Rec *r, volatile LONG64 *origin)
+{
+    if (!origin) return false;
+    LONG64 xy = InterlockedCompareExchange64(origin, 0, 0);
+    LONG x = (LONG)xy, y = (LONG)((ULONGLONG)xy >> 32);
+    if ((x == r->region.left && y == r->region.top) ||
+        x < r->display.left || x > r->display.right - r->out_w ||
+        y < r->display.top || y > r->display.bottom - r->out_h)
+        return false;
+    r->region = (RECT){x, y, x + r->out_w, y + r->out_h};
+    r->crop = texture_crop(r);
+    r->crop_stale = r->staging_ready;
+    return true;
 }
 
 static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, const DXGI_OUTPUT_DESC *desc, RECT region)
@@ -602,14 +646,12 @@ static HRESULT rec_duplicate(Rec *r, IDXGIAdapter1 *adapter, IDXGIOutput *out, c
             r->dev = dev;
             r->ctx = ctx;
             r->dupl = dupl;
-            r->src_x = selected.left - desc->DesktopCoordinates.left;
-            r->src_y = selected.top - desc->DesktopCoordinates.top;
+            r->display = desc->DesktopCoordinates;
             r->out_w = ow;
             r->out_h = oh;
             r->region = selected;
             r->rotation = desc->Rotation;
-            r->crop = texture_crop(r, desc->DesktopCoordinates.right - desc->DesktopCoordinates.left,
-                                   desc->DesktopCoordinates.bottom - desc->DesktopCoordinates.top);
+            r->crop = texture_crop(r);
             return S_OK;
         }
         hr = DXGI_ERROR_UNSUPPORTED;
@@ -684,6 +726,7 @@ static HRESULT rec_open_gdi(Rec *r, HMONITOR mon, RECT region)
     r->gdi_mode = true;
     r->out_w = w;
     r->out_h = h;
+    r->display = mi.rcMonitor;
     r->region = selected;
     r->rotation = DXGI_MODE_ROTATION_IDENTITY;
     return S_OK;
@@ -696,7 +739,7 @@ static void rec_release_display(Rec *r)
     r->wgc_tried = false;
     r->wgc_worked = false;
     r->wgc_rebuilt = 0;
-    r->staging_ready = false;
+    r->staging_ready = r->crop_stale = false;
     img_destroy(&r->gdi);
     img_destroy(&r->gdi_previous);
     r->gdi_mode = r->gdi_previous_valid = false;
@@ -718,7 +761,7 @@ static HRESULT rec_open_capture(Rec *r)
     if (SUCCEEDED(hr))
         hr = rec_open_staging(r);
     if (FAILED(hr)) {
-        rec_log(L"DXGI unavailable, trying alternate capture", hr);
+        rec_log("DXGI unavailable, trying alternate capture", hr);
         rec_release_display(r);
         hr = rec_open_gdi(r, r->mon, r->region);
     }
@@ -791,7 +834,7 @@ static bool rec_read_alternate(Rec *r)
         r->wgc_tried = true;
         r->wgc = shot_wgc_open(r->mon, r->output_hdr);
         if (r->wgc)
-            rec_log(L"HDR Windows Graphics Capture", S_OK);
+            rec_log("HDR Windows Graphics Capture", S_OK);
     }
     if (r->wgc) {
         if (shot_wgc_read(r->wgc, &r->gdi, &r->region, 250, true)) {
@@ -814,13 +857,13 @@ static bool rec_read_alternate(Rec *r)
             r->wgc_rebuilt_bounds = mi.rcMonitor;
             r->wgc = shot_wgc_open(r->mon, r->output_hdr);
             if (r->wgc && shot_wgc_read(r->wgc, &r->gdi, &r->region, 750, true)) {
-                rec_log(L"Rebuilt HDR Windows Graphics Capture", S_OK);
+                rec_log("Rebuilt HDR Windows Graphics Capture", S_OK);
                 return true;
             }
             shot_wgc_close(r->wgc);
             r->wgc = NULL;
         }
-        rec_log(L"Windows Graphics Capture unavailable; using GDI", E_FAIL);
+        rec_log("Windows Graphics Capture unavailable; using GDI", E_FAIL);
     }
     return shot_gdi_read(&r->gdi, r->region.left, r->region.top, SRCCOPY);
 }
@@ -865,6 +908,7 @@ static HRESULT rec_grab(Rec *r, UINT timeout, bool *got)
         : win_first_frame(r->dupl, timeout, &fi, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         if (!r->staging_ready) return hr;
+        if (r->crop_stale && r->masked) return DXGI_ERROR_ACCESS_LOST;
         *got = refresh;
         return S_FALSE;
     }
@@ -888,7 +932,7 @@ static HRESULT rec_grab(Rec *r, UINT timeout, bool *got)
             r->blank_checked = 0;
             hr = rec_open_staging(r);
             if (SUCCEEDED(hr) && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM)
-                rec_log(L"HDR delivered BGRA; trying HDR fallback for unmasked frames", S_OK);
+                rec_log("HDR delivered BGRA; trying HDR fallback for unmasked frames", S_OK);
         }
         if (r->crop.right <= desc.Width && r->crop.bottom <= desc.Height &&
             SUCCEEDED(hr) && desc.Format == r->capture_format) {
@@ -902,11 +946,14 @@ static HRESULT rec_grab(Rec *r, UINT timeout, bool *got)
     if (res)
         IDXGIResource_Release(res);
     IDXGIOutputDuplication_ReleaseFrame(r->dupl);
-    if (!copied && fi.ProtectedContentMaskedOut && fi.LastPresentTime.QuadPart)
+    if (!copied && fi.ProtectedContentMaskedOut && (fi.LastPresentTime.QuadPart || r->crop_stale))
         return E_ABORT; /* never replace a failed protected desktop update */
+    if (!copied && r->crop_stale && r->masked)
+        return DXGI_ERROR_ACCESS_LOST;
     if (!copied)
         return FAILED(hr) ? hr : S_FALSE;
 
+    r->crop_stale = false;
     r->staging_ready = true;
     *got = true;
     return S_OK;
@@ -1011,6 +1058,11 @@ static void rec_aud_push(RecAudSrc *s, int16_t l, int16_t r)
 
 static bool rec_aud_src_drain(RecAudSrc *s, bool discard)
 {
+    if (discard) {
+        s->rd = s->wr = s->count = 0;
+        s->frac = 0;
+        s->prev_l = s->prev_r = 0;
+    }
     if (!s->cap)
         return false;
     const double step = (double)s->rate / (double)REC_AUD_RATE;
@@ -1418,6 +1470,7 @@ static HRESULT rec_set_video_input(Rec *r, IMFMediaType *in)
 static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options, bool with_audio)
 {
     int fps = r->fps;
+    const UINT32 matrix = rec_matrix(r)->id;
     IMFAttributes *attrs = NULL;
     IMFMediaType *vout = NULL, *vin = NULL, *aout = NULL, *ain = NULL;
     if (r->create_attributes && SUCCEEDED(r->create_attributes(&attrs, 2))) {
@@ -1441,7 +1494,7 @@ static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options
     IMFMediaType_SetUINT64(vout, &k_mt_frame_size, ((UINT64)r->out_w << 32) | (UINT32)r->out_h);
     IMFMediaType_SetUINT64(vout, &k_mt_frame_rate, ((UINT64)fps << 32) | 1);
     IMFMediaType_SetUINT64(vout, &k_mt_par, (1ULL << 32) | 1);
-    IMFMediaType_SetUINT32(vout, &k_mt_yuv_matrix, MFVideoTransferMatrix_BT709);
+    IMFMediaType_SetUINT32(vout, &k_mt_yuv_matrix, matrix);
     IMFMediaType_SetUINT32(vout, &k_mt_nominal_range, MFNominalRange_16_235);
     hr = IMFSinkWriter_AddStream(r->writer, vout, &r->vstream);
     if (FAILED(hr))
@@ -1459,7 +1512,7 @@ static HRESULT rec_open_writer_try(Rec *r, const WCHAR *path, RecOptions options
     IMFMediaType_SetUINT64(vin, &k_mt_frame_size, ((UINT64)r->out_w << 32) | (UINT32)r->out_h);
     IMFMediaType_SetUINT64(vin, &k_mt_frame_rate, ((UINT64)fps << 32) | 1);
     IMFMediaType_SetUINT64(vin, &k_mt_par, (1ULL << 32) | 1);
-    IMFMediaType_SetUINT32(vin, &k_mt_yuv_matrix, MFVideoTransferMatrix_BT709);
+    IMFMediaType_SetUINT32(vin, &k_mt_yuv_matrix, matrix);
     IMFMediaType_SetUINT32(vin, &k_mt_nominal_range, MFNominalRange_16_235);
     hr = rec_set_video_input(r, vin);
     if (FAILED(hr))
@@ -1559,8 +1612,11 @@ static void rec_audio_pump(Rec *r, double elapsed_ms, bool paused, bool muted)
 {
     if (!r->audio_on)
         return;
-    int lost = rec_aud_src_drain(&r->aud_sys, paused || muted) ? REC_AUD_SYS : 0;
-    if (rec_aud_src_drain(&r->aud_mic, paused || muted))
+    /* On resume the last unread packet may still contain muted audio. */
+    bool discard = r->audio_gap || paused || muted;
+    r->audio_gap = paused || muted;
+    int lost = rec_aud_src_drain(&r->aud_sys, discard) ? REC_AUD_SYS : 0;
+    if (rec_aud_src_drain(&r->aud_mic, discard))
         lost |= REC_AUD_MIC;
     if (lost) {
         r->lost_audio |= lost;
@@ -1684,7 +1740,17 @@ static bool rec_blank_start(Rec *r, RecPixels pixels)
 static HRESULT rec_prepare_pixels(Rec *r, const CURSORINFO *cursor, bool clicks, double now, double elapsed)
 {
     bool gif = r->format == REC_FORMAT_GIF;
-    bool mapped = !r->gdi_mode;
+    /* A still desktop may produce only pointer updates. Read the new area
+     * directly until DXGI supplies the next full frame. */
+    if (r->crop_stale) {
+        if (r->masked) return E_ABORT;
+        if (!r->gdi.px && !img_create(&r->gdi, r->out_w, r->out_h))
+            return E_OUTOFMEMORY;
+        bool got;
+        HRESULT hr = rec_grab_gdi(r, &got);
+        if (FAILED(hr)) return hr;
+    }
+    bool mapped = !r->gdi_mode && !r->crop_stale;
     D3D11_MAPPED_SUBRESOURCE map;
     RecPixels pixels = {r->gdi.px, 1, r->out_w};
     uint32_t *draw = mapped ? NULL : r->gdi.px;
@@ -1759,7 +1825,7 @@ static HRESULT rec_close(Rec *r)
     if (r->writer) {
         HRESULT hr = IMFSinkWriter_Finalize(r->writer);
         if (FAILED(hr)) {
-            rec_log(L"finalize", hr);
+            rec_log("finalize", hr);
             result = hr;
         }
         IMFSinkWriter_Release(r->writer);
@@ -1769,7 +1835,7 @@ static HRESULT rec_close(Rec *r)
         if (r->gif_written) {
             HRESULT hr = IWICBitmapEncoder_Commit(r->genc);
             if (FAILED(hr)) {
-                rec_log(L"gif_commit", hr);
+                rec_log("gif_commit", hr);
                 if (SUCCEEDED(result))
                     result = hr;
             }
@@ -1914,6 +1980,129 @@ static void rec_wait(HANDLE stop, HANDLE changed, HANDLE timer, double ms)
         Sleep((DWORD)ms + 1);
 }
 
+static unsigned rec_bit(const BYTE *p, unsigned bit)
+{
+    return (p[bit >> 3] >> (7 - (bit & 7))) & 1;
+}
+
+/* Only the MF baseline SPS with no colour description. Skip any other
+ * encoder, escaped prefix or explicit video signal (including full range). */
+static bool rec_plain_avcc(const BYTE *box, DWORD size)
+{
+    if (size < 32 || box[8] != 1 || box[13] != 0xe1) return false;
+    unsigned len = box[14] * 256u + box[15];
+    const BYTE *s = box + 16;
+    if (len < 16 || len > size - 16 || s[0] != 0x67 || s[1] != 66 ||
+        s[4] != 0x95 || (s[5] & 0xf8) != 0xb0) return false;
+    /* Skip the two macroblock counts and optional four crop offsets.
+     * 45 + 2*19 + 3 + 4*7 + 12 = 126 bits, within 16 bytes. */
+    unsigned bit = 45;
+    for (int i = 0; i < 6; i++) {
+        if (i == 2) {
+            if (!rec_bit(s, bit)) return false;
+            bit += 2;
+            if (!rec_bit(s, bit++)) break;
+        }
+        unsigned zeros = 0;
+        while (!rec_bit(s, bit++))
+            if (++zeros > (i < 2 ? 9u : 3u)) return false;
+        bit += zeros;
+    }
+    unsigned vui = 0;
+    for (int i = 0; i < 12; i++) vui = vui * 2 + rec_bit(s, bit++);
+    for (unsigned i = 2; i * 8 < bit; i++)
+        if (!s[i-2] && !s[i-1] && s[i] == 3) return false;
+    return vui == 0xc04; /* square pixels, no overscan or video_signal_type */
+}
+
+/* Some MF H.264 encoders omit colour metadata. Only add nclx to a plain
+ * avc1 entry with a single avcC child; leave other sample layouts alone. */
+static bool rec_colr(BYTE *moov, DWORD bytes)
+{
+    static const BYTE nclx[19] = {0,0,0,19, 'c','o','l','r', 'n','c','l','x', 0,2,0,2,0,1,0};
+    static const char path[] = "moovtrakmdiaminfstblstsdavc1avcC";
+    DWORD end = bytes, pos = 0;
+    for (int i = 0; i < 8; ) {
+        if (pos > end || end - pos < 8) return false;
+        DWORD size;
+        memcpy(&size, moov + pos, 4);
+        size = __builtin_bswap32(size);
+        if (size < 8 || size > end - pos || ((i == 0 || i == 6) && size != end - pos)) return false;
+        if (memcmp(moov + pos + 4, path + i * 4, 4)) {
+            if (i == 0 || i >= 6) return false;
+            pos += size;
+            continue;
+        }
+        if (i == 7) {
+            if (pos + size != end || !rec_plain_avcc(moov + pos, size)) return false;
+            memmove(moov + end + sizeof nclx, moov + end, bytes - end);
+            memcpy(moov + end, nclx, sizeof nclx);
+            return true;
+        }
+        if (i == 5 && (size < 16 || memcmp(moov + pos + 12, "\0\0\0\1", 4))) return false;
+        if (i == 6 && (size < 86 || moov[pos+34] * 256 + moov[pos+35] <= 576)) return false;
+        end = pos + size;
+        DWORD replace = __builtin_bswap32(size + sizeof nclx);
+        memcpy(moov + pos, &replace, 4);
+        pos += i == 6 ? 86 : i == 5 ? 16 : 8;
+        i++;
+    }
+    return false;
+}
+
+/* The sink finalizes mdat before moov. Appending a new moov keeps all
+ * samples and chunk offsets in place. Never touch the live header before
+ * the replacement has been written. Bound work on very long recordings. */
+void rec_tag_mp4(const WCHAR *path)
+{
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_WRITE_THROUGH, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER length, off = {0};
+    DWORD read, n;
+    BYTE head[8], *data = NULL;
+    if (!GetFileSizeEx(f, &length)) goto done;
+    for (int i = 0; i < 8; ++i) {
+        if (!SetFilePointerEx(f, off, NULL, FILE_BEGIN) || !ReadFile(f, head, 8, &read, NULL) || read != 8) break;
+        DWORD size;
+        memcpy(&size, head, 4);
+        size = __builtin_bswap32(size);
+        if (size < 8) break;
+        off.QuadPart += size;
+        if (memcmp(head+4, "mdat", 4)) continue;
+        if (length.QuadPart <= off.QuadPart || length.QuadPart - off.QuadPart > 1024*1024) break;
+        DWORD bytes = (DWORD)(length.QuadPart-off.QuadPart);
+        data = mem_alloc(bytes+19);
+        if (!data || !SetFilePointerEx(f, off, NULL, FILE_BEGIN) ||
+            !ReadFile(f, data, bytes, &read, NULL) || read != bytes ||
+            !rec_colr(data, bytes)) break;
+        if (WriteFile(f, data, bytes+19, &n, NULL) && n == bytes+19) {
+            off.QuadPart += 4;
+            if (SetFilePointerEx(f, off, NULL, FILE_BEGIN) && WriteFile(f, "free", 4, &n, NULL) && n == 4)
+                break;
+            /* A short write can turn the old tag into an unknown atom.
+             * Never remove the new moov unless the old one is still live. */
+            if (!SetFilePointerEx(f, off, NULL, FILE_BEGIN) || !ReadFile(f, head, 4, &read, NULL) ||
+                read != 4 || memcmp(head, "moov", 4)) break;
+        }
+        if (SetFilePointerEx(f, length, NULL, FILE_BEGIN)) SetEndOfFile(f);
+        break;
+    }
+done:
+    mem_free(data);
+    CloseHandle(f);
+}
+
+/* An explicit stop can win the race with the first sample. Finalizing an
+ * empty MF sink is expected to report that it received no samples. */
+static __declspec(noinline) HRESULT rec_session_status(HRESULT hr, HRESULT closed, unsigned written, HANDLE stop)
+{
+    if (FAILED(hr)) return hr;
+    if (written) return S_OK;
+    if ((SUCCEEDED(closed) || closed == MF_E_SINK_NO_SAMPLES_PROCESSED) &&
+        stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return S_FALSE;
+    return E_FAIL;
+}
+
 HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE changed, int max_ms,
                         HWND notify_wnd, RecOutput *output,
                         unsigned *out_written, HRESULT *out_close_hr)
@@ -1924,7 +2113,7 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
     Rec r;
     HRESULT hr = rec_open(&r, p);
     if (FAILED(hr)) {
-        rec_log(L"open", hr);
+        rec_log("open", hr);
         (void)rec_close(&r);
         DeleteFileW(p->path);
         return hr;
@@ -1936,6 +2125,8 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
     }
     /* An AAC writer can have just one of the two requested capture clients. */
     r.active_audio = r.audio_on ? (r.aud_sys.cap ? REC_AUD_SYS : 0) | (r.aud_mic.cap ? REC_AUD_MIC : 0) : REC_AUD_OFF;
+    /* The capture clients started before the encoder was ready. */
+    r.audio_gap = true;
     r.notify_wnd = notify_wnd;
     if (notify_wnd)
         PostMessageW(notify_wnd, REC_WM_STARTED, r.active_audio, 0);
@@ -1984,6 +2175,7 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
             rec_wait(stop, changed, timer, MAXI(0.0, delay));
             continue;
         }
+        bool moved = rec_pan(&r, p->origin);
         bool got = false;
         hr = (r.gdi_mode || r.dupl) ? rec_grab(&r, r.staging_ready ? 0 : 100, &got) : DXGI_ERROR_ACCESS_LOST;
         /* Only the first desktop frame can time out here. Never substitute
@@ -2000,7 +2192,7 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
             if (use_gdi || now_ms() >= retry_at) {
                 retry_at = now_ms() + 250;
                 if (use_gdi)
-                    rec_log(L"Reopened DXGI still lost access; trying alternate capture", hr);
+                    rec_log("Reopened DXGI still lost access; trying alternate capture", hr);
                 HRESULT reopened = rec_reopen(&r, use_gdi);
                 if (reopened == E_ABORT || (SUCCEEDED(reopened) && r.gdi_mode && last_masked)) {
                     hr = E_ABORT;
@@ -2037,7 +2229,7 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         bool check_blank = r.white && r.capture_format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
                            !r.hdr_verified && !r.masked &&
                            (r.hdr_gdi || GetTickCount64() - r.blank_checked >= 1000);
-        if (got || check_blank || cursor_changed || ripples || previous_ripples) {
+        if (got || moved || check_blank || cursor_changed || ripples || previous_ripples) {
             hr = rec_prepare_pixels(&r, &cursor, ripples, now, elapsed);
             if (hr == S_OK) {
                 previous_cursor = cursor;
@@ -2069,18 +2261,17 @@ HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE ch
         }
         written = r.gif_written;
     }
-    if (SUCCEEDED(hr) && !written)
-        hr = E_FAIL;
     if (FAILED(hr))
-        rec_log(L"run", hr);
+        rec_log("run", hr);
 
     if (output) {
         output->requested_audio = p->audio;
         output->active_audio = r.active_audio;
         output->lost_audio = r.lost_audio;
+        output->tag_hd_mp4 = r.format == REC_FORMAT_MP4 && rec_matrix(&r)->id == MFVideoTransferMatrix_BT709;
     }
     HRESULT close_hr = rec_close(&r);
     if (out_written) *out_written = written;
     if (out_close_hr) *out_close_hr = close_hr;
-    return hr;
+    return rec_session_status(hr, close_hr, written, stop);
 }

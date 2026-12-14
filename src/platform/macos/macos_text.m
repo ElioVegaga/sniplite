@@ -10,11 +10,20 @@
 
 /* Build a CoreText font matching the shared snip_font_t descriptor. */
 static CTFontRef create_ct_font(const snip_font_t *font) {
-    CTFontUIFontType type = font->bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem;
-    CTFontRef base = font->monospace ?
-        CTFontCreateWithName(CFSTR("Menlo"), (CGFloat)font->pixel_size, NULL) :
-        CTFontCreateUIFontForLanguage(type, (CGFloat)font->pixel_size, NULL);
-    if (!font->italic && !(font->bold && font->monospace)) return base;
+    CTFontRef base = NULL;
+    if (font->family && *font->family) {
+        NSString *name = [NSString stringWithUTF8String:font->family];
+        if (name) base = (__bridge_retained CTFontRef)[NSFontManager.sharedFontManager
+            fontWithFamily:name traits:0 weight:5 size:font->pixel_size];
+    }
+    if (!base) {
+        CTFontUIFontType type = font->bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem;
+        base = font->monospace ?
+            CTFontCreateWithName(CFSTR("Menlo"), (CGFloat)font->pixel_size, NULL) :
+            CTFontCreateUIFontForLanguage(type, (CGFloat)font->pixel_size, NULL);
+        if (!font->monospace && !font->italic) return base;
+    }
+    if (!font->bold && !font->italic) return base;
     CTFontSymbolicTraits traits = (font->italic ? kCTFontItalicTrait : 0) |
                                   (font->bold ? kCTFontBoldTrait : 0);
     CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(base, 0, NULL, traits, traits);

@@ -60,7 +60,6 @@ const CoreState = struct {
     prefs: prefs_ui.PrefsUi,
     session: overlay.OverlaySession,
     baseline: config.Config = undefined,
-
     active_stitcher: ?stitcher.Stitcher = null,
     active_gif: ?gif_enc.GifEncoder = null,
     gif_delay_offset: usize = 0,
@@ -175,6 +174,7 @@ pub export fn snip_core_init(platform: ?*const types.Platform) callconv(.c) bool
     init_defaults(&state.prefs);
     load_settings(state, false);
     state.session = overlay.OverlaySession.init(std.heap.c_allocator, &state.platform, &state.cfg);
+    state.prefs.temporary = &state.session.temporary;
     return true;
 }
 
@@ -204,6 +204,7 @@ fn load_settings(state: *CoreState, reload: bool) void {
         cfg.pictures = state.cfg.pictures;
     }
     load_config_file(&state.platform, &cfg);
+    if (reload) @memset(&state.session.temporary, @splat(0));
     state.cfg = cfg;
     state.baseline = cfg;
     refresh_config_path(state);
@@ -259,16 +260,9 @@ pub export fn snip_core_on_action(action: types.Action) callconv(.c) void {
             if (!state.cfg.ocr_enabled) return;
             _ = state.session.begin(false, true, true);
         },
-        .toggle_pins => {
-            if (state.platform.pin_toggle_all) |toggle_fn| {
-                toggle_fn(state.platform.context);
-            }
-        },
+        .toggle_pins => state.session.toggle_pins(),
         .open_settings => {
-            if (state.platform.settings_show) |show_fn| {
-                const schema = state.schema_builder.build(&state.cfg);
-                show_fn(state.platform.context, &schema);
-            }
+            if (state.platform.settings_show) |show_fn| show_fn(state.platform.context);
         },
         .quit => {
             state.session.cancel();
@@ -296,6 +290,11 @@ pub export fn snip_core_on_pointer(event: ?*const types.PointerEvent) callconv(.
     if (!state.session.is_active() and state.cfg.tool_settings_changed(&state.baseline.tools())) state.store();
 }
 
+pub export fn snip_core_pointer_capture_lost() callconv(.c) void {
+    const state = &(core_state orelse return);
+    state.session.interrupt_pointer();
+}
+
 // Forward a normalized keyboard event to the active capture overlay.
 pub export fn snip_core_on_key(event: ?*const types.KeyEvent) callconv(.c) void {
     const state = &(core_state orelse return);
@@ -310,7 +309,13 @@ pub export fn snip_core_text_caret(display: i32, caret: *types.Rect) callconv(.c
     return true;
 }
 
-// Forward IME-committed UTF-8 text into the active text annotation.
+// Paste is a single undo step, independent of the preceding keystroke.
+pub export fn snip_core_paste_text(text_utf8: ?[*]const u8, text_len: usize) callconv(.c) void {
+    const state = &(core_state orelse return);
+    const ptr = text_utf8 orelse return;
+    state.session.paste_text(ptr[0..text_len]);
+}
+
 pub export fn snip_core_on_text_input(text_utf8: ?[*]const u8, text_len: usize) callconv(.c) void {
     const state = &(core_state orelse return);
     const ptr = text_utf8 orelse return;
@@ -332,10 +337,7 @@ pub export fn snip_core_on_pref_changed(
 
     // Refresh unified settings window immediately if language or theme changed.
     if (item_id == prefs_schema.PREF_ID_LANGUAGE or item_id == prefs_schema.PREF_ID_THEME) {
-        if (state.platform.settings_show) |show_fn| {
-            const schema = state.schema_builder.build(&state.cfg);
-            show_fn(state.platform.context, &schema);
-        }
+        if (state.platform.settings_show) |show_fn| show_fn(state.platform.context);
     }
 }
 
@@ -386,6 +388,16 @@ pub export fn snip_core_tick(now_ms: f64) callconv(.c) void {
 pub export fn snip_core_show_tooltip() callconv(.c) void {
     const state = &(core_state orelse return);
     state.session.show_tooltip();
+}
+
+pub export fn snip_core_direct_capture() callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    return state.session.suppress_first_frame;
+}
+
+pub export fn snip_core_capture_requires(bounds: types.Rect) callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    return state.session.requires_display(bounds);
 }
 
 pub export fn snip_core_picker_mode() callconv(.c) i32 {
@@ -442,6 +454,10 @@ pub export fn snip_core_version() callconv(.c) [*:0]const u8 {
     return config.product;
 }
 
+pub export fn snip_update_check(url: [*:0]const u8, tag: *[24]u8) callconv(.c) update.Status {
+    return update.check_release(std.mem.span(url), tag);
+}
+
 pub export fn snip_update_auto() callconv(.c) bool {
     return if (core_state) |*s| s.cfg.auto_update else false;
 }
@@ -455,10 +471,11 @@ pub export fn snip_update_begin(install: bool, tag: *[24]u8) callconv(.c) bool {
     return s.prefs.update.begin(install, tag);
 }
 
-pub export fn snip_update_end(result: update.Status, url: ?[*:0]const u8) callconv(.c) void {
-    const s = &(core_state orelse return);
+pub export fn snip_update_end(result: update.Status, url: ?[*:0]const u8) callconv(.c) update.Status {
+    const s = &(core_state orelse return .invalid);
     const u = &s.prefs.update;
     u.status = if (url) |location| u.checked(std.mem.span(location)) else result;
+    return u.status;
 }
 
 // Share the same rotated corners and crop geometry with both compositors.
@@ -470,8 +487,8 @@ pub export fn snip_core_rotation(display: i32, points: *[4]types.Point) callconv
     return true;
 }
 
-pub export fn snip_core_rotation_band(points: *const [4]types.Point, band: types.Rect, dst: [*]u32, src: [*]const u32, stride: usize, scale: f32, color: u32) callconv(.c) void {
-    rotation.shade(points, band, dst, src, stride, @max(1.5, 1.5 * scale), color);
+pub export fn snip_core_rotation_band(points: *const [4]types.Point, band: types.Rect, dst: [*]u32, src: [*]const u32, stride: usize, dst_pitch: usize, scale: f32, color: u32) callconv(.c) void {
+    rotation.shade(points, band, dst, src, stride, dst_pitch, @max(1.5, 1.5 * scale), color);
 }
 
 // Darken one captured row via the active SIMD backend.
@@ -547,13 +564,13 @@ fn pin_ocr_result(text: [*]const u8, len: usize, ok: bool, _: ?*anyopaque) callc
 pub export fn snip_core_pin_ocr(pixels: [*]const u32, w: i32, h: i32) callconv(.c) bool {
     const state = &(core_state orelse return false);
     const recognize = state.platform.ocr_recognize_async orelse return false;
-    return state.cfg.ocr_enabled and recognize(state.platform.context, pixels, w, h, w, pin_ocr_result, null);
+    return state.session.has_ocr() and recognize(state.platform.context, pixels, w, h, w, pin_ocr_result, null);
 }
 
 // Resolve per-user preferences without exposing internal Config storage to C.
 pub export fn snip_core_settings() callconv(.c) NativeSettings {
     const state = &(core_state orelse return comptime native_settings(&.{}, false));
-    return native_settings(&state.cfg, state.platform.ocr_recognize_async != null);
+    return native_settings(&state.cfg, state.session.has_ocr());
 }
 
 fn native_settings(cfg: *const config.Config, has_ocr: bool) NativeSettings {
@@ -643,9 +660,44 @@ pub export fn snip_core_set_block_apps(text: [*:0]const u8) callconv(.c) bool {
     return true;
 }
 
-pub export fn snip_core_prefs_apps_rect() callconv(.c) types.Rect {
+// The confirmation checkbox controls only the gesture that opened it.
+pub export fn snip_core_disable_exit_ask(source: types.ExitSource) callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    const previous = state.cfg.exit_ask;
+    state.cfg.exit_ask = switch (source) {
+        .esc => if (previous == .both or previous == .right_only) .right_only else .never,
+        .right => if (previous == .both or previous == .esc_only) .esc_only else .never,
+        .close => return false,
+    };
+    if (!save_config_file(state)) {
+        state.cfg.exit_ask = previous;
+        return false;
+    }
+    state.baseline = state.cfg;
+    state.session.stream.push(.{ .kind = .preference });
+    return true;
+}
+
+pub export fn snip_core_prefs_field_rect() callconv(.c) types.Rect {
     const state = &(core_state orelse return .{});
-    return state.prefs.apps_rect;
+    return state.prefs.native_field_rect();
+}
+
+pub export fn snip_core_prefs_field() callconv(.c) u32 {
+    const state = &(core_state orelse return 0);
+    return @backingInt(state.prefs.field);
+}
+
+pub export fn snip_core_prefs_field_text() callconv(.c) [*:0]const u8 {
+    const state = &(core_state orelse return "");
+    return switch (state.prefs.field) {
+        .apply_field => snip_core_block_apps(),
+        .choose_save_dir => snip_core_output_dir(false),
+        // A new custom directory starts empty. The output itself can still
+        // fall back to the screenshot folder until the first Apply.
+        .choose_rec_dir => @ptrCast(&state.cfg.rec_dir),
+        else => "",
+    };
 }
 
 pub export fn snip_core_last_dir() callconv(.c) [*:0]const u8 {
@@ -667,9 +719,15 @@ pub export fn snip_core_output_dir(recording: bool) callconv(.c) [*:0]const u8 {
 
 pub export fn snip_core_set_output_dir(recording: bool, path: [*:0]const u8) callconv(.c) bool {
     const state = &(core_state orelse return false);
+    const previous = state.cfg;
     if (!state.cfg.set_dir(recording, std.mem.span(path))) return false;
     if (recording) state.cfg.rec_follow_save_dir = false;
-    state.store();
+    if (!save_config_file(state)) {
+        state.cfg = previous;
+        return false;
+    }
+    state.baseline = state.cfg;
+    state.session.stream.push(.{ .kind = .preference });
     return true;
 }
 
@@ -685,12 +743,41 @@ pub export fn snip_core_file_stem(date: *const [6]u16, out: [*]u8, capacity: usi
     return true;
 }
 
+// Validate all overrides before changing any active binding. An empty slot
+// keeps its current value. "None" explicitly clears a shortcut.
+pub export fn snip_core_override_hotkeys(keys: *const config.TemporaryKeys) callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    var pending = state.session.temporary;
+    for (keys, &pending) |*raw, *dest| {
+        if (raw[0] == 0) continue;
+        const text = std.mem.sliceTo(raw, 0);
+        if (text.len == raw.len) return false;
+        const key = config.Hotkey.parse(text) orelse return false;
+        const name = key.label(dest) orelse return false;
+        if (key.key == 0) @memcpy(dest[0..name.len], name);
+        dest[name.len] = 0;
+    }
+    state.session.temporary = pending;
+    return true;
+}
+
+// The editor still needs its pin shortcut when the OS registrations are suspended.
+pub export fn snip_core_pin_shortcut() callconv(.c) config.Hotkey {
+    return if (core_state) |*state| state.session.pin_shortcut() else .{};
+}
+
+// The native scroll panel uses the same save command as the editor.
+pub export fn snip_core_save_shortcut() callconv(.c) config.Hotkey {
+    const state = &(core_state orelse return .{});
+    return state.cfg.editor_keys[@backingInt(config.EditorAction.save) - 1];
+}
+
 // Global bindings are suspended while recording or using local overlay shortcuts.
 pub export fn snip_core_hotkey(slot: u32) callconv(.c) config.Hotkey {
     const state = &(core_state orelse return .{});
     if (slot >= config.HOTKEY_COUNT or state.prefs.recording_hk_slot >= 0 or state.session.is_active()) return .{};
-    if ((slot == 7 or slot == 8) and (!state.cfg.ocr_enabled or state.platform.ocr_recognize_async == null)) return .{};
-    return config.Hotkey.parse(state.cfg.hotkey_slice(slot)) orelse .{};
+    if ((slot == 7 or slot == 8) and !state.session.has_ocr()) return .{};
+    return config.Hotkey.parse(state.session.hotkey(slot)) orelse .{};
 }
 
 pub export fn snip_core_on_hotkey(slot: u32) callconv(.c) void {
@@ -722,28 +809,29 @@ pub export fn snip_core_capture_gif() callconv(.c) void {
 pub export fn snip_core_hotkey_label(slot: u32, out: *[32]u8) callconv(.c) void {
     out[0] = 0;
     const state = &(core_state orelse return);
-    const value = state.cfg.hotkey_slice(slot);
+    const value = state.session.hotkey(slot);
     if (value.len >= out.len or std.mem.eql(u8, value, "None")) return;
     @memcpy(out[0..value.len], value);
     out[value.len] = 0;
 }
 
 // Save through the normal naming rules without presenting the editor.
-fn save_area(ctx: ?*anyopaque, _: i32, box: types.Rect, bgra: ?[*]const u32, png: ?[*]const u8, len: usize) callconv(.c) void {
-    const state = &(core_state orelse return);
-    const ok: *bool = @ptrCast(ctx orelse return);
+fn save_area(ctx: ?*anyopaque, _: i32, box: types.Rect, bgra: ?[*]const u32, png: ?[*]const u8, len: usize, _: types.CaptureAction, _: bool) callconv(.c) bool {
+    const state = &(core_state orelse return true);
+    const ok: *bool = @ptrCast(ctx orelse return true);
     const host = state.platform.context;
     if (state.cfg.hdr_output) {
         if (state.platform.hdr_output) |send| {
             if (png != null) {
                 ok.* = send(host, png, len, 0, null, box.width(), box.height());
-                return;
+                return true;
             }
             _ = send(host, null, 0, 3, null, 0, 0);
         }
     }
-    const write = state.platform.image_save_file orelse return;
-    ok.* = write(host, "", state.cfg.default_format, bgra orelse return, box.width(), box.height(), box.width());
+    const write = state.platform.image_save_file orelse return true;
+    ok.* = write(host, "", state.cfg.default_format, bgra orelse return true, box.width(), box.height(), box.width());
+    return true;
 }
 
 pub export fn snip_core_quick_save_area(area: types.Rect) callconv(.c) bool {
@@ -847,8 +935,23 @@ pub export fn snip_core_stitch_bar(bar: *toolbar.LongBar, x: i32, y: i32, pixels
     bar.position = st.last_pos - st.top_row;
     bar.lost = st.lost;
     bar.full = st.full;
-    const ocr = state.cfg.ocr_enabled and state.platform.ocr_recognize_async != null;
+    bar.paint_revision = st.paint_revision;
+    const ocr = state.session.has_ocr();
     return bar.layout(x, y, pixels, &state.platform, state.cfg.is_dark(), snip_core_language(), ocr, @intCast(st.width), @intCast(st.height));
+}
+
+// Keep room for the controls and scale just the preview. The original rows
+// remain available for full-resolution copy, save and pin after annotation.
+pub export fn snip_core_stitch_source(width: i32, height: i32, view: *types.Rect, size: *types.Size) callconv(.c) ?[*]const u32 {
+    const state = &(core_state orelse return null);
+    const st = &(state.active_stitcher orelse return null);
+    if (width < 16 or height < 16 or st.total_rows() == 0) return null;
+    size.* = .{ .width = @intCast(st.width), .height = @intCast(st.total_rows()) };
+    const fit = snip_core_pin_frame(.{ .right = size.width, .bottom = size.height }, width - @divTrunc(width, 10), height - @divTrunc(height, 5));
+    const x = @divTrunc(width - fit.width(), 2);
+    const y = @divTrunc(height - fit.height(), 2);
+    view.* = .{ .left = x, .top = y, .right = x + fit.width(), .bottom = y + fit.height() };
+    return st.result_pixels().ptr;
 }
 
 // A native save dialog can dispatch events. Take ownership before calling it
@@ -857,7 +960,32 @@ pub export fn snip_core_stitch_finish(output_mode: i32, display_index: i32, fram
     const state = &(core_state orelse return false);
     var st = state.active_stitcher orelse return false;
     state.active_stitcher = null;
-    const ok = export_stitch(state, &st, output_mode, display_index, frame);
+    const ok = if (output_mode == 0 and state.session.scroll_reply != null)
+        state.session.send_scroll(st.result_pixels(), @intCast(st.width), @intCast(st.total_rows()))
+    else if (output_mode == 5)
+        state.session.begin_pin_edit(frame)
+    else
+        export_stitch(state, &st, output_mode, display_index, frame);
+    // Preserve the desktop origin but report the size of the stitched
+    // output, including after entering the scaled long-image editor.
+    if (ok) {
+        if (state.session.scroll_reply) |*reply| {
+            reply.region.right = reply.region.left + @as(i32, @intCast(st.width));
+            reply.region.bottom = reply.region.top + @as(i32, @intCast(st.total_rows()));
+        }
+    }
+    if (ok and output_mode == 5) {
+        // Move the allocation, including its leading rows, without a second
+        // full-sized bitmap. The stitcher's matching tables can go now.
+        state.session.stitch_canvas = st.take_canvas();
+    }
+    if (ok and output_mode >= 0 and output_mode <= 2) {
+        state.session.finish_scroll(switch (output_mode) {
+            0 => .copy,
+            1 => .save,
+            else => .pin,
+        });
+    }
     if (ok or state.active_stitcher != null) {
         st.deinit();
     } else {
@@ -899,19 +1027,24 @@ fn export_stitch(state: *CoreState, st: *const stitcher.Stitcher, output_mode: i
             }
         },
         3, 4 => {
-            if (!state.cfg.ocr_enabled) return false;
-            const run = state.platform.ocr_recognize_async orelse return false;
-            const cb: types.OcrCallback = if (output_mode == 4) overlay.ocr_copy_trampoline else overlay.ocr_show_trampoline;
-            return run(state.platform.context, px.ptr, w, h, w, cb, &state.platform);
+            if (!state.session.has_ocr()) return false;
+            return state.session.recognize_output(px.ptr, w, h, output_mode == 4, true);
         },
         else => {},
     }
     return false;
 }
 
+// A scrolling capture has no overlay, but uses the same exit policy.
+pub export fn snip_core_stitch_can_leave(source: types.ExitSource) callconv(.c) bool {
+    const state = &(core_state orelse return true);
+    return state.active_stitcher == null or state.session.can_leave(source, false);
+}
+
 // Cancel and release active long-screenshot stitcher buffers.
 pub export fn snip_core_stitch_cancel() callconv(.c) void {
     const state = &(core_state orelse return);
+    if (state.session.stitch_canvas.len == 0) state.session.finish_scroll(.cancel);
     if (state.active_stitcher) |*st| {
         st.deinit();
         state.active_stitcher = null;
@@ -921,6 +1054,7 @@ pub export fn snip_core_stitch_cancel() callconv(.c) void {
 pub export fn snip_core_ocr_state(status: c_int) callconv(.c) void {
     const state = &(core_state orelse return);
     state.prefs.ocr_state = status;
+    state.session.set_ocr_installed(status == 1 or status == 4);
 }
 
 // Switch active page in the shared custom-drawn Preferences UI.
@@ -1020,7 +1154,7 @@ pub export fn snip_core_ocr_dismiss() callconv(.c) void {
 
 pub export fn snip_core_ocr_copied() callconv(.c) void {
     const state = &(core_state orelse return);
-    if (state.session.ocr_open) state.session.cancel();
+    state.session.ocr_copied();
 }
 
 // Capture the anchor before an asynchronous copy releases the selection.
@@ -1202,9 +1336,9 @@ pub export fn snip_core_record_bar(bar: *const toolbar.RecordBar, scale: f32, x:
     return bar.layout(scale, x, y, pixels, &state.platform, &state.cfg, state.prefs.click_effects_available, null);
 }
 
-pub export fn snip_core_record_hint(bar: *const toolbar.RecordBar, scale: f32, center: *i32) callconv(.c) ?[*:0]const u8 {
+pub export fn snip_core_record_hint(bar: *const toolbar.RecordBar, scale: f32, shortcut: bool, center: *i32) callconv(.c) ?[*:0]const u8 {
     const state = &(core_state orelse return null);
-    var hint = toolbar.RecordBar.Hint{};
+    var hint = toolbar.RecordBar.Hint{ .shortcut = shortcut };
     _ = bar.layout(scale, -1, -1, null, &state.platform, &state.cfg, state.prefs.click_effects_available, &hint);
     center.* = hint.center;
     return hint.text;

@@ -6,6 +6,7 @@
 
 #define COBJMACROS
 #include "win_platform.h"
+#include "win_labels.h"
 #include "win_cli.h"
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -14,7 +15,7 @@
 #include <string.h>
 
 #define WM_TRAY_ICON (WM_APP + 10)
-#define WM_OPEN_PREFERENCES (WM_APP + 11)
+#define WM_MANUAL_LAUNCH (WM_APP + 11)
 #define TIMER_UPDATE 34
 #define TIMER_HOTKEY_RETRY 35
 #define TIMER_HOTKEY_RESUME 36
@@ -53,9 +54,20 @@ void win_refresh_appearance(void) {
     snip_core_set_system(win_system_language(), light == 0);
 }
 
+/* Same packing as WM_HOTKEY lParam. A queued event may outlive its binding. */
+static DWORD scroll_save;
+static DWORD key_code(snip_hotkey_t key) {
+    UINT mods = 0;
+    if (key.modifiers & SNIP_MOD_CTRL) mods |= MOD_CONTROL;
+    if (key.modifiers & SNIP_MOD_ALT) mods |= MOD_ALT;
+    if (key.modifiers & SNIP_MOD_SHIFT) mods |= MOD_SHIFT;
+    if (key.modifiers & SNIP_MOD_SUPER) mods |= MOD_WIN;
+    return MAKELONG(mods, key.key);
+}
+
 /* Release obsolete registrations first so swapping two keys never loses one. */
 static bool sync_hotkeys(bool suspend) {
-    suspend = suspend || g_hotkeys_disabled;
+    suspend = suspend || g_hotkeys_disabled || g_win_ctx.transient;
     snip_hotkey_t wanted[SNIP_HOTKEY_COUNT] = {0};
     HWND hwnd = g_win_ctx.daemon_hwnd;
     if (g_retry) {
@@ -64,6 +76,7 @@ static bool sync_hotkeys(bool suspend) {
     }
     for (int i = 0; i < SNIP_HOTKEY_COUNT; i++) {
         if (!suspend) wanted[i] = snip_core_hotkey(i);
+        if (scroll_save && key_code(wanted[i]) == scroll_save) wanted[i].key = 0;
         if (g_registered[i].key &&
             (wanted[i].key != g_registered[i].key || wanted[i].modifiers != g_registered[i].modifiers)) {
             UnregisterHotKey(hwnd, i + 1);
@@ -75,11 +88,7 @@ static bool sync_hotkeys(bool suspend) {
     uint32_t failures = 0;
     for (int i = 0; i < SNIP_HOTKEY_COUNT; i++) {
         if (!wanted[i].key || g_registered[i].key) continue;
-        UINT mods = MOD_NOREPEAT;
-        if (wanted[i].modifiers & SNIP_MOD_CTRL) mods |= MOD_CONTROL;
-        if (wanted[i].modifiers & SNIP_MOD_ALT) mods |= MOD_ALT;
-        if (wanted[i].modifiers & SNIP_MOD_SHIFT) mods |= MOD_SHIFT;
-        if (wanted[i].modifiers & SNIP_MOD_SUPER) mods |= MOD_WIN;
+        UINT mods = LOWORD(key_code(wanted[i])) | MOD_NOREPEAT;
         if (RegisterHotKey(hwnd, i + 1, mods, wanted[i].key)) g_registered[i] = wanted[i];
         else {
             if (GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED) busy = true;
@@ -88,6 +97,35 @@ static bool sync_hotkeys(bool suspend) {
     }
     snip_core_hotkey_errors(failures);
     return busy;
+}
+
+/* Only the overlapping global command yields to a scrolling capture. */
+DWORD win_long_save(HWND panel, bool enable) {
+    DWORD code = enable ? key_code(snip_core_save_shortcut()) : 0;
+    if (code == scroll_save) return code;
+    if (scroll_save) UnregisterHotKey(panel, SNIP_LONG_SAVE);
+    scroll_save = code;
+    sync_hotkeys(g_yielding || snip_core_is_capturing());
+    if (code && !RegisterHotKey(panel, SNIP_LONG_SAVE, MOD_NOREPEAT | LOWORD(code), HIWORD(code))) {
+        scroll_save = 0;
+        sync_hotkeys(g_yielding || snip_core_is_capturing());
+    }
+    return scroll_save;
+}
+
+unsigned win_cli_hotkeys(bool apply, bool *released) {
+    *released = g_hotkeys_disabled || g_yielding || g_win_ctx.transient ||
+                snip_core_is_capturing() || snip_core_prefs_recording_key();
+    if (apply) sync_hotkeys(*released);
+    if (*released) return 0;
+    unsigned failed = 0;
+    for (unsigned i = 0; i < SNIP_HOTKEY_COUNT; i++) {
+        if (!g_registered[i].key) {
+            snip_hotkey_t key = snip_core_hotkey(i);
+            if (key.key && key_code(key) != scroll_save) failed |= 1u << i;
+        }
+    }
+    return failed;
 }
 
 /* The previous app may release its shortcut just after losing focus. Only
@@ -132,7 +170,7 @@ WCHAR *win_process_name(DWORD pid, WCHAR path[MAX_PATH]) {
 static bool app_listed(DWORD pid) {
     const char *apps = snip_core_block_apps();
     WCHAR list[1024], path[MAX_PATH];
-    if (!*apps || !MultiByteToWideChar(CP_UTF8, 0, apps, -1, list, ARRAYSIZE(list))) return false;
+    if (!*apps || !win_wide(apps, list, ARRAYSIZE(list))) return false;
     const WCHAR *name = win_process_name(pid, path);
     if (!name) return false;
     for (const WCHAR *p = list, *end; *p; p = *end ? end + 1 : end) {
@@ -200,11 +238,12 @@ static void watch_foreground(bool fullscreen) {
 /* Never consume a local editor shortcut as a global command during capture. */
 void win_remember_app(void);
 bool win_pin_capture_begin(void *ctx, snip_display_list_t *list);
+bool win_pin_move_editor(void *ctx, int32_t dx, int32_t dy);
 void win_pin_edit_end(void);
 static bool capture_begin(void *ctx, snip_display_list_t *displays) {
-    win_long_cancel();
-    win_remember_app();
+    if (!win_long_active()) win_remember_app();
     if (!win_pin_capture_begin(ctx, displays)) return false;
+    win_record_shortcuts(false);
     sync_hotkeys(true);
     return true;
 }
@@ -212,6 +251,7 @@ static bool capture_begin(void *ctx, snip_display_list_t *displays) {
 static void capture_end(void *ctx) {
     /* The session is idle. Queue the next hotkey before returning focus to
      * another app, even if releasing a large desktop takes another frame. */
+    win_record_shortcuts(true);
     sync_hotkeys(g_yielding);
     win_capture_end(ctx);
     win_pin_edit_end();
@@ -279,20 +319,16 @@ static bool autostart(int request) {
 }
 
 
+void win_tray_restore(void) {
+    if (g_tray.hWnd && snip_core_settings().show_tray && Shell_NotifyIconW(NIM_ADD, &g_tray))
+        g_tray_visible = true;
+}
+
 void win_pin_set_top(win_context_t *win, bool top);
 bool win_pin_hotkey(win_context_t *win, snip_hotkey_t key);
 void win_apply_preferences(void) {
     snip_settings_t prefs = snip_core_settings();
-    static bool scheduled;
-    if (snip_update_auto() != scheduled) {
-        scheduled = !scheduled;
-        if (scheduled) SetTimer(g_win_ctx.daemon_hwnd, TIMER_UPDATE, 15000, NULL);
-        else KillTimer(g_win_ctx.daemon_hwnd, TIMER_UPDATE);
-    }
-    win_capture_set_fast(!prefs.capture_gdi);
-    if (prefs.show_tray != g_tray_visible) {
-        if (Shell_NotifyIconW(prefs.show_tray ? NIM_ADD : NIM_DELETE, &g_tray)) g_tray_visible = prefs.show_tray;
-    }
+    win_cli_capture_mode(!prefs.capture_gdi);
     if (prefs.autostart != g_autostart) {
         if (autostart(prefs.autostart)) g_autostart = prefs.autostart;
         else snip_core_set_autostart(g_autostart);
@@ -301,16 +337,18 @@ void win_apply_preferences(void) {
         g_pin_top = prefs.pin_top;
         win_pin_set_top(&g_win_ctx, g_pin_top);
     }
+    if (g_win_ctx.transient) return;
+    static bool scheduled;
+    if (snip_update_auto() != scheduled) {
+        scheduled = !scheduled;
+        if (scheduled) SetTimer(g_win_ctx.daemon_hwnd, TIMER_UPDATE, 15000, NULL);
+        else KillTimer(g_win_ctx.daemon_hwnd, TIMER_UPDATE);
+    }
+    if (prefs.show_tray != g_tray_visible) {
+        if (Shell_NotifyIconW(prefs.show_tray ? NIM_ADD : NIM_DELETE, &g_tray)) g_tray_visible = prefs.show_tray;
+    }
     watch_foreground(prefs.yield_fullscreen);
     sync_hotkeys(g_yielding);
-}
-
-/* Return monotonic clock timestamp in milliseconds via QueryPerformanceCounter. */
-static double win_now_ms(void *ctx) {
-    win_context_t *win = (win_context_t *)ctx;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return ((double)now.QuadPart * 1000.0) / (double)win->qpc_freq.QuadPart;
 }
 
 /* Exit the Win32 message loop cleanly. */
@@ -324,10 +362,7 @@ static void win_request_quit(void *ctx) {
 static bool win_quick_save(bool window_only) {
     RECT box;
     if (window_only) {
-        HWND active = GetForegroundWindow();
-        if (!active || active == GetShellWindow() || active == GetDesktopWindow() || IsIconic(active)) return false;
-        if (FAILED(DwmGetWindowAttribute(active, DWMWA_EXTENDED_FRAME_BOUNDS, &box, sizeof(box))) &&
-            !GetWindowRect(active, &box)) return false;
+        if (!win_foreground_bounds(g_win_ctx.prefs_hwnd, &box)) return false;
         RECT desktop = {GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)};
         desktop.right = desktop.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
         desktop.bottom = desktop.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -349,13 +384,21 @@ enum {
 #define TIMER_MENU_CAPTURE 1
 #define TIMER_TOOLTIP 2
 
+static void win_nudge_cursor(void *ctx, int32_t display, int32_t dx, int32_t dy) {
+    (void)ctx; (void)display;
+    POINT p;
+    if (GetCursorPos(&p)) SetCursorPos(p.x + dx, p.y + dy);
+}
+
 static void win_tooltip_timer(void *ctx, uint32_t delay_ms) {
     HWND hwnd = ((win_context_t *)ctx)->daemon_hwnd;
     if (delay_ms) SetTimer(hwnd, TIMER_TOOLTIP, delay_ms, NULL);
     else KillTimer(hwnd, TIMER_TOOLTIP);
 }
 
-static void tray_item(HMENU menu, UINT id, const wchar_t *title, int slot, bool enabled) {
+static void tray_item(HMENU menu, UINT id, unsigned label_id, int slot, bool enabled) {
+    win_label_t text;
+    const wchar_t *title = win_label(text, label_id);
     wchar_t label[128];
     char binding[32];
     if (slot >= 0 && !g_hotkeys_disabled) {
@@ -364,7 +407,7 @@ static void tray_item(HMENU menu, UINT id, const wchar_t *title, int slot, bool 
             lstrcpynW(label, title, 96);
             int n = lstrlenW(label);
             label[n++] = '\t';
-            if (MultiByteToWideChar(CP_UTF8, 0, binding, -1, label + n, 32)) title = label;
+            if (win_wide(binding, label + n, 32)) title = label;
         }
     }
     AppendMenuW(menu, MF_STRING | (enabled ? 0 : MF_GRAYED), id, title);
@@ -375,30 +418,30 @@ static void tray_menu(HWND hwnd) {
     if (!GetCursorPos(&pt)) return;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    win_label_t text;
     int rec = win_record_state();
-    tray_item(menu, TM_CAPTURE, win_label(text, "Capture"), SNIP_HOTKEY_CAPTURE, true);
-    tray_item(menu, TM_PIN, win_label(text, "Pin Clipboard"), SNIP_HOTKEY_PIN, true);
-    tray_item(menu, TM_PICKER, win_label(text, "Color Picker"), SNIP_HOTKEY_PICKER, true);
-    tray_item(menu, TM_GIF, win_label(text, "Record GIF"), -1, !rec);
-    tray_item(menu, TM_RECORD, win_label(text, "Record Screen"), SNIP_HOTKEY_RECORD, !rec);
+    bool idle = !win_long_active();
+    tray_item(menu, TM_CAPTURE, WL_CAPTURE, SNIP_HOTKEY_CAPTURE, idle);
+    tray_item(menu, TM_PIN, WL_PIN_CLIPBOARD, SNIP_HOTKEY_PIN, true);
+    tray_item(menu, TM_PICKER, WL_COLOR_PICKER, SNIP_HOTKEY_PICKER, idle);
+    tray_item(menu, TM_GIF, WL_RECORD_GIF, -1, idle && !rec);
+    tray_item(menu, TM_RECORD, WL_RECORD_SCREEN, SNIP_HOTKEY_RECORD, idle && !rec);
     if (rec > 0) {
-        AppendMenuW(menu, MF_STRING, TM_PAUSE, win_label(text, rec == 2 ? "Resume Recording" : "Pause Recording"));
-        AppendMenuW(menu, MF_STRING, TM_STOP, win_label(text, "Stop Recording"));
+        win_append_menu(menu, MF_STRING, TM_PAUSE, rec == 2 ? WL_RESUME_RECORDING : WL_PAUSE_RECORDING);
+        win_append_menu(menu, MF_STRING, TM_STOP, WL_STOP_RECORDING);
     }
     HMENU pins = g_win_ctx.pin_count ? CreatePopupMenu() : NULL;
     if (pins) {
-        const char *toggle = g_win_ctx.pins_hidden ? "Show All Pins" : "Hide All Pins";
-        tray_item(pins, TM_TOGGLE, win_label(text, toggle), SNIP_HOTKEY_TOGGLE, true);
-        AppendMenuW(pins, MF_STRING, TM_CLOSE_PINS, win_label(text, "Close All Pins"));
-        if (!AppendMenuW(menu, MF_POPUP, (UINT_PTR)pins, win_label(text, "Pins"))) DestroyMenu(pins);
+        unsigned toggle = g_win_ctx.pins_hidden ? WL_SHOW_ALL_PINS : WL_HIDE_ALL_PINS;
+        tray_item(pins, TM_TOGGLE, toggle, SNIP_HOTKEY_TOGGLE, true);
+        win_append_menu(pins, MF_STRING, TM_CLOSE_PINS, WL_CLOSE_ALL_PINS);
+        if (!win_append_menu(menu, MF_POPUP, (UINT_PTR)pins, WL_PINS)) DestroyMenu(pins);
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, TM_PREFS, win_label(text, "Preferences"));
-    AppendMenuW(menu, MF_STRING, TM_KEYS, win_label(text, "Keyboard Shortcuts"));
-    AppendMenuW(menu, MF_STRING | (g_hotkeys_disabled ? MF_CHECKED : 0), TM_DISABLE, win_label(text, "Disable Hotkeys"));
+    win_append_menu(menu, MF_STRING, TM_PREFS, WL_PREFERENCES);
+    win_append_menu(menu, MF_STRING, TM_KEYS, WL_KEYBOARD_SHORTCUTS);
+    win_append_menu(menu, MF_STRING | (g_hotkeys_disabled ? MF_CHECKED : 0), TM_DISABLE, WL_DISABLE_HOTKEYS);
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, TM_QUIT, win_label(text, "Quit"));
+    win_append_menu(menu, MF_STRING, TM_QUIT, WL_QUIT);
     SetMenuDefaultItem(menu, TM_CAPTURE, FALSE);
     SetForegroundWindow(hwnd);
     UINT align = GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
@@ -408,7 +451,7 @@ static void tray_menu(HWND hwnd) {
     DestroyMenu(menu);
     switch (cmd) {
         case TM_CAPTURE: SetTimer(hwnd, TIMER_MENU_CAPTURE, 200, NULL); break;
-        case TM_PIN: if (!win_pin_clipboard(&g_win_ctx)) MessageBeep(MB_ICONWARNING); break;
+        case TM_PIN: if (!win_pin_open(&g_win_ctx, NULL, NULL)) MessageBeep(MB_ICONWARNING); break;
         case TM_PICKER: snip_core_on_action(SNIP_ACTION_COLOR_PICK); break;
         case TM_GIF: if (!win_record_state()) snip_core_capture_gif(); break;
         case TM_RECORD: if (!win_record_state()) snip_core_on_hotkey(SNIP_HOTKEY_RECORD); break;
@@ -418,7 +461,7 @@ static void tray_menu(HWND hwnd) {
             break;
         case TM_TOGGLE: snip_core_on_action(SNIP_ACTION_TOGGLE_PINS); break;
         case TM_CLOSE_PINS:
-            for (int i = g_win_ctx.pin_count - 1; i >= 0; --i) DestroyWindow(g_win_ctx.pin_windows[i]);
+            win_pin_close_all(&g_win_ctx);
             break;
         case TM_KEYS:
         case TM_PREFS:
@@ -443,6 +486,10 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         if (g_yielding && GetForegroundWindow() != g_watched) update_foreground(NULL);
         return 0;
     }
+    if (msg == WM_TIMER && wparam == TIMER_LAUNCH) {
+        PostQuitMessage(0);
+        return 0;
+    }
     if (msg == WM_TIMER && wparam == TIMER_HOTKEY_RETRY) {
         if (g_retry) update_foreground(NULL);
         if (g_retry) sync_foreground_hotkeys();
@@ -460,16 +507,16 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         snip_core_show_tooltip();
         return 0;
     }
-    if (msg == WM_COPYDATA) return win_cli_receive(&g_win_ctx,(const COPYDATASTRUCT *)lparam);
-    if (msg == WM_CLI_RESULT) return win_cli_result((DWORD)wparam);
+    if (msg == WM_COPYDATA) return win_cli_receive(&g_win_ctx, (HWND)wparam, (const COPYDATASTRUCT *)lparam);
     if (msg == WM_CLOSE) {
-        if (!g_win_ctx.pin_count && !g_win_ctx.ocr_job && !g_win_ctx.ocr_downloading &&
+        if (!g_win_ctx.pin_count && !win_ocr_visible() && !g_win_ctx.ocr_job && !g_win_ctx.ocr_downloading &&
             !IsWindowVisible(g_win_ctx.prefs_hwnd) && !snip_core_is_capturing() && !win_record_state() && !win_long_active())
             PostQuitMessage(0);
         return 0;
     }
     if (msg == WM_OCR_INSTALLED) {
         win_ocr_refresh(&g_win_ctx);
+        sync_hotkeys(g_yielding || snip_core_is_capturing());
         return 0;
     }
     if (msg == WM_OCR_READY) {
@@ -481,8 +528,9 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         if (!snip_core_is_capturing()) snip_core_on_action(SNIP_ACTION_CAPTURE);
         return 0;
     }
-    if (msg == WM_OPEN_PREFERENCES) {
-        snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
+    if (msg == WM_MANUAL_LAUNCH) {
+        bool capture = (wparam || snip_core_settings().open_capture) && !lparam;
+        if (!snip_core_is_capturing()) snip_core_on_action(capture ? SNIP_ACTION_CAPTURE : SNIP_ACTION_OPEN_SETTINGS);
         return 0;
     }
     if (msg == WM_HOTKEY) {
@@ -490,11 +538,12 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         if (g_foreground_hook) update_foreground(NULL);
         if (g_yielding) return 0;
         uint32_t slot = (uint32_t)wparam - 1;
-        if (!g_registered[slot].key || win_pin_hotkey(&g_win_ctx, g_registered[slot])) return 0;
+        if (!g_registered[slot].key || key_code(g_registered[slot]) != (DWORD)lparam || win_pin_hotkey(&g_win_ctx, g_registered[slot])) return 0;
         if (slot != SNIP_HOTKEY_RECORD || !win_record_state()) snip_core_on_hotkey(slot);
         if (slot == SNIP_HOTKEY_OCR || slot == SNIP_HOTKEY_OCR_COPY) win_ocr_prepare(&g_win_ctx);
-        if (slot == SNIP_HOTKEY_PIN) win_pin_clipboard(&g_win_ctx);
-        else if (slot == SNIP_HOTKEY_QUICK || slot == SNIP_HOTKEY_WINDOW) win_quick_save(slot == SNIP_HOTKEY_WINDOW);
+        if (slot == SNIP_HOTKEY_PIN) win_pin_open(&g_win_ctx, NULL, NULL);
+        else if ((slot == SNIP_HOTKEY_QUICK || slot == SNIP_HOTKEY_WINDOW) &&
+                 !win_quick_save(slot == SNIP_HOTKEY_WINDOW)) MessageBeep(MB_ICONWARNING);
         return 0;
     }
     if (msg == WM_TRAY_ICON && lparam == WM_RBUTTONUP) {
@@ -510,25 +559,28 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     (void)show;
 
     if (cmdline && !strncmp(cmdline, "--ocr-worker=", 13)) return win_ocr_child(cmdline + 13);
+    bool once = cmdline && !_stricmp(cmdline, "--once");
     bool login = cmdline && *cmdline ? !_stricmp(cmdline, "--login") : startup_launch();
-    bool command = cmdline && *cmdline && !login;
-    int rc = command ? win_cli_parse() : -1;
-    if (rc >= 0) return rc;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (cmdline && *cmdline && !login && !once) {
+        login = win_cli_server(&g_win_ctx, cmdline);
+        if (!login) return win_cli_run();
+    }
+    bool shift = !login && GetAsyncKeyState(VK_SHIFT) < 0;
     HANDLE single_mutex = CreateMutexW(NULL, TRUE, L"Local\\sniplite-next.daemon");
     if (single_mutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND daemon = FindWindowExW(HWND_MESSAGE, NULL, L"sniplite_next.daemon", NULL);
-        if (command) rc = win_cli_forward(daemon);
-        else if (!login && daemon) PostMessageW(daemon, WM_OPEN_PREFERENCES, 0, 0);
+        if (!login) {
+            HWND daemon = win_cli_find(true);
+            DWORD pid;
+            if (daemon && GetWindowThreadProcessId(daemon, &pid)) {
+                AllowSetForegroundWindow(pid);
+                PostMessageW(daemon, WM_MANUAL_LAUNCH, once, shift);
+            }
+        }
         CloseHandle(single_mutex);
-        return command ? rc : 0;
-    }
-    if (command && (rc = win_cli_start(NULL)) >= 0) {
-        if (single_mutex) CloseHandle(single_mutex);
-        return rc;
+        return 0;
     }
 
-    memset(&g_win_ctx, 0, sizeof(g_win_ctx));
     g_win_ctx.instance = instance;
     QueryPerformanceFrequency(&g_win_ctx.qpc_freq);
 
@@ -563,12 +615,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     plat.text_measure = win_text_measure;
     plat.text_rasterize = win_text_rasterize;
     plat.ime_set_caret = win_ime_set_caret;
+    plat.list_fonts = win_list_fonts;
     plat.clipboard_write_image = win_clipboard_write_image;
     plat.clipboard_write_text = win_clipboard_write_text;
     plat.image_save_file = win_image_save_file;
     plat.image_save_dialog = win_image_save_dialog;
+    plat.save_panel = win_save_panel;
     plat.pin_create = win_pin_create;
     plat.pin_toggle_all = win_pin_toggle_all;
+    plat.pin_move_editor = win_pin_move_editor;
     plat.settings_show = win_settings_show;
     plat.config_path = win_config_path;
     plat.config_read = snip_config_read;
@@ -579,21 +634,24 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     plat.ocr_panel = win_ocr_panel;
     plat.long_capture_start = win_long_capture_start;
     plat.record_start = win_record_start;
+    plat.record_state = win_record_state;
     plat.choose_color = win_choose_color;
     plat.confirm_exit = win_confirm_exit;
     plat.hdr_output = win_hdr_output;
     plat.picker_sample = win_picker_sample;
     plat.tooltip_timer = win_tooltip_timer;
+    plat.nudge_cursor = win_nudge_cursor;
 
     if (!snip_core_init(&plat)) {
         return 1;
     }
 
+    win_ocr_refresh(&g_win_ctx);
     win_refresh_appearance();
     wchar_t pictures[MAX_PATH];
     char utf8[MAX_PATH * 3];
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_DESKTOPDIRECTORY, NULL, SHGFP_TYPE_CURRENT, pictures)) &&
-        WideCharToMultiByte(CP_UTF8, 0, pictures, -1, utf8, sizeof(utf8), NULL, NULL)) {
+        win_utf8(pictures, utf8, sizeof(utf8))) {
         snip_core_set_pictures(utf8);
     }
     g_tray.cbSize = sizeof(g_tray);
@@ -608,12 +666,17 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
     snip_settings_t prefs = snip_core_settings();
     g_autostart = autostart(-1);
     snip_core_sync_autostart(g_autostart);
+    // A manual capture lives until its last result closes. A login start
+    // always stays in the tray, including with capture-on-launch enabled.
+    bool manual = !login && (once || prefs.open_capture);
+    if (manual) g_win_ctx.transient = true;
     win_apply_preferences();
-    if (command) rc = win_cli_start(&g_win_ctx);
-    else if (!login && prefs.open_capture) snip_core_on_action(SNIP_ACTION_CAPTURE);
+    if (!g_win_ctx.transient) win_overlay_prepare(instance);
+    if (manual) snip_core_on_action(shift ? SNIP_ACTION_OPEN_SETTINGS : SNIP_ACTION_CAPTURE);
+    else if (g_win_ctx.transient) SetTimer(g_win_ctx.daemon_hwnd, TIMER_LAUNCH, 15000, NULL);
 
     MSG msg;
-    while (rc < 0 && !win_cli_finished(&g_win_ctx) && GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (!win_cli_finished(&g_win_ctx) && GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (win_ocr_key(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -633,5 +696,5 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev, LPSTR cmdline, int show) 
         CloseHandle(single_mutex);
     }
     win_update_resume();
-    return rc >= 0 ? rc : win_cli_exit_code();
+    return 0;
 }

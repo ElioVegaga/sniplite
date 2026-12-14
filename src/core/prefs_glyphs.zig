@@ -27,7 +27,7 @@ pub const NavGlyph = enum(u8) {
 };
 
 // Blend color a toward color b by alpha in 0..255 (exact match to preferences_style.inc tone()).
-pub inline fn tone_rgb(a: u32, b: u32, alpha: u32) u32 {
+pub fn tone_rgb(a: u32, b: u32, alpha: u32) u32 {
     const inv = 255 - alpha;
     const ar = (a >> 16) & 0xFF;
     const ag = (a >> 8) & 0xFF;
@@ -281,79 +281,93 @@ pub fn draw_nav_glyph(surf: *const draw.Surface, glyph: NavGlyph, box: Rect, col
     // Exact 17 / 240 stroke ratio from preferences_style.inc ExtCreatePen(..., 17).
     const sw = @max(1.7 * u, 1.3);
 
-    switch (glyph) {
-        .general => {
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 3, 5, 8, 5 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12, 5, 21, 5 }, color_rgb);
-            draw.draw_ellipse(surf, ox + 10 * u, oy + 5 * u, 2 * u, 2 * u, sw, color_rgb, 255);
-
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 3, 12, 14, 12 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 18, 12, 21, 12 }, color_rgb);
-            draw.draw_ellipse(surf, ox + 16 * u, oy + 12 * u, 2 * u, 2 * u, sw, color_rgb, 255);
-
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 3, 19, 6, 19 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 10, 19, 21, 19 }, color_rgb);
-            draw.draw_ellipse(surf, ox + 8 * u, oy + 19 * u, 2 * u, 2 * u, sw, color_rgb, 255);
-        },
-        .capture => {
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 3, 9, 3, 4, 8, 4 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 16, 4, 21, 4, 21, 9 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 21, 15, 21, 20, 16, 20 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 8, 20, 3, 20, 3, 15 }, color_rgb);
-        },
-        .pin => {
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 7, 4, 17, 4, 16, 6, 16, 10, 19, 13, 19, 15, 5, 15, 5, 13, 8, 10, 8, 6, 7, 4 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12, 15, 12, 21 }, color_rgb);
-        },
-        .record => {
-            draw_ground_outline(surf, ox, oy, u, sw, 2.5, 6.0, 15.0, 18.2, 1.5, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 15, 10, 21, 7, 21, 17, 15, 14 }, color_rgb);
-        },
-        .picker => {
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 4, 16, 13, 7, 17, 11, 8, 20, 3, 21, 4, 16 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12, 5, 19, 12 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 14, 7, 17, 4, 19, 3, 21, 5, 20, 7, 17, 10 }, color_rgb);
-        },
-        .ocr => {
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 3, 8, 3, 4, 7, 4 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 17, 4, 21, 4, 21, 8 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 3, 16, 3, 20, 7, 20 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 17, 20, 21, 20, 21, 16 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 8, 9, 16, 9 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12, 9, 12, 16 }, color_rgb);
-        },
-        .hotkeys => {
-            draw_ground_outline(surf, ox, oy, u, sw, 2.0, 5.5, 22.0, 18.7, 1.6, color_rgb);
-            var kx: f32 = 6.0;
-            while (kx <= 18.0) : (kx += 4.0) {
-                draw_gpoly(surf, ox, oy, u, sw, &.{ kx, 10, kx + 1, 10 }, color_rgb);
-            }
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 6, 14, 7, 14 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 10, 14, 17, 14 }, color_rgb);
-        },
-        .permissions => {
-            // Matching 24x24 monochrome geometric shield + inner check for macOS Permissions.
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12, 3, 20, 6, 20, 12.2, 17, 17.5, 12, 21, 7, 17.5, 4, 12.2, 4, 6, 12, 3 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 8.6, 12.2, 11.0, 14.6, 15.6, 9.8 }, color_rgb);
-        },
-        .update => {
-            draw_gbezier(surf, ox, oy, u, sw, 19.9, 10.0, 18.6, 5.4, 14.6, 3.1, 10.3, 4.2, color_rgb);
-            draw_gbezier(surf, ox, oy, u, sw, 10.3, 4.2, 6.2, 5.1, 3.6, 8.7, 3.9, 13.0, color_rgb);
-            draw_gbezier(surf, ox, oy, u, sw, 3.9, 13.0, 4.4, 17.9, 7.9, 20.7, 12.3, 20.7, color_rgb);
-            draw_gbezier(surf, ox, oy, u, sw, 12.3, 20.7, 14.9, 20.7, 17.0, 19.6, 18.5, 17.9, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 15, 10, 20, 10, 20, 5 }, color_rgb);
-        },
-        .about => {
-            draw.draw_ellipse(surf, ox + 12.05 * u, oy + 12.05 * u, 8.95 * u, 8.95 * u, sw, color_rgb, 255);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12, 11, 12, 17 }, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12, 7, 12, 7.8 }, color_rgb);
-        },
-        .help => {
-            draw.draw_ellipse(surf, ox + 12.05 * u, oy + 12.05 * u, 9.45 * u, 9.45 * u, sw, color_rgb, 255);
-            draw_gbezier(surf, ox, oy, u, sw, 8.6, 10.0, 8.8, 7.8, 10.3, 7.0, 12.2, 7.0, color_rgb);
-            draw_gbezier(surf, ox, oy, u, sw, 12.2, 7.0, 14.4, 7.0, 15.5, 8.2, 15.5, 9.8, color_rgb);
-            draw_gbezier(surf, ox, oy, u, sw, 15.5, 9.8, 15.5, 11.9, 12.1, 12.4, 12.1, 14.6, color_rgb);
-            draw_gpoly(surf, ox, oy, u, sw, &.{ 12.1, 17.0, 12.1, 17.3 }, color_rgb);
-        },
+    var pts: [32]f32 = undefined;
+    for (Glyphs.strokes(glyph)) |op| {
+        for (Glyphs.indices(op), 0..) |index, i| pts[i] = Glyphs.coords[index];
+        switch (op.kind) {
+            .polyline => draw_gpoly(surf, ox, oy, u, sw, pts[0..op.len], color_rgb),
+            .ellipse => draw.draw_ellipse(surf, ox + pts[0] * u, oy + pts[1] * u, pts[2] * u, pts[3] * u, sw, color_rgb, 255),
+            .rounded => draw_ground_outline(surf, ox, oy, u, sw, pts[0], pts[1], pts[2], pts[3], pts[4], color_rgb),
+            .bezier => draw_gbezier(surf, ox, oy, u, sw, pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], color_rgb),
+            .polygon => unreachable,
+        }
     }
+}
+
+const icons = @import("icons.zig");
+const Glyphs = icons.paths_for(NavGlyph, nav_program);
+
+fn nav_program(glyph: NavGlyph) []const icons.IconOp {
+    return switch (glyph) {
+        .general => &.{
+            .{ .pts = &.{ 3, 5, 8, 5 } },
+            .{ .pts = &.{ 12, 5, 21, 5 } },
+            .{ .kind = .ellipse, .pts = &.{ 10, 5, 2, 2 } },
+            .{ .pts = &.{ 3, 12, 14, 12 } },
+            .{ .pts = &.{ 18, 12, 21, 12 } },
+            .{ .kind = .ellipse, .pts = &.{ 16, 12, 2, 2 } },
+            .{ .pts = &.{ 3, 19, 6, 19 } },
+            .{ .pts = &.{ 10, 19, 21, 19 } },
+            .{ .kind = .ellipse, .pts = &.{ 8, 19, 2, 2 } },
+        },
+        .capture => &.{
+            .{ .pts = &.{ 3, 9, 3, 4, 8, 4 } },
+            .{ .pts = &.{ 16, 4, 21, 4, 21, 9 } },
+            .{ .pts = &.{ 21, 15, 21, 20, 16, 20 } },
+            .{ .pts = &.{ 8, 20, 3, 20, 3, 15 } },
+        },
+        .pin => &.{
+            .{ .pts = &.{ 7, 4, 17, 4, 16, 6, 16, 10, 19, 13, 19, 15, 5, 15, 5, 13, 8, 10, 8, 6, 7, 4 } },
+            .{ .pts = &.{ 12, 15, 12, 21 } },
+        },
+        .record => &.{
+            .{ .kind = .rounded, .pts = &.{ 2.5, 6.0, 15.0, 18.2, 1.5 } },
+            .{ .pts = &.{ 15, 10, 21, 7, 21, 17, 15, 14 } },
+        },
+        .picker => &.{
+            .{ .pts = &.{ 4, 16, 13, 7, 17, 11, 8, 20, 3, 21, 4, 16 } },
+            .{ .pts = &.{ 12, 5, 19, 12 } },
+            .{ .pts = &.{ 14, 7, 17, 4, 19, 3, 21, 5, 20, 7, 17, 10 } },
+        },
+        .ocr => &.{
+            .{ .pts = &.{ 3, 8, 3, 4, 7, 4 } },
+            .{ .pts = &.{ 17, 4, 21, 4, 21, 8 } },
+            .{ .pts = &.{ 3, 16, 3, 20, 7, 20 } },
+            .{ .pts = &.{ 17, 20, 21, 20, 21, 16 } },
+            .{ .pts = &.{ 8, 9, 16, 9 } },
+            .{ .pts = &.{ 12, 9, 12, 16 } },
+        },
+        .hotkeys => &.{
+            .{ .kind = .rounded, .pts = &.{ 2.0, 5.5, 22.0, 18.7, 1.6 } },
+            .{ .pts = &.{ 6, 10, 7, 10 } },
+            .{ .pts = &.{ 10, 10, 11, 10 } },
+            .{ .pts = &.{ 14, 10, 15, 10 } },
+            .{ .pts = &.{ 18, 10, 19, 10 } },
+            .{ .pts = &.{ 6, 14, 7, 14 } },
+            .{ .pts = &.{ 10, 14, 17, 14 } },
+        },
+        .permissions => &.{
+            .{ .pts = &.{ 12, 3, 20, 6, 20, 12.2, 17, 17.5, 12, 21, 7, 17.5, 4, 12.2, 4, 6, 12, 3 } },
+            .{ .pts = &.{ 8.6, 12.2, 11.0, 14.6, 15.6, 9.8 } },
+        },
+        .update => &.{
+            .{ .kind = .bezier, .pts = &.{ 19.9, 10.0, 18.6, 5.4, 14.6, 3.1, 10.3, 4.2 } },
+            .{ .kind = .bezier, .pts = &.{ 10.3, 4.2, 6.2, 5.1, 3.6, 8.7, 3.9, 13.0 } },
+            .{ .kind = .bezier, .pts = &.{ 3.9, 13.0, 4.4, 17.9, 7.9, 20.7, 12.3, 20.7 } },
+            .{ .kind = .bezier, .pts = &.{ 12.3, 20.7, 14.9, 20.7, 17.0, 19.6, 18.5, 17.9 } },
+            .{ .pts = &.{ 15, 10, 20, 10, 20, 5 } },
+        },
+        .about => &.{
+            .{ .kind = .ellipse, .pts = &.{ 12.05, 12.05, 8.95, 8.95 } },
+            .{ .pts = &.{ 12, 11, 12, 17 } },
+            .{ .pts = &.{ 12, 7, 12, 7.8 } },
+        },
+        .help => &.{
+            .{ .kind = .ellipse, .pts = &.{ 12.05, 12.05, 9.45, 9.45 } },
+            .{ .kind = .bezier, .pts = &.{ 8.6, 10.0, 8.8, 7.8, 10.3, 7.0, 12.2, 7.0 } },
+            .{ .kind = .bezier, .pts = &.{ 12.2, 7.0, 14.4, 7.0, 15.5, 8.2, 15.5, 9.8 } },
+            .{ .kind = .bezier, .pts = &.{ 15.5, 9.8, 15.5, 11.9, 12.1, 12.4, 12.1, 14.6 } },
+            .{ .pts = &.{ 12.1, 17.0, 12.1, 17.3 } },
+        },
+    };
 }

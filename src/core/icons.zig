@@ -53,21 +53,23 @@ pub const IconKind = enum(u8) {
     mic_off,
 };
 
-const OpKind = enum {
+const OpKind = enum(u3) {
+    bezier,
+    rounded,
     polyline,
     polygon,
     ellipse,
 };
 
-const WidthMode = enum {
+const WidthMode = enum(u2) {
     normal,
     wide15,
     wide10,
     marker5u,
 };
 
-const IconOp = struct {
-    kind: OpKind,
+pub const IconOp = struct {
+    kind: OpKind = .polyline,
     width: WidthMode = .normal,
     alpha: u8 = 255,
     pts: []const f32,
@@ -352,6 +354,82 @@ fn program_for(kind: IconKind) []const IconOp {
     };
 }
 
+// Flatten the vector paths at compile time. Store offsets instead of
+// pointers. A byte indexes each distinct f32 without rounding the original
+// coordinates or adding a runtime decode pass.
+// One word per stroke. All offsets and lengths are checked at compile time.
+const Path = packed struct(u32) {
+    start: u13,
+    kind: OpKind,
+    len: u6,
+    width: WidthMode,
+    alpha: u8,
+};
+
+pub const PathTable = struct {
+    offsets: []const u8,
+    ops: []const Path,
+    points: []const u8,
+    coords: []const f32,
+
+    pub fn strokes(comptime table: PathTable, kind: anytype) []const Path {
+        const index: usize = @backingInt(kind);
+        return table.ops[table.offsets[index]..table.offsets[index + 1]];
+    }
+
+    pub fn indices(comptime table: PathTable, op: Path) []const u8 {
+        return table.points[op.start..][0..op.len];
+    }
+};
+
+pub fn paths_for(comptime Kind: type, comptime program: fn (Kind) []const IconOp) PathTable {
+    @setEvalBranchQuota(100000);
+    const kinds = std.meta.fieldNames(Kind);
+    var offsets: [kinds.len + 1]u8 = undefined;
+    var count_ops: usize = 0;
+    var count_pts: usize = 0;
+    for (kinds, 0..) |name, i| {
+        if (@backingInt(@field(Kind, name)) != i) @compileError("icon ids must be contiguous");
+        const ops_for_id = program(@field(Kind, name));
+        count_ops += ops_for_id.len;
+        for (ops_for_id) |op| count_pts += op.pts.len;
+    }
+    var ops: [count_ops]Path = undefined;
+    var points: [count_pts]u8 = undefined;
+    var values: [256]f32 = undefined;
+    var count: usize = 0;
+    var n: usize = 0;
+    var p: usize = 0;
+    for (kinds, 0..) |name, i| {
+        offsets[i] = @intCast(n);
+        for (program(@field(Kind, name))) |op| {
+            if (op.pts.len > 32) @compileError("stroke exceeds the rasterizer buffer");
+            ops[n] = .{ .kind = op.kind, .width = op.width, .alpha = op.alpha, .start = @intCast(p), .len = @intCast(op.pts.len) };
+            n += 1;
+            for (op.pts) |v| {
+                const index = std.mem.indexOfScalar(f32, values[0..count], v) orelse add: {
+                    if (count == values.len) @compileError("icon table exceeds 256 different coordinates");
+                    values[count] = v;
+                    count += 1;
+                    break :add count - 1;
+                };
+                points[p] = @intCast(index);
+                p += 1;
+            }
+        }
+    }
+    offsets[kinds.len] = @intCast(n);
+
+    const starts = offsets;
+    const shapes = ops;
+    const coords = points;
+    const distinct = values[0..count].*;
+    return .{ .offsets = &starts, .ops = &shapes, .points = &coords, .coords = &distinct };
+}
+
+const Icons = paths_for(IconKind, program_for);
+const coordinates = Icons.coords;
+
 // Rasterize a 20x20 vector icon at (ox, oy) with size and exact original sniplite weights.
 pub fn draw_icon(
     surf: *const draw.Surface,
@@ -387,7 +465,7 @@ pub fn draw_icon(
     }
 
     var scaled: [32]f32 = undefined;
-    for (program_for(kind)) |op| {
+    for (Icons.strokes(kind)) |op| {
         const stroke = switch (op.width) {
             .normal => sw,
             .wide15 => sw * 1.15,
@@ -395,38 +473,21 @@ pub fn draw_icon(
             .marker5u => 5.0 * u,
         };
         const eff_a: u8 = @intCast((@as(u32, op.alpha) * @as(u32, global_alpha) + 128) / 255);
-        switch (op.kind) {
-            .ellipse => {
-                draw.draw_ellipse(
-                    surf,
-                    ox + op.pts[0] * u,
-                    oy + op.pts[1] * u,
-                    op.pts[2] * u,
-                    op.pts[3] * u,
-                    stroke,
-                    color_rgb,
-                    eff_a,
-                );
-            },
-            .polyline => {
-                const n = @min(op.pts.len, scaled.len);
-                var i: usize = 0;
-                while (i + 1 < n) : (i += 2) {
-                    scaled[i] = ox + op.pts[i] * u;
-                    scaled[i + 1] = oy + op.pts[i + 1] * u;
-                }
-                draw.draw_polyline(surf, scaled[0..n], stroke, color_rgb, eff_a, false);
-            },
-            .polygon => {
-                const n = @min(op.pts.len, scaled.len);
-                var i: usize = 0;
-                while (i + 1 < n) : (i += 2) {
-                    scaled[i] = ox + op.pts[i] * u;
-                    scaled[i + 1] = oy + op.pts[i + 1] * u;
-                }
-                draw.draw_convex_polygon(surf, scaled[0..n], color_rgb, eff_a);
-            },
+        const pts = Icons.indices(op);
+        if (op.kind == .ellipse) {
+            draw.draw_ellipse(surf, ox + coordinates[pts[0]] * u, oy + coordinates[pts[1]] * u, coordinates[pts[2]] * u, coordinates[pts[3]] * u, stroke, color_rgb, eff_a);
+            continue;
         }
+        const n = @min(pts.len, scaled.len);
+        var i: usize = 0;
+        while (i + 1 < n) : (i += 2) {
+            scaled[i] = ox + coordinates[pts[i]] * u;
+            scaled[i + 1] = oy + coordinates[pts[i + 1]] * u;
+        }
+        if (op.kind == .polyline)
+            draw.draw_polyline(surf, scaled[0..n], stroke, color_rgb, eff_a, false)
+        else
+            draw.draw_convex_polygon(surf, scaled[0..n], color_rgb, eff_a);
     }
 }
 

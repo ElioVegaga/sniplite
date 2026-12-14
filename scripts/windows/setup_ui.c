@@ -68,6 +68,15 @@ X(S_FAILED,
   "Échec de l'installation : impossible d'écrire les fichiers du programme.",
   "Installation fehlgeschlagen: Programmdateien lassen sich nicht schreiben.",
   "Error al instalar: no se pueden escribir los archivos del programa.")
+X(S_BUSY,
+  "sniplite 正在使用中。请先保存当前工作，结束截图、贴图或录屏后重试。",
+  "sniplite 正在使用中。請先儲存目前的工作，結束擷取、貼圖或錄影後再試。",
+  "sniplite is busy. Save your changes and finish any captures, pins or recordings, then try again.",
+  "sniplite は使用中です。変更を保存し、キャプチャやピン留め、録画を終了してからやり直してください。",
+  "sniplite가 사용 중입니다. 변경 내용을 저장하고 캡처, 고정 또는 녹화를 마친 후 다시 시도하세요.",
+  "sniplite est occupé. Enregistrez vos modifications et terminez les captures, épinglages ou enregistrements, puis réessayez.",
+  "sniplite ist beschäftigt. Speichern Sie Ihre Änderungen und beenden Sie Aufnahmen und angeheftete Bilder. Versuchen Sie es erneut.",
+  "sniplite está ocupado. Guarda los cambios y termina las capturas, las imágenes fijadas o las grabaciones antes de volver a intentarlo.")
 X(S_WARN_LINKS,
   "sniplite 已安装，但部分快捷方式无法更新。",
   "sniplite 已安裝，但部分捷徑無法更新。",
@@ -280,6 +289,8 @@ static INT_PTR CALLBACK dialog_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                       start ? T(S_WARN_START) : L"");
             MessageBoxW(h, warning, T(S_CAPTION), MB_OK | MB_ICONWARNING);
         }
+    } else if (*VAR(8) == '1') {
+        MessageBoxW(h, T(S_BUSY), T(S_CAPTION), MB_OK | MB_ICONWARNING | MB_TOPMOST);
     } else {
         MessageBoxW(h, T(S_FAILED), T(S_CAPTION), MB_OK | MB_ICONERROR);
     }

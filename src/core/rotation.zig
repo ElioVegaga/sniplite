@@ -195,26 +195,62 @@ pub fn rotate_label(rot: Rotation, src: []const u32, w: i32, h: i32, dst: []u32,
     }
 }
 
-pub fn arrow(rot: Rotation, buf: []u32, side: i32) void {
-    const surf = draw.Surface{ .pixels = buf.ptr, .stride = side, .clip = .{ .right = side, .bottom = side } };
-    @memset(buf[0..@intCast(side * side)], 0);
-    const c = f(side) * 0.5;
-    const r = c - 1;
-    draw.draw_disc(&surf, c, c, r, 0x101010, 120);
-    draw.draw_ellipse(&surf, c, c, r, r, 1, 0xffffff, 120);
-    const dx = rot.s * r;
-    const dy = -rot.c * r;
-    draw.draw_line(&surf, c - dx * 0.3, c - dy * 0.3, c + dx * 0.12, c + dy * 0.12, r * 0.29, 0xffffff, 245);
-    draw.draw_convex_polygon(&surf, &.{ c + dx * 0.58, c + dy * 0.58, c + dy * 0.42, c - dx * 0.42, c - dy * 0.42, c + dx * 0.42 }, 0xffffff, 245);
-}
+// Keep the exact pivot, including half-pixel centers of odd selections.
+// The direction is transformed, never the rounded center of the bitmap.
+pub const Compass = struct {
+    frame: Rect,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    moving: bool,
+
+    pub fn layout(rot: Rotation, sel: Rect, scale: f32, moving: bool) Compass {
+        const least = f(@min(sel.width(), sel.height()));
+        const r = @min(least * 0.45, if (moving) std.math.clamp(least * 0.24, 10 * scale, 24 * scale) else std.math.clamp(least * 0.16, 8 * scale, 14 * scale));
+        const offset = if (moving) 0 else @max(0, f(sel.height()) * 0.5 - r - @round(6 * scale));
+        const x = f(sel.left + sel.right) * 0.5 + offset * rot.s;
+        const y = f(sel.top + sel.bottom) * 0.5 - offset * rot.c;
+        const half: i32 = @intFromFloat(@ceil(r) + 2);
+        const l = rounded(x) - half;
+        const t = rounded(y) - half;
+        return .{ .frame = .{ .left = l, .top = t, .right = l + 2 * half, .bottom = t + 2 * half }, .cx = x - f(l), .cy = y - f(t), .radius = r, .moving = moving };
+    }
+
+    pub fn paint(self: Compass, rot: Rotation, buf: []u32) void {
+        const side = self.frame.width();
+        const r = self.radius;
+        const inv = 1 / r;
+        const bg: f32 = if (self.moving) 0.65 else 0.53;
+        const fg: f32 = if (self.moving) 0.96 else 0.88;
+        var y: i32 = 0;
+        while (y < side) : (y += 1) {
+            const dy = f(y) + 0.5 - self.cy;
+            var x: i32 = 0;
+            while (x < side) : (x += 1) {
+                const dx = f(x) + 0.5 - self.cx;
+                const dist = @sqrt(dx * dx + dy * dy) - r;
+                const u = @abs(dx * rot.c + dy * rot.s) * inv;
+                const v = (dy * rot.c - dx * rot.s) * inv;
+                const head = @max(u - (v + 0.48) * 0.92, -0.48 - v, v - 0.02);
+                const shaft = @max(u - 0.15, -v, v - 0.46);
+                const ring = std.math.clamp(1.4 - @abs(dist + 0.5), 0, 1) * 0.25;
+                const ink = @min(1, std.math.clamp(0.5 - @min(head, shaft) * r, 0, 1) * fg + ring);
+                const base = std.math.clamp(0.5 - dist, 0, 1) * bg * (1 - ink);
+                const a: u32 = @intFromFloat((ink + base) * 255 + 0.5);
+                const c: u32 = @intFromFloat(ink * 255 + base * 24 + 0.5);
+                buf[@intCast(y * side + x)] = a << 24 | c * 0x010101;
+            }
+        }
+    }
+};
 
 // Clip against four edges once per scanline. Interior pixels, including
 // annotations, stay untouched. Read outside spans from the frozen capture.
-pub fn shade(points: *const [4]Point, band: Rect, output: [*]u32, source: [*]const u32, pitch: usize, stroke: f32, color: u32) void {
+pub fn shade(points: *const [4]Point, band: Rect, output: [*]u32, source: [*]const u32, pitch: usize, dst_pitch: usize, stroke: f32, color: u32) void {
     const width: usize = @intCast(band.width());
     var y = band.top;
     while (y < band.bottom) : (y += 1) {
-        const dst = output + @as(usize, @intCast(y - band.top)) * width;
+        const dst = output + @as(usize, @intCast(y - band.top)) * dst_pitch;
         const src = source + @as(usize, @intCast(y)) * pitch + @as(usize, @intCast(band.left));
         var l = band.right;
         var r = band.left;
@@ -235,7 +271,7 @@ pub fn shade(points: *const [4]Point, band: Rect, output: [*]u32, source: [*]con
             }
         }
     }
-    const surf = draw.Surface{ .pixels = output, .stride = band.width(), .origin_x = band.left, .origin_y = band.top, .clip = band };
+    const surf = draw.Surface{ .pixels = output, .stride = @intCast(dst_pitch), .origin_x = band.left, .origin_y = band.top, .clip = band };
     for (points, 0..) |p, i| {
         const q = points[(i + 1) % 4];
         draw.draw_line(&surf, f(p.x), f(p.y), f(q.x), f(q.y), stroke, color, 255);

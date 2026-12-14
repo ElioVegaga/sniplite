@@ -1,6 +1,7 @@
 /* Only the OCR worker maps the optional PP-OCRv6 module. The daemon
  * owns clipboard operations, notifications and result windows. */
 #include "win_platform.h"
+#include "win_labels.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -234,7 +235,7 @@ static void CALLBACK ocr_timer(HWND hwnd, UINT msg, UINT_PTR id, DWORD time) {
     if (recognizing != (id == OCR_HINT)) return;
     KillTimer(hwnd, id);
     win_label_t text;
-    if (id == OCR_HINT) win_notice(win_label(text, "Recognizing text…"), 0);
+    if (id == OCR_HINT) win_ocr_notice(win_label(text, WL_RECOGNIZING_TEXT), 0);
     else release_worker(false);
 }
 
@@ -284,7 +285,7 @@ bool win_ocr_recognize_async(void *ctx,
     win_notice_anchor();
     if (!worker.process && !win_ocr_packed() && !win_ocr_installed()) {
         win_label_t text;
-        win_notice(win_label(text, "Install OCR in Preferences first."), 3000);
+        win_ocr_notice(win_label(text, WL_INSTALL_OCR_IN_PREFERENCES_FIRST), 3000);
         free(job);
         return false;
     }
@@ -317,7 +318,7 @@ void win_ocr_complete(win_context_t *win) {
     bool panel = snip_core_ocr_pending();
     bool ok = SUCCEEDED(job->status) && job->length != 0;
     KillTimer(job->daemon, OCR_HINT);
-    win_notice(NULL, 0);
+    win_ocr_notice(NULL, 0);
     if (FAILED(job->status)) win_ocr_stop();
     else if (!SetTimer(job->daemon, OCR_TIMER, OCR_IDLE, ocr_timer)) win_ocr_stop();
     win->ocr_delivering = true;
@@ -325,8 +326,8 @@ void win_ocr_complete(win_context_t *win) {
     win->ocr_delivering = false;
     if (!ok && (!panel || FAILED(job->status))) {
         win_label_t text;
-        win_notice(win_label(text, FAILED(job->status) ? "OCR failed. Check the OCR files." :
-                                                         "No text was recognized."), 2200);
+        win_ocr_notice(win_label(text, FAILED(job->status) ? WL_OCR_FAILED_CHECK_THE_OCR_FILES :
+                                                         WL_NO_TEXT_WAS_RECOGNIZED), 2200);
     }
     free(job->text);
     free(job);

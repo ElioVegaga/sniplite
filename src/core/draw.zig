@@ -18,6 +18,25 @@ pub const Surface = struct {
     origin_x: i32 = 0,
     origin_y: i32 = 0,
     clip: Rect,
+    // A partial repaint still measures text, lenses and mosaic cells on
+    // the original canvas. Only writes are restricted to the damaged area.
+    viewport: ?Rect = null,
+
+    pub fn extent(self: *const Surface) Rect {
+        return self.viewport orelse self.clip;
+    }
+
+    pub fn clear(self: *const Surface, rect: Rect, bgra: u32) void {
+        const r = rect.intersect(self.clip);
+        if (r.is_empty()) return;
+        const width: usize = @intCast(r.width());
+        if (r.width() == self.stride) {
+            @memset(self.pixel_ptr(r.left, r.top)[0 .. width * @as(usize, @intCast(r.height()))], bgra);
+            return;
+        }
+        var y = r.top;
+        while (y < r.bottom) : (y += 1) @memset(self.pixel_ptr(r.left, y)[0..width], bgra);
+    }
 
     // Return a pointer to pixel (x, y) in surface world coordinates.
     pub inline fn pixel_ptr(self: *const Surface, x: i32, y: i32) [*]u32 {
@@ -221,16 +240,20 @@ pub fn draw_polyline(
     // group of adjacent segments, so scratch space is independent of path length.
     const rows = @divTrunc(bounds.height() + 63, 64);
     const group = (segment_count + 63) / 64;
-    var bands: [64]u64 = @splat(0);
-    for (0..segment_count) |i| {
-        const ay = xy[i * 2 + 1];
-        const by = xy[i * 2 + delta + 1];
-        const top = @max(bounds.top, floor_i32((if (ay < by) ay else by) - pad));
-        const bottom = @min(bounds.bottom, ceil_i32((if (ay > by) ay else by) + pad));
-        if (bottom <= top) continue;
-        const from: usize = @intCast(@divTrunc(top - bounds.top, rows));
-        const to: usize = @intCast(@divTrunc(bottom - bounds.top - 1, rows) + 1);
-        for (bands[from..to]) |*band| band.* |= @as(u64, 1) << @intCast(i / group);
+    // One or two segments need only the existing per-row bounds checks.
+    var bands: [64]u64 = undefined;
+    if (segment_count > 2) {
+        bands = @splat(0);
+        for (0..segment_count) |i| {
+            const ay = xy[i * 2 + 1];
+            const by = xy[i * 2 + delta + 1];
+            const top = @max(bounds.top, floor_i32((if (ay < by) ay else by) - pad));
+            const bottom = @min(bounds.bottom, ceil_i32((if (ay > by) ay else by) + pad));
+            if (bottom <= top) continue;
+            const from: usize = @intCast(@divTrunc(top - bounds.top, rows));
+            const to: usize = @intCast(@divTrunc(bottom - bounds.top - 1, rows) + 1);
+            for (bands[from..to]) |*band| band.* |= @as(u64, 1) << @intCast(i / group);
+        }
     }
     @memset(mask_row[0 .. span_w + 3], 0);
 
@@ -241,7 +264,7 @@ pub fn draw_polyline(
         var end = bounds.left;
 
         var touched: u64 = 0;
-        var groups = bands[@intCast(@divTrunc(y - bounds.top, rows))];
+        var groups = if (segment_count <= 2) (@as(u64, 1) << @intCast(segment_count)) - 1 else bands[@intCast(@divTrunc(y - bounds.top, rows))];
         while (groups != 0) : (groups &= groups - 1) {
             const start = @ctz(groups) * group;
             for (start..@min(start + group, segment_count)) |seg| {
@@ -628,18 +651,19 @@ pub fn draw_arrow(
 
 // Pixelate rect on dst using average block colors sampled from src.
 pub fn draw_mosaic(dst: *const Surface, src: *const Surface, area: Rect, block_size: i32) void {
-    const r = area.intersect(dst.clip).intersect(src.clip);
+    const cells = area.intersect(dst.extent()).intersect(src.clip);
+    const r = cells.intersect(dst.clip);
     if (r.is_empty()) return;
 
     const block = @max(block_size, 2);
     var by: i32 = @divFloor(r.top, block) * block;
     while (by < r.bottom) : (by += block) {
-        const y0 = @max(by, r.top);
-        const y1 = @min(by + block, r.bottom);
+        const y0 = @max(by, cells.top);
+        const y1 = @min(by + block, cells.bottom);
         var bx: i32 = @divFloor(r.left, block) * block;
         while (bx < r.right) : (bx += block) {
-            const x0 = @max(bx, r.left);
-            const x1 = @min(bx + block, r.right);
+            const x0 = @max(bx, cells.left);
+            const x1 = @min(bx + block, cells.right);
 
             var sum_b: u32 = 0;
             var sum_g: u32 = 0;
@@ -666,10 +690,11 @@ pub fn draw_mosaic(dst: *const Surface, src: *const Surface, area: Rect, block_s
                 @intCast(sum_b / count),
                 255,
             );
-            const span_u: usize = @intCast(x1 - x0);
-            var dy: i32 = y0;
-            while (dy < y1) : (dy += 1) {
-                pixel.fill_solid_span(dst.pixel_ptr(x0, dy), span_u, avg);
+            const left = @max(x0, r.left);
+            const span_u: usize = @intCast(@min(x1, r.right) - left);
+            var dy: i32 = @max(y0, r.top);
+            while (dy < @min(y1, r.bottom)) : (dy += 1) {
+                pixel.fill_solid_span(dst.pixel_ptr(left, dy), span_u, avg);
             }
         }
     }
@@ -900,9 +925,11 @@ pub fn star_vertices(area: Rect, out_xy: *[20]f32) void {
     }
 }
 
-// Point-in-polygon even-odd ray test for a 10-vertex star outline.
-fn point_in_poly10(verts: *const [20]f32, px: f32, py: f32) bool {
-    var inside = false;
+// Count the same four horizontal subpixel samples as the even-odd
+// point test, but solve the ten edges only once per subscanline.
+fn star_row(verts: *const [20]f32, left: i32, py: f32, hits: []u8) void {
+    var cuts: [10]i32 = undefined;
+    var n: usize = 0;
     var j: usize = 9;
     for (0..10) |i| {
         const xi = verts[i * 2];
@@ -910,12 +937,24 @@ fn point_in_poly10(verts: *const [20]f32, px: f32, py: f32) bool {
         const xj = verts[j * 2];
         const yj = verts[j * 2 + 1];
         if ((yi > py) != (yj > py)) {
-            const x_int = xi + (py - yi) * (xj - xi) / (yj - yi);
-            if (px < x_int) inside = !inside;
+            const x = xi + (py - yi) * (xj - xi) / (yj - yi);
+            const cut = std.math.clamp(ceil_i32(x * 4 - 0.5) - left * 4, 0, @as(i32, @intCast(hits.len)) * 4);
+            var k = n;
+            while (k > 0 and cuts[k - 1] > cut) : (k -= 1) cuts[k] = cuts[k - 1];
+            cuts[k] = cut;
+            n += 1;
         }
         j = i;
     }
-    return inside;
+    var k: usize = 0;
+    while (k + 1 < n) : (k += 2) {
+        var x = cuts[k];
+        while (x < cuts[k + 1]) {
+            const next = @min((x | 3) + 1, cuts[k + 1]);
+            hits[@intCast(x >> 2)] += @intCast(next - x);
+            x = next;
+        }
+    }
 }
 
 // Draw a 5-pointed star supporting outline (0), solid fill (1), and bordered fill (2).
@@ -943,16 +982,10 @@ pub fn draw_star(
             var y: i32 = bounds.top;
             while (y < bounds.bottom) : (y += 1) {
                 const yf: f32 = @floatFromInt(y);
-                for (0..span_w) |i| {
-                    const xf: f32 = @floatFromInt(bounds.left + @as(i32, @intCast(i)));
-                    var hits: u32 = 0;
-                    for (sub) |sy| {
-                        for (sub) |sx| {
-                            if (point_in_poly10(&verts, xf + sx, yf + sy)) hits += 1;
-                        }
-                    }
-                    cov_buf[i] = @intCast((hits * 255 + 8) >> 4);
-                }
+                const coverage_row = cov_buf[0..span_w];
+                @memset(coverage_row, 0);
+                for (sub) |sy| star_row(&verts, bounds.left, yf + sy, coverage_row);
+                for (coverage_row) |*v| v.* = @intCast((@as(u16, v.*) * 255 + 8) >> 4);
                 pixel.blend_mask_span(surf.pixel_ptr(bounds.left, y), &cov_buf, span_w, fill_color, alpha);
             }
         }
@@ -994,6 +1027,9 @@ pub fn draw_lens(dst: *const Surface, src: *const Surface, sample: Rect, display
     draw_frame(dst, display, border, color, 255);
 }
 
+// Match the 1.x dim layer (144/256 brightness) in both preview and export.
+pub const spotlight_alpha: u8 = 112;
+
 // Reuse one mask until a hole starts or ends. Each pixel is dimmed at most
 // once, regardless of overlap, the number of holes or the display width.
 pub fn draw_spotlight(surf: *const Surface, holes: anytype) void {
@@ -1020,7 +1056,7 @@ pub fn draw_spotlight(surf: *const Surface, holes: anytype) void {
                 }
             }
             while (y < bottom) : (y += 1) {
-                pixel.blend_mask_span(surf.pixel_ptr(x, y), &mask, n, 0, 128);
+                pixel.blend_mask_span(surf.pixel_ptr(x, y), &mask, n, 0, spotlight_alpha);
             }
         }
         x = right;

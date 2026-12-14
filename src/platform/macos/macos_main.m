@@ -17,6 +17,26 @@ BOOL macos_finish_recording(void);
 void macos_record_command(BOOL stop);
 bool macos_pin_hotkey(snip_hotkey_t key);
 
+/* Quartz warps in desktop points without posting a mouse-moved event. */
+static void macos_nudge_cursor(void *ctx, int32_t display, int32_t dx, int32_t dy) {
+    macos_context_t *mac = ctx;
+    if (display < 0 || display >= mac->display_count) return;
+    macos_display_slot_t *slot = &mac->slots[display];
+    NSPoint mouse = NSEvent.mouseLocation;
+    NSRect f = slot->screen.frame;
+    if (!NSPointInRect(mouse, f)) return;
+    CGFloat scale = slot->scale_factor;
+    int32_t x = (int32_t)floor((mouse.x - NSMinX(f)) * scale) + dx;
+    int32_t y = (int32_t)floor((NSMaxY(f) - mouse.y) * scale) + dy;
+    x = MAX(0, MIN(slot->pixel_width - 1, x));
+    y = MAX(0, MIN(slot->pixel_height - 1, y));
+    CGPoint origin = CGDisplayBounds(slot->cg_display_id).origin;
+    if (CGWarpMouseCursorPosition(CGPointMake(origin.x + x / scale, origin.y + y / scale)) == kCGErrorSuccess) {
+        snip_pointer_event_t ev = { .display_index = display, .kind = SNIP_POINTER_MOVE, .x = x, .y = y };
+        snip_core_on_pointer(&ev);
+    }
+}
+
 static void macos_tooltip_timer(void *ctx, uint32_t delay_ms) {
     (void)ctx;
     static NSTimer *timer;
@@ -48,8 +68,11 @@ static void macos_request_quit(void *ctx) {
 }
 
 /* Carbon key codes indexed by the same tokens used to record preferences. */
-static const uint16_t mac_keys[] = {
+static const uint8_t mac_keys[] = {
     [9] = kVK_Tab,
+    [32] = kVK_Space, kVK_PageUp, kVK_PageDown, kVK_End, kVK_Home,
+    kVK_LeftArrow, kVK_UpArrow, kVK_RightArrow, kVK_DownArrow,
+    [45] = kVK_Help, kVK_ForwardDelete,
     ['0'] = kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
     kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9,
     ['A'] = kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E,
@@ -57,24 +80,35 @@ static const uint16_t mac_keys[] = {
     kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N, kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q,
     kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U, kVK_ANSI_V, kVK_ANSI_W,
     kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z,
+    [0x60] = kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
+    kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9,
     [0x70] = kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7,
     kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15,
-    kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
+    kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
+    [192] = kVK_ANSI_Grave
 };
+
+/* Carbon uses zero for A. An unsupported INI key must never grab it. */
+int macos_hotkey_code(uint32_t key) {
+    if (key >= sizeof(mac_keys) || (!mac_keys[key] && key != 'A')) return -1;
+    return mac_keys[key];
+}
+
+uint32_t macos_hotkey_modifiers(uint32_t modifiers) {
+    UInt32 mods = 0;
+    if (modifiers & SNIP_MOD_CTRL) mods |= controlKey;
+    if (modifiers & SNIP_MOD_ALT) mods |= optionKey;
+    if (modifiers & SNIP_MOD_SHIFT) mods |= shiftKey;
+    if (modifiers & SNIP_MOD_SUPER) mods |= cmdKey;
+    return mods;
+}
 
 uint32_t macos_pref_key(unsigned short code) {
     if (code == kVK_Escape) return 27;
-    if (code == kVK_Space) return 32;
     if (code == kVK_Delete) return 8;
-    if (code == kVK_ForwardDelete) return 46;
     if (code == kVK_Return || code == kVK_ANSI_KeypadEnter) return 13;
     if (code == kVK_ANSI_A) return 'A';
-    static const uint16_t keypad[] = {
-        kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
-        kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9
-    };
-    for (uint32_t i = 0; i < 10; ++i) if (code == keypad[i]) return 0x60 + i;
-    for (unsigned i = 0; i < sizeof(mac_keys) / sizeof(mac_keys[0]); i++) {
+    for (unsigned i = 0; i < sizeof(mac_keys); i++) {
         if (mac_keys[i] == code) return i;
     }
     return 0;
@@ -82,10 +116,15 @@ uint32_t macos_pref_key(unsigned short code) {
 
 static EventHotKeyRef g_hotkeys[SNIP_HOTKEY_COUNT];
 static snip_hotkey_t g_bindings[SNIP_HOTKEY_COUNT];
+static UInt32 g_tokens[SNIP_HOTKEY_COUNT], g_next_token, g_long_token;
+static snip_hotkey_t g_overlay_pin, g_long_save;
 static bool g_autostart;
 static bool g_pin_top;
 static bool g_hotkeys_disabled;
 static bool g_yielding;
+
+static void sync_hotkeys(bool suspend);
+#import "macos_cli.m"
 
 /* Pick the screen under the pointer or the screen containing the largest
  * visible part of the foreground application's first ordinary window. */
@@ -131,8 +170,11 @@ static void macos_quick_save(bool window_only) {
     }
 }
 
-static void dispatch_hotkey(uint32_t slot) {
-    if (slot >= SNIP_HOTKEY_COUNT || !g_bindings[slot].key || g_mac_ctx.capture_pending || snip_core_is_capturing()) return;
+static void dispatch_hotkey(uint32_t token) {
+    /* A queued press belongs to one registration, even after a rebind. */
+    uint32_t slot = 0;
+    while (slot < SNIP_HOTKEY_COUNT && g_tokens[slot] != token) ++slot;
+    if (slot == SNIP_HOTKEY_COUNT || !g_hotkeys[slot] || g_mac_ctx.capture_pending || snip_core_is_capturing()) return;
     if (macos_dialog_active() || macos_pin_hotkey(g_bindings[slot])) return;
     if (slot != SNIP_HOTKEY_RECORD || !macos_record_state()) snip_core_on_hotkey(slot);
     if (slot == SNIP_HOTKEY_PIN) macos_pin_clipboard(&g_mac_ctx);
@@ -189,10 +231,33 @@ static CGEventRef top_row_event_callback(CGEventTapProxy proxy,
         dispatch_async(dispatch_get_main_queue(), ^{ macos_prefs_function_key(key, modifiers); });
         return NULL;
     }
-    for (uint32_t slot = 0; slot < SNIP_HOTKEY_COUNT; slot++) {
-        if (g_bindings[slot].key != key || g_bindings[slot].modifiers != modifiers) continue;
+    /* A special top-row key (e.g. Mission Control) has no ordinary keyDown
+     * while global bindings are suspended. Route it only to its own editor. */
+    snip_hotkey_t toggle = g_mac_ctx.editor_toggle;
+    if ((key == g_overlay_pin.key && modifiers == g_overlay_pin.modifiers) ||
+        (key == toggle.key && modifiers == toggle.modifiers)) {
+        for (int i = 0; i < g_mac_ctx.display_count; ++i) {
+            NSPanel *panel = (__bridge NSPanel *)g_mac_ctx.slots[i].overlay_panel;
+            if (!panel.keyWindow) continue;
+            *pressed = true;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (panel.keyWindow && panel.visible && !macos_dialog_active())
+                    snip_core_on_key(&(snip_key_event_t){i, SNIP_KEY_UNKNOWN, modifiers, true, key});
+            });
+            return NULL;
+        }
+    }
+    if (key == g_long_save.key && modifiers == g_long_save.modifiers) {
         *pressed = true;
-        dispatch_async(dispatch_get_main_queue(), ^{ dispatch_hotkey(slot); });
+        UInt32 token = g_long_token;
+        dispatch_async(dispatch_get_main_queue(), ^{ macos_long_hotkey(token); });
+        return NULL;
+    }
+    for (uint32_t slot = 0; slot < SNIP_HOTKEY_COUNT; slot++) {
+        if (!g_hotkeys[slot] || g_bindings[slot].key != key || g_bindings[slot].modifiers != modifiers) continue;
+        *pressed = true;
+        UInt32 token = g_tokens[slot];
+        dispatch_async(dispatch_get_main_queue(), ^{ dispatch_hotkey(token); });
         return NULL;
     }
     return event;
@@ -200,9 +265,11 @@ static CGEventRef top_row_event_callback(CGEventTapProxy proxy,
 
 /* A disabled or untrusted app must not intercept system keys. */
 void macos_sync_event_tap(void) {
-    bool needed = snip_core_prefs_recording_key();
+    uint32_t toggle = g_mac_ctx.editor_toggle.key;
+    bool needed = snip_core_prefs_recording_key() || (g_overlay_pin.key >= 0x70 && g_overlay_pin.key <= 0x73) ||
+        (toggle >= 0x70 && toggle <= 0x73) || (g_long_save.key >= 0x70 && g_long_save.key <= 0x73);
     for (int i = 0; i < SNIP_HOTKEY_COUNT; ++i)
-        if (g_bindings[i].key >= 0x70 && g_bindings[i].key <= 0x73) needed = true;
+        if (g_hotkeys[i] && g_bindings[i].key >= 0x70 && g_bindings[i].key <= 0x73) needed = true;
     bool allowed = needed && macos_has_accessibility_permission();
     if (!allowed || (g_mac_ctx.event_tap && !CFMachPortIsValid(g_mac_ctx.event_tap))) {
         if (g_mac_ctx.event_tap) {
@@ -236,28 +303,66 @@ void macos_sync_event_tap(void) {
     g_mac_ctx.event_tap_source = src;
 }
 
+/* Give a configured shortcut priority over the temporary recording key.
+ * A queued press from an earlier take must not pause a new recording. */
+static EventHotKeyRef pause_key;
+static UInt32 pause_generation;
+static bool pause_down;
+
+static bool sync_pause(bool enable) {
+    enable = enable && macos_record_state() > 0 && !g_hotkeys_disabled && !g_yielding &&
+        !g_mac_ctx.capture_pending && !snip_core_is_capturing() && !macos_long_active() &&
+        !snip_core_prefs_recording_key();
+    for (int i = 0; enable && i < SNIP_HOTKEY_COUNT; ++i) {
+        if (g_bindings[i].key == 'P' && g_bindings[i].modifiers == (SNIP_MOD_CTRL | SNIP_MOD_SHIFT))
+            enable = false;
+    }
+    if (!enable && pause_key) {
+        UnregisterEventHotKey(pause_key);
+        pause_key = NULL;
+        pause_down = false;
+    } else if (enable && !pause_key) {
+        EventHotKeyID id = { 'SNPR', ++pause_generation };
+        if (RegisterEventHotKey(kVK_ANSI_P, controlKey | shiftKey, id, GetApplicationEventTarget(), 0, &pause_key) != noErr)
+            pause_key = NULL;
+    }
+    return pause_key != NULL;
+}
+
 /* Dispatch one currently registered Carbon hotkey. */
 static OSStatus hotkey_handler(EventHandlerCallRef next, EventRef event, void *user_data) {
     (void)next;
     (void)user_data;
     EventHotKeyID id;
     if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(id), NULL, &id) == noErr) {
-        if (id.signature == 'SNIP') dispatch_hotkey(id.id);
-        if (id.signature == 'SNLN') macos_long_command((int)id.id);
+        bool down = GetEventKind(event) == kEventHotKeyPressed;
+        if (id.signature == 'SNIP' && down) dispatch_hotkey(id.id);
+        if (id.signature == 'SNLN' && down) macos_long_hotkey(id.id);
+        if (id.signature == 'SNPR' && pause_key && id.id == pause_generation && pause_down != down) {
+            pause_down = down;
+            if (down && !macos_dialog_active()) macos_record_command(NO);
+        }
     }
     return noErr;
 }
 
 static void sync_hotkeys(bool suspend) {
+    if (cli_once) {
+        if (macos_pause_shortcut) macos_pause_shortcut(!suspend);
+        macos_sync_event_tap();
+        return;
+    }
     suspend = suspend || g_hotkeys_disabled || g_yielding;
     snip_hotkey_t wanted[SNIP_HOTKEY_COUNT] = {0};
     for (int i = 0; i < SNIP_HOTKEY_COUNT; i++) {
         if (!suspend) wanted[i] = snip_core_hotkey(i);
+        if (wanted[i].key == g_long_save.key && wanted[i].modifiers == g_long_save.modifiers) wanted[i].key = 0;
         if (wanted[i].key == g_bindings[i].key && wanted[i].modifiers == g_bindings[i].modifiers) continue;
         if (g_hotkeys[i]) UnregisterEventHotKey(g_hotkeys[i]);
         g_hotkeys[i] = NULL;
         g_bindings[i] = wanted[i];
     }
+    if (macos_pause_shortcut) macos_pause_shortcut(!suspend);
     if (suspend) {
         if (g_hotkeys_disabled || g_yielding) macos_sync_event_tap();
         return;
@@ -265,19 +370,25 @@ static void sync_hotkeys(bool suspend) {
     uint32_t failures = 0;
     for (uint32_t i = 0; i < SNIP_HOTKEY_COUNT; i++) {
         if (!wanted[i].key || g_hotkeys[i]) continue;
-        UInt32 mods = 0;
-        if (wanted[i].modifiers & SNIP_MOD_CTRL) mods |= controlKey;
-        if (wanted[i].modifiers & SNIP_MOD_ALT) mods |= optionKey;
-        if (wanted[i].modifiers & SNIP_MOD_SHIFT) mods |= shiftKey;
-        if (wanted[i].modifiers & SNIP_MOD_SUPER) mods |= cmdKey;
-        EventHotKeyID id = { 'SNIP', i };
-        if (wanted[i].key >= sizeof(mac_keys) / sizeof(mac_keys[0]) ||
-            RegisterEventHotKey(mac_keys[wanted[i].key], mods, id, GetApplicationEventTarget(), 0, &g_hotkeys[i]) != noErr) {
+        UInt32 mods = macos_hotkey_modifiers(wanted[i].modifiers);
+        EventHotKeyID id = { 'SNIP', ++g_next_token };
+        g_tokens[i] = id.id;
+        int code = macos_hotkey_code(wanted[i].key);
+        if (code < 0 || RegisterEventHotKey((UInt32)code, mods, id, GetApplicationEventTarget(), 0, &g_hotkeys[i]) != noErr) {
+            g_hotkeys[i] = NULL;
             failures |= 1u << i;
         }
     }
     snip_core_hotkey_errors(failures);
     macos_sync_event_tap();
+}
+
+/* Only the matching global binding yields to a scrolling capture. */
+void macos_reserve_long_save(snip_hotkey_t key, uint32_t token) {
+    g_long_token = token;
+    if (key.key == g_long_save.key && key.modifiers == g_long_save.modifiers) return;
+    g_long_save = key;
+    sync_hotkeys(snip_core_is_capturing() || g_mac_ctx.capture_pending);
 }
 
 void macos_refresh_appearance(void) {
@@ -332,6 +443,7 @@ static void watch_foreground(void) {
 }
 
 void macos_apply_preferences(void) {
+    if (cli_once) return;
     macos_update_schedule(&g_mac_ctx);
     snip_settings_t prefs = snip_core_settings();
     NSStatusItem *item = (__bridge NSStatusItem *)g_mac_ctx.status_item;
@@ -360,6 +472,7 @@ void macos_apply_preferences(void) {
         for (NSPanel *pin in pins) pin.level = g_pin_top ? NSFloatingWindowLevel : NSNormalWindowLevel;
     }
     watch_foreground();
+    if (macos_long_active()) macos_refresh_long_keys();
     sync_hotkeys(snip_core_is_capturing() || g_mac_ctx.capture_pending);
 }
 
@@ -368,18 +481,20 @@ bool macos_pin_capture_begin(void *ctx, snip_display_list_t *list);
 void macos_pin_edit_end(void);
 static bool capture_begin(void *ctx, snip_display_list_t *displays) {
     if (macos_dialog_active() || [(__bridge NSWindow *)g_mac_ctx.prefs_window attachedSheet]) return false;
-    macos_long_command(SNIP_LONG_CANCEL);
     macos_refresh_appearance();
-    macos_remember_app();
+    if (!macos_long_active()) macos_remember_app();
     if (!macos_pin_capture_begin(ctx, displays)) return false;
+    g_overlay_pin = snip_core_pin_shortcut();
     sync_hotkeys(true);
     return true;
 }
 
 static void capture_end(void *ctx) {
+    g_overlay_pin = (snip_hotkey_t){0};
     macos_capture_end(ctx);
     macos_pin_edit_end();
     sync_hotkeys(false);
+    if (cli_once && !cli_pending.verb) cli_idle();
 }
 
 /* Draw a crisp 18x18 template menu bar icon (four corner viewfinder marks). */
@@ -500,7 +615,11 @@ static NSString *menu_label(NSString *title, uint32_t slot) {
         if (panel && !sender.keyWindow) [panel makeKeyAndOrderFront:nil];
         return NO;
     }
-    if (macos_app_replaced()) macos_settings_show_page(&g_mac_ctx, 7);
+    if (macos_app_replaced() || !macos_has_screen_permission(&g_mac_ctx))
+        macos_settings_show_page(&g_mac_ctx, 7);
+    else if (snip_core_settings().open_capture && !(NSEvent.modifierFlags & NSEventModifierFlagShift) &&
+             !macos_record_state() && !macos_long_active() && !g_mac_ctx.capture_pending)
+        snip_core_on_action(SNIP_ACTION_CAPTURE);
     else snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
     return YES;
 }
@@ -551,15 +670,16 @@ static NSString *menu_label(NSString *title, uint32_t slot) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
     menu.autoenablesItems = NO;
-    [menu addItemWithTitle:menu_label(macos_label("Capture"), SNIP_HOTKEY_CAPTURE) action:@selector(onCapture:) keyEquivalent:@""];
+    BOOL idle = !macos_long_active();
+    [menu addItemWithTitle:menu_label(macos_label("Capture"), SNIP_HOTKEY_CAPTURE) action:@selector(onCapture:) keyEquivalent:@""].enabled = idle;
     [menu addItemWithTitle:menu_label(macos_label("Pin Clipboard"), SNIP_HOTKEY_PIN) action:@selector(onPinClipboard:) keyEquivalent:@""];
-    [menu addItemWithTitle:menu_label(macos_label("Color Picker"), SNIP_HOTKEY_PICKER) action:@selector(onColorPick:) keyEquivalent:@""];
-    [menu addItemWithTitle:menu_label(macos_label("Scrolling Capture"), SNIP_HOTKEY_LONG) action:@selector(onLong:) keyEquivalent:@""];
+    [menu addItemWithTitle:menu_label(macos_label("Color Picker"), SNIP_HOTKEY_PICKER) action:@selector(onColorPick:) keyEquivalent:@""].enabled = idle;
+    [menu addItemWithTitle:menu_label(macos_label("Scrolling Capture"), SNIP_HOTKEY_LONG) action:@selector(onLong:) keyEquivalent:@""].enabled = idle;
     if (snip_core_settings().ocr_enabled)
-        [menu addItemWithTitle:menu_label(macos_label("Recognize Text"), SNIP_HOTKEY_OCR) action:@selector(onOCR:) keyEquivalent:@""];
+        [menu addItemWithTitle:menu_label(macos_label("Recognize Text"), SNIP_HOTKEY_OCR) action:@selector(onOCR:) keyEquivalent:@""].enabled = idle;
     int state = macos_record_state();
-    [menu addItemWithTitle:macos_label("Record GIF") action:@selector(onGif:) keyEquivalent:@""].enabled = !state;
-    [menu addItemWithTitle:menu_label(macos_label("Record Screen"), SNIP_HOTKEY_RECORD) action:@selector(onRecord:) keyEquivalent:@""].enabled = !state;
+    [menu addItemWithTitle:macos_label("Record GIF") action:@selector(onGif:) keyEquivalent:@""].enabled = idle && !state;
+    [menu addItemWithTitle:menu_label(macos_label("Record Screen"), SNIP_HOTKEY_RECORD) action:@selector(onRecord:) keyEquivalent:@""].enabled = idle && !state;
     if (state > 0) {
         NSString *action = state == 2 ? macos_label("Resume Recording") :
                                         macos_label("Pause Recording");
@@ -591,39 +711,56 @@ static NSString *menu_label(NSString *title, uint32_t slot) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
-    NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    item.button.image = create_menubar_icon();
-    item.button.toolTip = @"sniplite";
-
     macos_refresh_appearance();
     macos_ocr_refresh();
     if (@available(macOS 15.0, *)) snip_core_prefs_set_click_support(true);
     else snip_core_prefs_set_click_support(false);
     NSString *pictures = [NSSearchPathForDirectoriesInDomains(NSPicturesDirectory, NSUserDomainMask, YES) firstObject];
     if (pictures) snip_core_set_pictures(pictures.UTF8String);
+    /* The long-capture bar owns Return, Esc and Save even in a one-off session. */
+    EventTypeSpec spec[] = { {kEventClassKeyboard, kEventHotKeyPressed}, {kEventClassKeyboard, kEventHotKeyReleased} };
+    if (InstallApplicationEventHandler(&hotkey_handler, 2, spec, NULL, NULL) == noErr)
+        macos_pause_shortcut = sync_pause;
+    cli_listen();
+
+    /* Login, updates and permission checks must not accidentally take a shot. */
+    NSArray *args = NSProcessInfo.processInfo.arguments;
+    BOOL permissions = !cli_daemon && ([args containsObject:@"--recheck-permissions"] ||
+                                       !macos_has_screen_permission(&g_mac_ctx));
+    BOOL manual = !cli_daemon && !permissions && ![args containsObject:@"--updated"] &&
+        [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent paramDescriptorForKeyword:keyAEPropData].enumCodeValue != keyAELaunchedAsLogInItem;
+    BOOL open = manual && snip_core_settings().open_capture;
+    if (open && !(NSEvent.modifierFlags & NSEventModifierFlagShift)) {
+        cli_once = true;
+        snip_core_on_action(SNIP_ACTION_CAPTURE);
+        if (!snip_core_is_capturing()) cli_once = false;
+    }
+    if (cli_once) {
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification
+            object:nil queue:nil usingBlock:^(NSNotification *note) {
+                (void)note;
+                cli_idle();
+            }];
+        return;
+    }
+
+    NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    item.button.image = create_menubar_icon();
+    item.button.toolTip = @"sniplite";
     NSMenu *menu = [[NSMenu alloc] init];
     menu.delegate = self;
     [self menuNeedsUpdate:menu];
     item.menu = menu;
     g_mac_ctx.status_item = (__bridge_retained void *)item;
 
-    EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
-    InstallApplicationEventHandler(&hotkey_handler, 1, &spec, NULL, NULL);
     if (@available(macOS 13.0, *)) {
         SMAppServiceStatus status = SMAppService.mainAppService.status;
         g_autostart = status == SMAppServiceStatusEnabled || status == SMAppServiceStatusRequiresApproval;
         snip_core_sync_autostart(g_autostart);
     }
     macos_apply_preferences();
-
-    /* Open the single unified Preferences window directly on the Permissions page if needed. */
-    if ([NSProcessInfo.processInfo.arguments containsObject:@"--recheck-permissions"] ||
-        !macos_has_screen_permission(&g_mac_ctx)) {
-        macos_settings_show_page(&g_mac_ctx, 7);
-    } else if (snip_core_settings().open_capture &&
-               [NSAppleEventManager.sharedAppleEventManager.currentAppleEvent paramDescriptorForKeyword:keyAEPropData].enumCodeValue != keyAELaunchedAsLogInItem) {
-        snip_core_on_action(SNIP_ACTION_CAPTURE);
-    }
+    if (permissions) macos_settings_show_page(&g_mac_ctx, 7);
+    else if (open) snip_core_on_action(SNIP_ACTION_OPEN_SETTINGS);
 }
 
 @end
@@ -656,10 +793,8 @@ BOOL macos_relaunch(NSString *argument, NSError **error) {
 /* Populate the platform vtable and launch the macOS accessory application. */
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc > 1 && strcmp(argv[1], "--version") == 0) {
-            printf("%s (macOS, SIMD=%s)\n", snip_core_version(), snip_core_simd_name());
-            return 0;
-        }
+        int status = cli_main(argc, argv);
+        if (status >= 0) return status;
 
         macos_permissions_init();
         g_mac_ctx.snap_queue = dispatch_queue_create("sniplite.snap", DISPATCH_QUEUE_SERIAL);
@@ -686,6 +821,7 @@ int main(int argc, const char **argv) {
         plat.image_save_dialog = macos_image_save_dialog;
         plat.pin_create = macos_pin_create;
         plat.pin_toggle_all = macos_pin_toggle_all;
+        plat.pin_move_editor = macos_pin_move_editor;
         plat.ocr_recognize_async = macos_ocr_recognize_async;
         plat.settings_show = macos_settings_show;
         plat.config_path = macos_config_path;
@@ -696,12 +832,14 @@ int main(int argc, const char **argv) {
         plat.ocr_panel = macos_ocr_panel;
         plat.long_capture_start = macos_long_capture_start;
         plat.record_start = macos_record_start;
+        plat.record_state = macos_record_state;
         plat.choose_color = macos_choose_color;
+        plat.list_fonts = macos_list_fonts;
         plat.confirm_exit = macos_confirm_exit;
         plat.hdr_output = macos_hdr_output;
         plat.picker_sample = macos_picker_sample;
         plat.tooltip_timer = macos_tooltip_timer;
-        plat.save_before_close = true;
+        plat.nudge_cursor = macos_nudge_cursor;
 
         if (!snip_core_init(&plat)) {
             return 1;
@@ -713,7 +851,7 @@ int main(int argc, const char **argv) {
         app.delegate = g_app_delegate;
         [app run];
 
-        macos_long_command(SNIP_LONG_CANCEL);
+        macos_long_cancel();
         snip_core_shutdown();
         return 0;
     }

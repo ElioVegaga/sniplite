@@ -320,7 +320,8 @@ fn digit(b: bool) Text {
 fn render(cfg: *const Config, id: usize, buf: *[32]u8) ?Text {
     if (id >= swatch or id == @backingInt(Key.tool_text_outline_color)) {
         const color = if (id >= swatch) cfg.palette[id - swatch] else cfg.text_outline_color;
-        return std.fmt.bufPrint(buf, "{X:0>6}", .{color}) catch unreachable;
+        buf[0..6].* = @import("pixel.zig").hex_rgb(color);
+        return buf[0..6];
     }
     if (id >= bind) return cfg.editor_keys[id - bind].label(buf);
     if (id >= hk) {

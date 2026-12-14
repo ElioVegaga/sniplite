@@ -20,20 +20,29 @@
 #include <windows.h>
 #include "snip_core.h"
 
+/* Null-terminated conversions return units including the terminator, or zero. */
+int win_wide(const char *text, wchar_t *dst, int capacity);
+int win_utf8(const wchar_t *text, char *dst, int capacity);
+
 /* The caller keeps the converted text for the duration of the Win32 call.
  * Neither shared translation buffers nor window-owned pointers are retained. */
+const char *snip_core_win_label(uint32_t lang, unsigned label_id);
 typedef wchar_t win_label_t[160];
-const wchar_t *win_label(win_label_t dst, const char *english);
+const wchar_t *win_label(win_label_t dst, unsigned label_id);
+BOOL win_append_menu(HMENU menu, UINT flags, UINT_PTR id, unsigned label_id);
 const wchar_t *win_ui_face(void);
+const wchar_t *win_text_face(const wchar_t *text, size_t count);
 void win_notice_clear(void);
+bool win_notice_pending(void);
+bool win_ocr_visible(void);
 void win_notice(const WCHAR *text, UINT duration_ms);
-void win_notice_saved(const char *title, const WCHAR *path, const RECT *monitor);
+void win_ocr_notice(const WCHAR *text, UINT duration_ms);
+void win_notice_recorded(const WCHAR *title, const WCHAR *path, const RECT *work, bool audio_warning);
 void win_notice_anchor(void);
 bool win_capture_stem(wchar_t *out);
 int win_capture_folder(wchar_t *path, const char *folder);
 uint32_t win_system_language(void);
 
-#define WIN_MAX_PINS 32
 #define BAND_HEIGHT 64
 #define WM_OCR_INSTALLED (WM_APP + 41)
 #define WM_OCR_READY (WM_APP + 12)
@@ -71,10 +80,14 @@ typedef struct {
     HMODULE d3d;
     uint16_t *hdr_pixels;
     uint32_t *back_pixels;
+    HDC back_dc;
+    HBITMAP back_dib;
+    snip_rect_t patches[96];
+    unsigned patch_count;
     HWND overlay_hwnd;
     int32_t display_index;
     wchar_t high_surrogate;
-    bool dragging;
+    bool dragging, staged, text_input, composing;
     snip_point_t corners[4];
     bool rotated;
     win_layer_t layers[SNIP_LAYER_COUNT];
@@ -87,28 +100,45 @@ typedef struct {
     int32_t display_count;
     int32_t captured_count;
     bool first_frame;
+    bool transient;
+    struct {
+        double start, grab, ready, painted, focused;
+    } first, last;
     HWND picker_popup;
     win_display_slot_t slots[SNIP_MAX_DISPLAYS];
     RECT snap_windows[SNIP_MAX_SNAP_RECTS * 2];
     HWND snap_handles[SNIP_MAX_SNAP_RECTS * 2];
     int32_t snap_mode;
     int32_t snap_count;
-    HWND pin_windows[WIN_MAX_PINS];
-    int32_t pin_count;
+    HWND *pin_windows;
+    int32_t pin_count, pin_capacity;
     bool pins_hidden;
     HWND prefs_hwnd;
+    wchar_t *capture_path; // Selected output of a waiting command, if any.
     struct win_ocr_job *ocr_job;
     bool ocr_downloading, ocr_delivering;
     LARGE_INTEGER qpc_freq;
 } win_context_t;
 
+/* Each bar and the magnifier has a dedicated core surface. Multiple
+ * displays can retain different frames, so they keep independent copies. */
+static inline bool win_borrowed_layer(const win_context_t *win, int32_t kind) {
+    return kind == SNIP_LAYER_CANVAS ||
+           (win->display_count == 1 && kind >= SNIP_LAYER_TOOLBAR && kind <= SNIP_LAYER_MAGNIFIER);
+}
+
+HBITMAP win_bitmap(int width, int height, uint32_t **pixels);
+
 /* Monitor capture and DWM window snap functions (win_capture.c). */
+float win_monitor_scale(HMONITOR monitor);
+double win_now_ms(void *ctx);
 void win_capture_set_fast(bool fast);
 void win_capture_shutdown(void);
 bool win_capture_begin(void *ctx, snip_display_list_t *out_displays);
 bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *pixels);
 bool win_capture_map_cpu(void *ctx, int32_t display_index, snip_display_t *display);
 void win_capture_end(void *ctx);
+bool win_foreground_bounds(HWND prefs, RECT *bounds);
 void win_snap_query_async(void *ctx,
                           int32_t display_index,
                           snip_point_t point,
@@ -116,10 +146,16 @@ void win_snap_query_async(void *ctx,
                           void *user_data);
 
 /* Overlay window creation and retained layer compositing (win_compositor.c). */
+bool win_exclude_from_capture(HWND hwnd);
 bool win_overlay_register_class(HINSTANCE instance);
+void win_overlay_prepare(HINSTANCE instance);
+void win_overlay_stage(win_display_slot_t *slot);
+void win_overlay_release(win_display_slot_t *slot);
 bool win_overlay_open(win_context_t *win);
+bool win_prepare_backbuffer(win_display_slot_t *slot);
 void win_overlay_close(win_context_t *win);
-bool win_confirm_exit(void *ctx);
+void win_save_panel(void *ctx, bool opening);
+bool win_confirm_exit(void *ctx, snip_exit_source_t source, bool editing);
 bool win_hdr_output(void *ctx, const uint8_t *png, size_t length, int32_t mode,
                     const uint32_t *bgra, int32_t width, int32_t height);
 bool win_choose_color(void *ctx, uint32_t *rgb);
@@ -152,10 +188,14 @@ void win_text_rasterize(void *ctx,
                         int32_t height,
                         int32_t stride_bytes);
 void win_ime_set_caret(void *ctx, int32_t display_index, snip_rect_t caret_rect);
+void win_ime_end(win_display_slot_t *slot);
+void win_list_fonts(void (*add)(void *, const char *), void *user);
 
 /* Clipboard, BMP/file saving, Pin windows, and Win32 Prefs (win_io.c). */
 bool win_clipboard_write_image(void *ctx, const uint32_t *px, int32_t w, int32_t h, int32_t stride);
 bool win_clipboard_write_text(void *ctx, const char *text_utf8, size_t len);
+bool win_save_named(const WCHAR *path, const uint32_t *px, int w, int h, int stride,
+                    const uint8_t *png, size_t size, bool replace);
 bool win_image_save_file(void *ctx,
                          const char *path_utf8,
                          snip_image_format_t format,
@@ -177,8 +217,10 @@ bool win_pin_create(void *ctx,
                     int32_t h,
                     int32_t stride);
 void win_pin_toggle_all(void *ctx);
-bool win_pin_clipboard(win_context_t *win);
-void win_settings_show(void *ctx, const snip_pref_schema_t *schema);
+void win_pin_close_all(win_context_t *win);
+bool win_pin_open(win_context_t *win, const wchar_t *path, SIZE *size);
+bool win_save_in(wchar_t path[MAX_PATH], const uint32_t *px, int w, int h, const uint8_t *png, size_t length);
+void win_settings_show(void *ctx);
 bool win_ocr_key(MSG *msg);
 void win_ocr_panel(void *ctx, int32_t display, snip_rect_t region, const char *text, size_t len);
 void win_ocr_show_result(void *ctx, const char *text_utf8, size_t text_len);
@@ -200,10 +242,19 @@ void win_ocr_stop(void);
 int win_ocr_child(const char *handle);
 typedef void (__cdecl *win_ocr_line_t)(void *, int, int, int, int, const char *, int);
 bool win_ocr_offline(const uint32_t *pixels, int width, int height, win_ocr_line_t emit, void *ctx);
-void win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region);
+bool win_long_capture_start(void *ctx, int32_t display_index, snip_rect_t region);
+typedef struct {
+    POINT grab;
+    bool active, placed, tracking, hand;
+} win_bar_drag_t;
+
+bool win_bar_drag(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, win_bar_drag_t *drag);
 bool win_long_active(void);
+DWORD win_long_save(HWND panel, bool enable);
+uint32_t win_modifiers(void);
 void win_long_cancel(void);
 int win_record_state(void);
+void win_record_shortcuts(bool enable);
 void win_update_start(win_context_t *win, bool install);
 void win_update_finish(win_context_t *win);
 void win_update_resume(void);
@@ -212,6 +263,7 @@ void win_record_shutdown(void);
 void win_record_start(void *ctx, int32_t display_index, snip_rect_t region, bool as_gif);
 const WCHAR *win_config_name(void);
 void win_apply_preferences(void);
+void win_tray_restore(void);
 WCHAR *win_process_name(DWORD pid, WCHAR path[MAX_PATH]);
 bool win_use_config_directory(const WCHAR *dir);
 size_t win_config_path(void *ctx, char *out_path, size_t out_cap);

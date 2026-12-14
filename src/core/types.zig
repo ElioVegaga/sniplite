@@ -6,6 +6,8 @@
 
 const std = @import("std");
 
+pub const CaptureAction = enum(u32) { cancel, copy, pin, save, text, view, failure };
+
 pub const MAX_DISPLAYS = 16;
 pub const MAX_SNAP_RECTS = 64;
 pub const PALETTE_SIZE = 8;
@@ -50,7 +52,7 @@ pub const Rect = extern struct {
     }
 
     // Return the intersection of two rectangles.
-    pub inline fn intersect(a: Rect, b: Rect) Rect {
+    pub fn intersect(a: Rect, b: Rect) Rect {
         return .{
             .left = @max(a.left, b.left),
             .top = @max(a.top, b.top),
@@ -60,7 +62,7 @@ pub const Rect = extern struct {
     }
 
     // Return the bounding union of two rectangles, ignoring empty inputs.
-    pub inline fn unite(a: Rect, b: Rect) Rect {
+    pub fn unite(a: Rect, b: Rect) Rect {
         if (a.is_empty()) return b;
         if (b.is_empty()) return a;
         return .{
@@ -82,7 +84,7 @@ pub const Rect = extern struct {
     }
 
     // Build a normalized half-open rectangle from two corner points.
-    pub inline fn from_corners(a: Point, b: Point) Rect {
+    pub fn from_corners(a: Point, b: Point) Rect {
         return .{
             .left = @min(a.x, b.x),
             .top = @min(a.y, b.y),
@@ -279,6 +281,7 @@ pub const Font = extern struct {
     bold: bool = false,
     monospace: bool = false,
     italic: bool = false,
+    family: ?[*:0]const u8 = null,
 };
 
 // Platform visibility flags for declarative preference items.
@@ -331,6 +334,8 @@ pub const OcrCallback = *const fn (
     ok: bool,
     user_data: ?*anyopaque,
 ) callconv(.c) void;
+
+pub const ExitSource = enum(c_int) { esc, right, close };
 
 // Virtual table matching snip_platform_t in snip_platform.h.
 pub const Platform = extern struct {
@@ -443,17 +448,18 @@ pub const Platform = extern struct {
         user_data: ?*anyopaque,
     ) callconv(.c) bool = null,
 
-    settings_show: ?*const fn (ctx: ?*anyopaque, schema: *const PrefSchema) callconv(.c) void = null,
+    settings_show: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
     config_path: ?*const fn (ctx: ?*anyopaque, out_path: [*]u8, out_cap: usize) callconv(.c) usize = null,
     config_read: ?*const fn (path: [*:0]const u8, size: *usize) callconv(.c) ?[*]u8 = null,
     config_replace: ?*const fn (path: [*:0]const u8, utf8: [*]const u8, size: usize) callconv(.c) bool = null,
     request_quit: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
     ocr_show_result: ?*const fn (ctx: ?*anyopaque, text_utf8: [*]const u8, text_len: usize) callconv(.c) void = null,
     ocr_panel: ?*const fn (ctx: ?*anyopaque, display: i32, region: Rect, text: ?[*]const u8, len: usize) callconv(.c) void = null,
-    long_capture_start: ?*const fn (ctx: ?*anyopaque, display_index: i32, region: Rect) callconv(.c) void = null,
+    long_capture_start: ?*const fn (ctx: ?*anyopaque, display_index: i32, region: Rect) callconv(.c) bool = null,
     record_start: ?*const fn (ctx: ?*anyopaque, display_index: i32, region: Rect, as_gif: bool) callconv(.c) void = null,
     choose_color: ?*const fn (ctx: ?*anyopaque, rgb: *u32) callconv(.c) bool = null,
-    confirm_exit: ?*const fn (ctx: ?*anyopaque) callconv(.c) bool = null,
+    list_fonts: ?*const fn (add: *const fn (?*anyopaque, [*:0]const u8) callconv(.c) void, user: ?*anyopaque) callconv(.c) void = null,
+    confirm_exit: ?*const fn (ctx: ?*anyopaque, source: ExitSource, editing: bool) callconv(.c) bool = null,
     hdr_output: ?*const fn (
         ctx: ?*anyopaque,
         png: ?[*]const u8,
@@ -465,7 +471,15 @@ pub const Platform = extern struct {
     ) callconv(.c) bool = null,
     picker_sample: ?*const fn (ctx: ?*anyopaque, display: i32, rect: Rect, pixels: [*]u32) callconv(.c) bool = null,
     tooltip_timer: ?*const fn (ctx: ?*anyopaque, delay_ms: u32) callconv(.c) void = null,
-    save_before_close: bool = false,
+    save_panel: ?*const fn (ctx: ?*anyopaque, opening: bool) callconv(.c) void = null,
+    nudge_cursor: ?*const fn (ctx: ?*anyopaque, display: i32, dx: i32, dy: i32) callconv(.c) void = null,
+    record_state: ?*const fn () callconv(.c) c_int = null,
+    pin_move_editor: ?*const fn (ctx: ?*anyopaque, dx: i32, dy: i32) callconv(.c) bool = null,
+
+    pub fn can_record(self: *const Platform) bool {
+        if (self.record_start == null) return false;
+        return if (self.record_state) |state| state() == 0 else true;
+    }
 };
 
 comptime {

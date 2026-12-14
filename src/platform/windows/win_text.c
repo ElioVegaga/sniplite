@@ -9,20 +9,108 @@
 #include <stdlib.h>
 #include <string.h>
 
-const wchar_t *win_label(win_label_t dst, const char *english) {
-    const char *text = snip_core_translate(english);
-    if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, dst, 160)) dst[0] = 0;
+int win_wide(const char *text, wchar_t *dst, int capacity) {
+    return MultiByteToWideChar(CP_UTF8, 0, text, -1, dst, capacity);
+}
+
+int win_utf8(const wchar_t *text, char *dst, int capacity) {
+    return WideCharToMultiByte(CP_UTF8, 0, text, -1, dst, capacity, NULL, NULL);
+}
+
+const wchar_t *win_label(win_label_t dst, unsigned label_id) {
+    const char *text = snip_core_win_label(snip_core_language(), label_id);
+    if (!win_wide(text, dst, 160)) dst[0] = 0;
     return dst;
 }
 
-const wchar_t *win_ui_face(void) {
-    switch (snip_core_language()) {
-        case 2: return L"Microsoft YaHei UI";
-        case 3: return L"Microsoft JhengHei UI";
-        case 4: return L"Yu Gothic UI";
-        case 5: return L"Malgun Gothic";
-        default: return L"Segoe UI";
+BOOL win_append_menu(HMENU menu, UINT flags, UINT_PTR id, unsigned label_id) {
+    win_label_t text;
+    return AppendMenuW(menu, flags, id, win_label(text, label_id));
+}
+
+/* GDI silently substitutes a different family when a requested face is
+ * absent. Check each CJK family only on first use, never per glyph. */
+static int CALLBACK found_face(const LOGFONTW *font, const TEXTMETRICW *metrics, DWORD type, LPARAM result) {
+    (void)font; (void)metrics; (void)type;
+    *(bool *)result = true;
+    return 0;
+}
+
+static const wchar_t latin_ui[] = L"Segoe UI";
+
+static const wchar_t *ui_face(uint32_t lang) {
+    static const wchar_t *const families[][2] = {
+        {L"Microsoft YaHei UI", L"Microsoft YaHei"},
+        {L"Microsoft JhengHei UI", L"Microsoft JhengHei"},
+        {L"Yu Gothic UI", L"Meiryo UI"},
+        {L"Malgun Gothic", L"Noto Sans KR"}
+    };
+    static const wchar_t *faces[ARRAYSIZE(families)];
+    unsigned i = lang - 2;
+    if (i >= ARRAYSIZE(families)) return latin_ui;
+    if (faces[i]) return faces[i];
+    HDC dc = CreateCompatibleDC(NULL);
+    if (!dc) return families[i][0];
+    const wchar_t *names[] = {families[i][0], families[i][1], L"Noto Sans SC", families[0][0], families[1][0], L"SimHei"};
+    faces[i] = latin_ui;
+    for (unsigned j = 0; j < ARRAYSIZE(names); ++j) {
+        LOGFONTW spec = {.lfCharSet = DEFAULT_CHARSET};
+        lstrcpynW(spec.lfFaceName, names[j], LF_FACESIZE);
+        bool found = false;
+        EnumFontFamiliesExW(dc, &spec, found_face, (LPARAM)&found, 0);
+        if (found) {
+            faces[i] = names[j];
+            break;
+        }
     }
+    DeleteDC(dc);
+    return faces[i];
+}
+
+const wchar_t *win_ui_face(void) {
+    return ui_face(snip_core_language());
+}
+
+/* Paths, clipboard text and annotations can use another script even when
+ * the interface is in English. Keep measurement and painting in sync. */
+static uint32_t text_language(const wchar_t *text, size_t count) {
+    uint32_t lang = snip_core_language();
+    for (size_t i = 0; i < count; i++) {
+        unsigned c = text[i];
+        if (c < 0x3000) continue;
+        if (c >= 0x3040 && c <= 0x30ff) return 4;
+        if (c >= 0xac00 && c <= 0xd7af) return 5;
+        if (c <= 0x9fff && (lang < 2 || lang > 5)) lang = 2;
+    }
+    return lang;
+}
+
+const wchar_t *win_text_face(const wchar_t *text, size_t count) {
+    return ui_face(text_language(text, count));
+}
+
+typedef struct {
+    void (*add)(void *, const char *);
+    void *user;
+} font_list_t;
+
+static int CALLBACK add_face(const LOGFONTW *font, const TEXTMETRICW *metrics, DWORD type, LPARAM data) {
+    (void)metrics;
+    const wchar_t *name = font->lfFaceName;
+    if (!*name || *name == L'@' || (type & RASTER_FONTTYPE)) return 1;
+    const font_list_t *list = (const font_list_t *)data;
+    char family[LF_FACESIZE * 4];
+    if (win_utf8(name, family, sizeof(family))) list->add(list->user, family);
+    return 1;
+}
+
+void win_list_fonts(void (*add)(void *, const char *), void *user) {
+    HDC dc = GetDC(NULL);
+    if (!dc) return;
+    font_list_t list = { add, user };
+    LOGFONTW filter = { .lfCharSet = DEFAULT_CHARSET };
+    EnumFontFamiliesExW(dc, &filter, add_face, (LPARAM)&list, 0);
+    ReleaseDC(NULL, dc);
 }
 
 /* Small CJK faces can contain monochrome bitmap strikes. Measure and
@@ -31,8 +119,7 @@ static int samples(const snip_font_t *font) {
     return font->pixel_size <= 28 ? 3 : 1;
 }
 
-static HFONT create_win_font(const snip_font_t *font) {
-    const wchar_t *face = font->monospace ? L"Consolas" : win_ui_face();
+static HFONT create_win_font(const snip_font_t *font, const wchar_t *face) {
     return CreateFontW(
         -(int)(font->pixel_size * samples(font) + 0.5f),
         0,
@@ -46,7 +133,7 @@ static HFONT create_win_font(const snip_font_t *font) {
         OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE,
+        DEFAULT_PITCH | FF_SWISS,
         face);
 }
 
@@ -54,7 +141,8 @@ static HFONT create_win_font(const snip_font_t *font) {
  * fonts and one reusable grayscale scratch surface until the capture closes. */
 static struct {
     HDC dc;
-    uint32_t language;
+    const wchar_t *faces[4];
+    wchar_t names[4][LF_FACESIZE];
     HFONT fonts[4];
     snip_font_t keys[4];
     size_t next;
@@ -73,11 +161,9 @@ void win_text_reset(void) {
 }
 
 /* Select a cached face for both measurement and rasterization. */
-static HDC text_dc(const snip_font_t *font) {
-    uint32_t language = snip_core_language();
-    if (cache.dc && cache.language != language) win_text_reset();
+static HDC select_font(const snip_font_t *font, const wchar_t *face) {
+    bool custom = font->family && *font->family;
     if (!cache.dc) {
-        cache.language = language;
         cache.dc = CreateCompatibleDC(NULL);
         if (!cache.dc) return NULL;
         SetBkMode(cache.dc, TRANSPARENT);
@@ -86,19 +172,62 @@ static HDC text_dc(const snip_font_t *font) {
     for (size_t i = 0; i < ARRAYSIZE(cache.fonts); i++) {
         const snip_font_t *key = &cache.keys[i];
         if (cache.fonts[i] && key->pixel_size == font->pixel_size && key->bold == font->bold &&
-            key->monospace == font->monospace && key->italic == font->italic) {
+            key->italic == font->italic && (cache.faces[i] == face || (custom && !lstrcmpW(cache.faces[i], face)))) {
             SelectObject(cache.dc, cache.fonts[i]);
             return cache.dc;
         }
     }
-    HFONT hfont = create_win_font(font);
+    HFONT hfont = create_win_font(font, face);
     if (!hfont) return NULL;
     size_t index = cache.next++ % ARRAYSIZE(cache.fonts);
     SelectObject(cache.dc, hfont);
     if (cache.fonts[index]) DeleteObject(cache.fonts[index]);
+    cache.faces[index] = custom ? lstrcpynW(cache.names[index], face, LF_FACESIZE) : face;
     cache.keys[index] = *font;
     cache.fonts[index] = hfont;
     return cache.dc;
+}
+
+/* Some Han forms, e.g. the Chinese language name, are absent from the
+ * Japanese and Korean UI fonts. Avoid GDI font linking for these labels. */
+static HDC text_run(const snip_font_t *font, const wchar_t *wide, int remaining, int *length) {
+    int units = min(remaining, 8192);
+    if (units < remaining && IS_HIGH_SURROGATE(wide[units - 1])) --units;
+    *length = units;
+    wchar_t custom[LF_FACESIZE];
+    const wchar_t *face = custom;
+    uint32_t lang = 0;
+    if (!font->family || !*font->family || !win_wide(font->family, custom, LF_FACESIZE)) {
+        lang = text_language(wide, units);
+        face = ui_face(lang);
+        if (font->monospace && face == latin_ui) face = L"Consolas";
+    }
+    HDC dc = select_font(font, face);
+    if (dc && (lang == 4 || lang == 5 || face == custom)) {
+        for (int i = 0; i < units; i++) {
+            if (wide[i] < 0x3400 || wide[i] > 0x9fff) continue;
+            WORD glyphs[64];
+            int n = min(units - i, (int)ARRAYSIZE(glyphs));
+            if (GetGlyphIndicesW(dc, wide + i, n, glyphs, GGI_MARK_NONEXISTING_GLYPHS) != (DWORD)n) break;
+            for (int j = 0; j < n; j++) {
+                if (glyphs[j] != 0xffff || wide[i + j] < 0x3400 || wide[i + j] > 0x9fff) continue;
+                // A missing Han glyph must not replace the selected font
+                // for Latin text on either side of the same line.
+                if (face == custom) {
+                    if (i + j) {
+                        *length = i + j;
+                        return dc;
+                    }
+                    int end = 1;
+                    while (end < units && wide[end] >= 0x3400 && wide[end] <= 0x9fff) ++end;
+                    *length = end;
+                }
+                return select_font(font, ui_face(2));
+            }
+            i += n - 1;
+        }
+    }
+    return dc;
 }
 
 /* Keep short labels on the stack without imposing a 255-character annotation limit. */
@@ -116,19 +245,23 @@ static wchar_t *wide_text(const char *utf8, size_t len, wchar_t local[256], int 
 snip_size_t win_text_measure(void *ctx, const snip_font_t *font, const char *text_utf8, size_t len) {
     (void)ctx;
     snip_size_t out = { 0, 0 };
-    HDC dc = text_dc(font);
-    if (!dc) return out;
 
     wchar_t local[256];
     int units;
     wchar_t *wide = wide_text(text_utf8, len, local, &units);
     if (!wide) return out;
+    int k = samples(font);
     SIZE sz = { 0, 0 };
-    if (GetTextExtentPoint32W(dc, wide, units, &sz)) {
-        int k = samples(font);
-        out.width = (sz.cx + k - 1) / k + 2 + (font->italic ? (int32_t)(font->pixel_size * 0.2f + 0.5f) : 0);
-        out.height = (sz.cy + k - 1) / k + 2;
+    for (int at = 0, n; at < units; at += n) {
+        HDC dc = text_run(font, wide + at, units - at, &n);
+        SIZE span;
+        if (!dc || !GetTextExtentPoint32W(dc, wide + at, n, &span)) goto done;
+        sz.cx += span.cx;
+        sz.cy = max(sz.cy, span.cy);
     }
+    out.width = (sz.cx + k - 1) / k + 2 + (font->italic ? (int32_t)(font->pixel_size * 0.2f + 0.5f) : 0);
+    out.height = (sz.cy + k - 1) / k + 2;
+done:
     if (wide != local) free(wide);
     return out;
 }
@@ -144,38 +277,47 @@ void win_text_rasterize(void *ctx,
                         int32_t stride_bytes) {
     (void)ctx;
     if (!alpha_buf || width <= 0 || height <= 0 || stride_bytes < width) return;
-    HDC dc = text_dc(font);
-    if (!dc) return;
     int k = samples(font);
     if (width > INT_MAX / k || height > INT_MAX / k) return;
-    int w = width * k, h = height * k;
-    if (cache.width < w || cache.height < h) {
-        BITMAPINFO bmi = { 0 };
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = max(w, cache.width);
-        bmi.bmiHeader.biHeight = -max(h, cache.height);
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        void *bits = NULL;
-        HBITMAP dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
-        if (!dib) return;
-        SelectObject(dc, dib);
-        if (cache.dib) DeleteObject(cache.dib);
-        cache.dib = dib;
-        cache.width = bmi.bmiHeader.biWidth;
-        cache.height = -bmi.bmiHeader.biHeight;
-        cache.pixels = bits;
-    }
-
     wchar_t local[256];
     int units;
     wchar_t *wide = wide_text(text_utf8, len, local, &units);
     if (!wide) return;
+    int n;
+    HDC dc = text_run(font, wide, units, &n);
+    if (!dc) goto done;
+    int w = width * k, h = height * k;
+    if (cache.width < w || cache.height < h) {
+        int new_w = max(w, cache.width), new_h = max(h, cache.height);
+        uint32_t *bits;
+        HBITMAP dib = win_bitmap(new_w, new_h, &bits);
+        if (!dib) goto done;
+        if (!SelectObject(dc, dib)) {
+            DeleteObject(dib);
+            goto done;
+        }
+        if (cache.dib) DeleteObject(cache.dib);
+        cache.dib = dib;
+        cache.width = new_w;
+        cache.height = new_h;
+        cache.pixels = bits;
+    }
+
     RECT clip = { 0, 0, w, h };
     SetBkColor(dc, RGB(0, 0, 0));
-    ExtTextOutW(dc, k, k, ETO_OPAQUE | ETO_CLIPPED, &clip, wide, (UINT)units, NULL);
+    /* GDI accepts at most 8192 UTF-16 units per call. Never read the
+     * previous line out of the shared bitmap after a failed draw. */
+    for (int at = 0, x = k;;) {
+        if (!ExtTextOutW(dc, x, k, ETO_CLIPPED | (at ? 0 : ETO_OPAQUE), &clip, wide + at, n, NULL)) goto done;
+        if (at + n == units) break;
+        SIZE span;
+        if (!GetTextExtentPoint32W(dc, wide + at, n, &span)) goto done;
+        x += span.cx;
+        if (x >= w) break;
+        at += n;
+        if (!text_run(font, wide + at, units - at, &n)) goto done;
+    }
     GdiFlush();
-    if (wide != local) free(wide);
 
     for (int32_t y = 0; y < height; y++) {
         uint8_t *dst = alpha_buf + (size_t)y * (size_t)stride_bytes;
@@ -197,13 +339,32 @@ void win_text_rasterize(void *ctx,
             dst[x] = (uint8_t)((coverage + 4) / 9);
         }
     }
+done:
+    if (wide != local) free(wide);
+}
+
+void win_ime_end(win_display_slot_t *slot) {
+    slot->high_surrogate = 0;
+    if (!slot->text_input) return;
+    slot->text_input = slot->composing = false;
+    ImmAssociateContext(slot->overlay_hwnd, NULL);
 }
 
 /* Keep Win32 IME composition and candidate windows next to the text annotation. */
 void win_ime_set_caret(void *ctx, int32_t display_index, snip_rect_t caret_rect) {
     win_context_t *win = (win_context_t *)ctx;
     if (!win || display_index < 0 || display_index >= win->display_count) return;
-    HWND hwnd = win->slots[display_index].overlay_hwnd;
+    win_display_slot_t *slot = &win->slots[display_index];
+    HWND hwnd = slot->overlay_hwnd;
+    if (!hwnd) return;
+    if (caret_rect.bottom <= caret_rect.top) {
+        win_ime_end(slot);
+        return;
+    }
+    if (!slot->text_input) {
+        slot->text_input = true;
+        ImmAssociateContextEx(hwnd, NULL, IACE_DEFAULT);
+    }
     HIMC imc = ImmGetContext(hwnd);
     if (!imc) return;
     COMPOSITIONFORM composition = { .dwStyle = CFS_POINT, .ptCurrentPos = { caret_rect.left, caret_rect.top } };

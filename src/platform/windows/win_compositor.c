@@ -5,13 +5,21 @@
  */
 
 #include "win_platform.h"
+#include "win_labels.h"
+#include "dialog.h"
 #include <assert.h>
 #include <commdlg.h>
+#include <dwmapi.h>
+#include <imm.h>
 #include <limits.h>
+#include <emmintrin.h>
 #include <stdlib.h>
 #include <string.h>
+#include <uxtheme.h>
 #include <windowsx.h>
 
+static HWND capture_windows[SNIP_MAX_DISPLAYS];
+static UINT taskbar_created;
 static const wchar_t *OVERLAY_CLASS = L"sniplite_next.overlay";
 static bool dialog_open;
 
@@ -21,11 +29,17 @@ static inline snip_layer_handle_t encode_handle(int32_t display_index, snip_laye
 }
 
 /* Read active Windows keyboard modifier bitmask. */
-static uint32_t query_win_modifiers(void) {
+static uint32_t pointer_modifiers(void) {
     uint32_t m = SNIP_MOD_NONE;
     if (GetKeyState(VK_SHIFT) & 0x8000) m |= SNIP_MOD_SHIFT;
     if (GetKeyState(VK_CONTROL) & 0x8000) m |= SNIP_MOD_CTRL;
     if (GetKeyState(VK_MENU) & 0x8000) m |= SNIP_MOD_ALT;
+    return m;
+}
+
+uint32_t win_modifiers(void) {
+    uint32_t m = pointer_modifiers();
+    if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) m |= SNIP_MOD_SUPER;
     return m;
 }
 
@@ -76,6 +90,8 @@ static inline uint32_t scale_byte(uint32_t v, uint32_t alpha) {
 static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t opacity) {
     uint32_t a = src >> 24;
     if (!a) return dst;
+    /* round(channel * 127 / 255) is channel >> 1 for every byte. */
+    if (src == 0x80000000u && opacity == 255) return 0x80000000u + ((dst >> 1) & 0x7f7f7f7fu);
     if (opacity == 255 && a == 255) return src;
 
     uint32_t b = src & 255u;
@@ -93,6 +109,31 @@ static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t opacity)
     r += scale_byte((dst >> 16) & 255u, inv);
     a += scale_byte(dst >> 24, inv);
     return (a << 24) | (min(r, 255u) << 16) | (min(g, 255u) << 8) | min(b, 255u);
+}
+
+/* Most of an annotation plane is transparent. Skip empty runs, copy
+ * opaque cells, and reserve the general blend for edges and mixed runs. */
+static void blend_row(uint32_t *dst, const uint32_t *src, size_t n, uint32_t opacity) {
+    size_t x = 0;
+    if (opacity == 255) {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i alpha = _mm_set1_epi32(0xff000000u);
+        const __m128i mask = _mm_set1_epi32(0x80000000u);
+        for (; x + 4 <= n; x += 4) {
+            __m128i p = _mm_loadu_si128((const __m128i *)(src + x));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi32(p, zero)) == 0xffff) continue;
+            if ((_mm_movemask_epi8(_mm_cmpeq_epi8(p, alpha)) & 0x8888) == 0x8888) {
+                _mm_storeu_si128((__m128i *)(dst + x), p);
+            } else if (_mm_movemask_epi8(_mm_cmpeq_epi32(p, mask)) == 0xffff) {
+                __m128i d = _mm_loadu_si128((const __m128i *)(dst + x));
+                d = _mm_and_si128(_mm_srli_epi16(d, 1), _mm_set1_epi8(127));
+                _mm_storeu_si128((__m128i *)(dst + x), _mm_or_si128(d, mask));
+            } else {
+                for (size_t i = x; i < x + 4; ++i) dst[i] = blend_pixel(dst[i], src[i], 255);
+            }
+        }
+    }
+    for (; x < n; ++x) dst[x] = blend_pixel(dst[x], src[x], opacity);
 }
 
 static inline snip_rect_t intersect_rect(snip_rect_t a, snip_rect_t b) {
@@ -116,7 +157,7 @@ static inline int64_t rect_area(snip_rect_t r) {
 /* A moving solid rectangle can expose at most four non-overlapping strips. */
 typedef struct {
     snip_rect_t bounds;
-    snip_rect_t rects[SNIP_LAYER_COUNT * 4 + 2];
+    snip_rect_t rects[SNIP_LAYER_COUNT * 4 + 2 + ARRAYSIZE(((win_display_slot_t *)0)->patches)];
     int32_t count;
 } damage_t;
 
@@ -191,8 +232,8 @@ static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty, uint32_t
     }
     size_t rows = (size_t)(dirty.bottom - dirty.top);
     const uint32_t *base = slot->screen_pixels + (size_t)dirty.top * stride + dirty.left;
-    size_t span = width == stride ? width * rows : width;
-    if (width == stride) rows = 1;
+    size_t span = width;
+    if (width == stride && width == pitch) { span *= rows; rows = 1; }
     for (size_t i = 0; i < rows; i++) {
         uint32_t *dst = output + i * pitch;
         if (first == SNIP_LAYER_CANVAS) snip_core_dim_row(dst, base + i * stride, span);
@@ -203,8 +244,8 @@ static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty, uint32_t
         if (slot->rotated) {
             if (k < SNIP_LAYER_CANVAS) continue;
             if (k == SNIP_LAYER_FRAME_TOP) {
-                snip_core_rotation_band(slot->corners, dirty, slot->back_pixels, slot->screen_pixels,
-                                        stride, slot->scale_factor, slot->layers[k].solid_bgra & 0xffffff);
+                snip_core_rotation_band(slot->corners, dirty, output, slot->screen_pixels,
+                                        stride, pitch, slot->scale_factor, slot->layers[k].solid_bgra & 0xffffff);
             }
         }
         const win_layer_t *layer = &slot->layers[k];
@@ -232,7 +273,7 @@ static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty, uint32_t
             } else {
                 const uint32_t *src = layer->pixels + (size_t)(y - layer->frame.top) * (size_t)layer->width +
                                       (size_t)(r.left - layer->frame.left);
-                for (size_t x = 0; x < n; x++) dst[x] = blend_pixel(dst[x], src[x], layer->opacity);
+                blend_row(dst, src, n, layer->opacity);
             }
         }
     }
@@ -242,6 +283,10 @@ static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty, uint32_t
 static bool present_rect(win_display_slot_t *slot, HDC dc, snip_rect_t rect) {
     if (empty_rect(rect)) return true;
     int32_t width = rect.right - rect.left;
+    if (slot->back_dc) {
+        return BitBlt(dc, rect.left, rect.top, width, rect.bottom - rect.top,
+                      slot->back_dc, rect.left, rect.top, SRCCOPY) != 0;
+    }
     int32_t rows = max(slot->pixel_width, slot->pixel_height) * BAND_HEIGHT / width;
     BITMAPINFO bmi = { 0 };
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -291,21 +336,43 @@ static void present_display(win_display_slot_t *slot) {
     }
     for (int32_t k = SNIP_LAYER_BACKGROUND; k < SNIP_LAYER_COUNT; k++) {
         win_layer_t *layer = &slot->layers[k];
-        collect_damage(&damage, layer);
+        if (k == SNIP_LAYER_CANVAS && layer->visible && layer->prev_visible && !layer->dirty &&
+            memcmp(&layer->frame, &layer->prev_frame, sizeof(layer->frame)) == 0) {
+            for (unsigned i = 0; i < slot->patch_count; ++i) {
+                snip_rect_t r = slot->patches[i];
+                r.left += layer->frame.left; r.right += layer->frame.left;
+                r.top += layer->frame.top; r.bottom += layer->frame.top;
+                add_damage(&damage, intersect_rect(layer->frame, r));
+            }
+        } else collect_damage(&damage, layer);
         layer->prev_visible = layer->visible;
         layer->prev_frame = layer->frame;
         layer->dirty = false;
         layer->dirty_rect = (snip_rect_t){ 0 };
     }
+    slot->patch_count = 0;
     if (!damage.count) return;
-    if (slot->editor_dib) {
-        /* Keep a premultiplied surface for per-pixel hit testing. A hover
-         * only updates the dirty toolbar, even on a 4K display. */
+    if (slot->staged || (!slot->editor_dib && !IsWindowVisible(slot->overlay_hwnd))) return;
+    if (!slot->back_dc && !slot->editor_dib && (rotated || slot->layers[SNIP_LAYER_CANVAS].visible) &&
+        win_prepare_backbuffer(slot)) {
+        damage.rects[0] = damage.bounds;
+        damage.count = 1;
+    }
+    if (slot->editor_dib || slot->back_dc) {
+        /* Only composite the damaged pixels. The retained surface already
+         * contains everything between the strips. */
         snip_rect_t box = damage.rects[0];
         for (int i = 0; i < damage.count; ++i) {
             snip_rect_t r = damage.rects[i];
             box = union_rect(box, r);
             composite_rect(slot, r, slot->back_pixels + (size_t)r.top * slot->pixel_width + r.left, slot->pixel_width);
+        }
+        if (slot->back_dc) {
+            HDC screen = GetDC(slot->overlay_hwnd);
+            if (!screen || !present_rect(slot, screen, box)) InvalidateRect(slot->overlay_hwnd, NULL, FALSE);
+            if (screen) ReleaseDC(slot->overlay_hwnd, screen);
+            GdiFlush();
+            return;
         }
         HDC dc = CreateCompatibleDC(NULL);
         POINT origin = {0};
@@ -318,7 +385,6 @@ static void present_display(win_display_slot_t *slot) {
         if (dc) DeleteDC(dc);
         return;
     }
-    if (!IsWindowVisible(slot->overlay_hwnd)) return;
     HDC dc = GetDC(slot->overlay_hwnd);
     if (dc != NULL) {
         for (int32_t i = 0; i < damage.count; i++) {
@@ -342,15 +408,91 @@ static HWND dialog_owner(win_context_t *win) {
     return win->display_count > 0 ? win->slots[0].overlay_hwnd : win->prefs_hwnd;
 }
 
-/* Keep the capture alive until the user explicitly confirms leaving it. */
-bool win_confirm_exit(void *ctx) {
+typedef struct {
+    snip_exit_source_t source;
+    bool editing, keep;
+    BOOL dark;
+    HFONT font;
+} leave_prompt_t;
+
+/* The second click in a double-click can arrive after the modal dialog
+ * has gone. Only guard clicks at the position of its dismissal. */
+static DWORD leave_time;
+static POINT leave_point;
+
+static INT_PTR CALLBACK leave_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    leave_prompt_t *p = (leave_prompt_t *)GetWindowLongPtrW(hwnd, DWLP_USER);
+    if (msg == WM_INITDIALOG) {
+        p = (leave_prompt_t *)lp;
+        SetWindowLongPtrW(hwnd, DWLP_USER, lp);
+        DwmSetWindowAttribute(hwnd, 20, &p->dark, sizeof(p->dark));
+        p->font = CreateFontW(-MulDiv(14, GetDpiForWindow(hwnd), 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                              DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, DEFAULT_PITCH, win_ui_face());
+        for (HWND child = GetWindow(hwnd, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            if (p->font) SendMessageW(child, WM_SETFONT, (WPARAM)p->font, FALSE);
+            if (p->dark) SetWindowTheme(child, L"DarkMode_Explorer", NULL);
+        }
+        win_label_t buf;
+        SetDlgItemTextW(hwnd, IDC_LEAVE_TEXT, win_label(buf, p->editing ? WL_DISCARD_CHANGES_AND_LEAVE_THE_EDITOR : WL_LEAVE_THIS_CAPTURE));
+        SetDlgItemTextW(hwnd, IDOK, win_label(buf, WL_LEAVE));
+        SetDlgItemTextW(hwnd, IDCANCEL, win_label(buf, p->editing ? WL_KEEP_EDITING : WL_KEEP_CAPTURING));
+        if (p->source == SNIP_EXIT_CLOSE) {
+            ShowWindow(GetDlgItem(hwnd, IDC_LEAVE_ASK), SW_HIDE);
+        } else {
+            SetDlgItemTextW(hwnd, IDC_LEAVE_ASK, win_label(buf, p->source == SNIP_EXIT_RIGHT ?
+                            WL_CONFIRM_EXIT_WITH_A_RIGHT_CLICK : WL_CONFIRM_NEXT_TIME_I_EXIT_WITH_ESC));
+            CheckDlgButton(hwnd, IDC_LEAVE_ASK, BST_CHECKED);
+        }
+        SendMessageW(hwnd, DM_SETDEFID, IDCANCEL, 0);
+        SetFocus(GetDlgItem(hwnd, IDCANCEL));
+        return FALSE;
+    }
+    if (msg == WM_DRAWITEM && p) {
+        const DRAWITEMSTRUCT *item = (const DRAWITEMSTRUCT *)lp;
+        HDC dc = item->hDC;
+        RECT box = item->rcItem;
+        bool active = (item->itemState & ODS_FOCUS) != 0;
+        COLORREF fill = active ? RGB(13, 103, 197) : p->dark ? RGB(64, 64, 64) : RGB(222, 222, 222);
+        if (item->itemState & ODS_SELECTED) fill = RGB(8, 77, 149);
+        SetDCBrushColor(dc, fill);
+        FillRect(dc, &box, GetStockObject(DC_BRUSH));
+        SetTextColor(dc, active || p->dark || (item->itemState & ODS_SELECTED) ? RGB(255, 255, 255) : RGB(24, 24, 24));
+        SetBkMode(dc, TRANSPARENT);
+        win_label_t text;
+        GetWindowTextW(item->hwndItem, text, ARRAYSIZE(text));
+        HGDIOBJ old = p->font ? SelectObject(dc, p->font) : NULL;
+        DrawTextW(dc, text, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (old) SelectObject(dc, old);
+        return TRUE;
+    }
+    if (p && p->dark && (msg == WM_CTLCOLORDLG || msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN)) {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, RGB(245,245,245));
+        SetBkColor(dc, RGB(35,35,35));
+        SetDCBrushColor(dc, RGB(35,35,35));
+        return (INT_PTR)GetStockObject(DC_BRUSH);
+    }
+    if (msg == WM_COMMAND && p && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+        if (p->source != SNIP_EXIT_CLOSE) p->keep = IsDlgButtonChecked(hwnd, IDC_LEAVE_ASK) == BST_CHECKED;
+        if (lp && GetCursorPos(&leave_point) && WindowFromPoint(leave_point) == (HWND)lp) leave_time = GetTickCount();
+        EndDialog(hwnd, LOWORD(wp));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool win_confirm_exit(void *ctx, snip_exit_source_t source, bool editing) {
     if (dialog_open) return false;
-    win_label_t text;
-    const wchar_t *msg = win_label(text, "Leave this capture?");
+    leave_prompt_t prompt = {source, editing, true, snip_core_is_dark_theme(), NULL};
     dialog_open = true;
-    int result = MessageBoxW(dialog_owner(ctx), msg, L"sniplite",
-                             MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND);
+    INT_PTR result = DialogBoxParamW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(IDD_LEAVE),
+                                     dialog_owner(ctx), leave_proc, (LPARAM)&prompt);
+    if (prompt.font) DeleteObject(prompt.font);
     dialog_open = false;
+    if (!prompt.keep && !snip_core_disable_exit_ask(source)) {
+        win_label_t text;
+        win_notice(win_label(text, WL_SAVE_FAILED), 2200);
+    }
     return result == IDOK;
 }
 
@@ -385,23 +527,21 @@ static HCURSOR tool_cursor(HWND hwnd, snip_cursor_t kind, int width) {
     }
     if (cache[i].side == side) return cache[i].handle;
     HCURSOR next = NULL;
+    uint32_t *pixels = NULL;
+    ICONINFO info = {0};
     if (kind == SNIP_CURSOR_PICKER) {
-        next = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(301), IMAGE_CURSOR, side, side, 0);
-    } else {
-        BITMAPINFO bmi = {0};
-        bmi.bmiHeader = (BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER), side, -side, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
-        uint32_t *pixels = NULL;
-        ICONINFO info = {0};
-        info.xHotspot = info.yHotspot = (DWORD)(side / 2);
-        info.hbmColor = CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
-        info.hbmMask = CreateBitmap(side, side, 1, 1, NULL);
-        if (info.hbmColor && info.hbmMask) {
-            snip_core_draw_cursor(kind, pixels, side);
-            next = CreateIconIndirect(&info);
-        }
-        if (info.hbmMask) DeleteObject(info.hbmMask);
-        if (info.hbmColor) DeleteObject(info.hbmColor);
+        // Aim at the tip of the shared 20-unit eyedropper glyph.
+        info.xHotspot = MulDiv(side, 27, 200);
+        info.yHotspot = MulDiv(side, 173, 200);
+    } else info.xHotspot = info.yHotspot = (DWORD)(side / 2);
+    info.hbmColor = win_bitmap(side, side, &pixels);
+    info.hbmMask = CreateBitmap(side, side, 1, 1, NULL);
+    if (info.hbmColor && info.hbmMask) {
+        snip_core_draw_cursor(kind, pixels, side);
+        next = CreateIconIndirect(&info);
     }
+    if (info.hbmMask) DeleteObject(info.hbmMask);
+    if (info.hbmColor) DeleteObject(info.hbmColor);
     if (next) {
         HCURSOR old = cache[i].handle;
         if (old) {
@@ -419,6 +559,7 @@ static void overlay_cursor(HWND hwnd, int32_t display, POINT pt) {
     snip_cursor_t kind = snip_core_overlay_cursor(display, pt.x, pt.y, &width);
     LPCWSTR id;
     switch (kind) {
+        case SNIP_CURSOR_HAND: id = IDC_HAND; break;
         case SNIP_CURSOR_CROSS: id = IDC_CROSS; break;
         case SNIP_CURSOR_MOVE: id = IDC_SIZEALL; break;
         case SNIP_CURSOR_TEXT: id = IDC_IBEAM; break;
@@ -445,13 +586,15 @@ static void refresh_cursor(HWND hwnd, int32_t display) {
     if (ScreenToClient(hwnd, &pt)) overlay_cursor(hwnd, display, pt);
 }
 
-/* A single readout follows the pointer across displays. The nearly transparent
- * input surface and the readout itself must both be absent from the next tile. */
-static bool exclude_picker(HWND hwnd, BYTE opacity) {
+bool win_exclude_from_capture(HWND hwnd) {
     DWORD affinity = 0;
-    return SetLayeredWindowAttributes(hwnd, 0, opacity, LWA_ALPHA) &&
-           SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) &&
+    return SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) &&
            GetWindowDisplayAffinity(hwnd, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE;
+}
+
+/* The input surface and readout must both be absent from the next tile. */
+static bool exclude_picker(HWND hwnd, BYTE opacity) {
+    return SetLayeredWindowAttributes(hwnd, 0, opacity, LWA_ALPHA) && win_exclude_from_capture(hwnd);
 }
 
 static LRESULT CALLBACK picker_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -506,14 +649,40 @@ static void paste_annotation_text(HWND hwnd) {
         GlobalUnlock(data);
     }
     CloseClipboard();
-    if (len) snip_core_on_text_input(utf8, (size_t)len);
+    if (len) snip_core_paste_text(utf8, (size_t)len);
     free(utf8);
+}
+
+/* Keep one empty window for F1. The message-only daemon cannot receive
+ * Explorer's top-level TaskbarCreated broadcast. */
+static void create_capture_window(HINSTANCE instance, int i) {
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, OVERLAY_CLASS, L"sniplite",
+                                     WS_POPUP, 0, 0, 1, 1, NULL, NULL, instance, NULL);
+    capture_windows[i] = hwnd;
+    if (!i && hwnd && taskbar_created)
+        ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, NULL);
 }
 
 /* Dispatch overlay window input messages directly into the shared Zig core. */
 static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == taskbar_created && msg && hwnd == capture_windows[0]) {
+        win_tray_restore();
+        return 0;
+    }
     win_display_slot_t *slot = (win_display_slot_t *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    if (slot == NULL) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    if (!slot) {
+        /* Reserve single-key shortcuts for the overlay until text entry. */
+        if (msg == WM_CREATE) ImmAssociateContext(hwnd, NULL);
+        if (msg == WM_NCDESTROY) {
+            for (int i = 0; i < SNIP_MAX_DISPLAYS; i++) {
+                if (hwnd != capture_windows[i]) continue;
+                capture_windows[i] = NULL;
+                if (!i) create_capture_window((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), i);
+                break;
+            }
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     int32_t disp_idx = slot->display_index;
     if (dialog_open && ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) ||
                         (msg >= WM_KEYFIRST && msg <= WM_KEYLAST) || msg == WM_CLOSE)) return 0;
@@ -546,46 +715,44 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_MOUSEMOVE: {
             snip_pointer_event_t ev = {
                 disp_idx, SNIP_POINTER_MOVE, SNIP_BUTTON_NONE,
-                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, query_win_modifiers()
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, pointer_modifiers()
             };
             snip_core_on_pointer(&ev);
             return 0;
         }
+        case WM_LBUTTONDBLCLK:
         case WM_LBUTTONDOWN: {
+            if (leave_time) {
+                DWORD since = GetTickCount() - leave_time;
+                leave_time = 0;
+                POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                if (since <= GetDoubleClickTime() && ClientToScreen(hwnd, &pt) &&
+                    labs(pt.x - leave_point.x) <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+                    labs(pt.y - leave_point.y) <= GetSystemMetrics(SM_CYDOUBLECLK)) return 0;
+            }
             SetCapture(hwnd);
             slot->dragging = true;
             snip_pointer_event_t ev = {
-                disp_idx, SNIP_POINTER_DOWN, SNIP_BUTTON_LEFT,
-                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, query_win_modifiers()
+                disp_idx, msg == WM_LBUTTONDBLCLK ? SNIP_POINTER_DOUBLE_CLICK : SNIP_POINTER_DOWN, SNIP_BUTTON_LEFT,
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, pointer_modifiers()
             };
             snip_core_on_pointer(&ev);
             refresh_cursor(hwnd, disp_idx);
             return 0;
         }
         case WM_CAPTURECHANGED:
-        case WM_LBUTTONUP: {
-            if (msg == WM_CAPTURECHANGED && !slot->dragging) return 0;
-            slot->dragging = false;
-            POINT pt = { GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
-            if (msg == WM_CAPTURECHANGED) {
-                if (dialog_open) return 0;
-                GetCursorPos(&pt);
-                ScreenToClient(hwnd, &pt);
-            } else if (GetCapture() == hwnd) {
-                ReleaseCapture();
+            if (slot->dragging) {
+                slot->dragging = false;
+                if (!dialog_open) snip_core_pointer_capture_lost();
             }
+            return 0;
+        case WM_LBUTTONUP: {
+            if (!slot->dragging) return 0;
+            slot->dragging = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
             snip_pointer_event_t ev = {
                 disp_idx, SNIP_POINTER_UP, SNIP_BUTTON_LEFT,
-                pt.x, pt.y, 0.0f, query_win_modifiers()
-            };
-            snip_core_on_pointer(&ev);
-            refresh_cursor(hwnd, disp_idx);
-            return 0;
-        }
-        case WM_LBUTTONDBLCLK: {
-            snip_pointer_event_t ev = {
-                disp_idx, SNIP_POINTER_DOUBLE_CLICK, SNIP_BUTTON_LEFT,
-                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, query_win_modifiers()
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, pointer_modifiers()
             };
             snip_core_on_pointer(&ev);
             refresh_cursor(hwnd, disp_idx);
@@ -594,7 +761,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_RBUTTONUP: {
             snip_pointer_event_t ev = {
                 disp_idx, SNIP_POINTER_DOWN, SNIP_BUTTON_RIGHT,
-                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, query_win_modifiers()
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, pointer_modifiers()
             };
             snip_core_on_pointer(&ev);
             refresh_cursor(hwnd, disp_idx);
@@ -603,7 +770,7 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_MBUTTONUP: {
             snip_pointer_event_t ev = {
                 disp_idx, SNIP_POINTER_DOWN, SNIP_BUTTON_MIDDLE,
-                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, query_win_modifiers()
+                GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), 0.0f, pointer_modifiers()
             };
             snip_core_on_pointer(&ev);
             refresh_cursor(hwnd, disp_idx);
@@ -614,9 +781,30 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             ScreenToClient(hwnd, &pt);
             snip_pointer_event_t ev = {
                 disp_idx, SNIP_POINTER_WHEEL, SNIP_BUTTON_NONE,
-                pt.x, pt.y, (float)GET_WHEEL_DELTA_WPARAM(wparam) / 120.0f, query_win_modifiers()
+                pt.x, pt.y, (float)GET_WHEEL_DELTA_WPARAM(wparam) / 120.0f, pointer_modifiers()
             };
             snip_core_on_pointer(&ev);
+            refresh_cursor(hwnd, disp_idx);
+            return 0;
+        }
+        case WM_KILLFOCUS:
+            slot->high_surrogate = 0;
+            slot->composing = false;
+            break;
+        case WM_IME_SETCONTEXT:
+            /* The overlay has no IME until the first text caret. */
+            if (wparam && !slot->text_input) return 0;
+            break;
+        case WM_IME_STARTCOMPOSITION:
+        case WM_IME_ENDCOMPOSITION:
+            slot->composing = slot->text_input && msg == WM_IME_STARTCOMPOSITION;
+            break;
+        case WM_KEYUP:
+        case WM_SYSKEYUP: {
+            /* Releasing a snap modifier can change a stationary drag. */
+            if (wparam != VK_MENU && (wparam != VK_SHIFT || !GetCapture())) break;
+            snip_key_event_t ev = { disp_idx, SNIP_KEY_UNKNOWN, win_modifiers(), false, (uint32_t)wparam };
+            snip_core_on_key(&ev);
             refresh_cursor(hwnd, disp_idx);
             return 0;
         }
@@ -625,9 +813,17 @@ static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             /* fall through */
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            if ((wparam == VK_SHIFT || wparam == VK_TAB) && (lparam & (1u << 30))) return 0;
+            /* A candidate selection owns Enter, Esc and the navigation keys.
+             * DefWindowProc delivers the committed text through WM_CHAR. */
+            if (msg == WM_KEYDOWN && (slot->composing || wparam == VK_PROCESSKEY)) break;
+            if (lparam & (1u << 30)) {
+                int picker = snip_core_picker_mode();
+                if (picker == 1 || picker == 2 || wparam == VK_SHIFT || wparam == VK_TAB ||
+                    wparam == VK_ESCAPE || wparam == VK_RETURN) return 0;
+            }
             if (msg == WM_SYSKEYDOWN && wparam == VK_F4) wparam = VK_ESCAPE;
-            snip_key_event_t ev = { disp_idx, translate_vk(wparam), query_win_modifiers(), true, (uint32_t)wparam };
+            snip_key_event_t ev = { disp_idx, translate_vk(wparam), win_modifiers(), true, (uint32_t)wparam };
+            if (ev.modifiers & SNIP_MOD_SUPER) break;
             snip_rect_t caret;
             if (wparam == 'V' && (ev.modifiers & (SNIP_MOD_CTRL | SNIP_MOD_ALT)) == SNIP_MOD_CTRL &&
                 snip_core_text_caret(disp_idx, &caret)) {
@@ -670,7 +866,33 @@ bool win_overlay_register_class(HINSTANCE instance) {
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(NULL, IDC_CROSS);
     wc.lpszClassName = OVERLAY_CLASS;
-    return RegisterClassExW(&wc) != 0;
+    if (!RegisterClassExW(&wc)) return false;
+    taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    create_capture_window(instance, 0);
+    return true;
+}
+
+/* Keep only hidden 1x1 windows between captures. Secondary monitors
+ * otherwise pay for a new top-level window on every hotkey. */
+void win_overlay_prepare(HINSTANCE instance) {
+    int count = min(GetSystemMetrics(SM_CMONITORS), SNIP_MAX_DISPLAYS);
+    for (int i = 1; i < count; i++) create_capture_window(instance, i);
+}
+
+/* Let DWM allocate the first window in parallel with the GDI readback.
+ * If cloaking is unavailable, keep it hidden until after the capture. */
+static bool cloak(HWND hwnd, BOOL value) {
+    return SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value, sizeof(value)));
+}
+
+void win_overlay_stage(win_display_slot_t *slot) {
+    HWND capture_window = capture_windows[0];
+    if (!capture_window || !cloak(capture_window, TRUE)) return;
+    slot->staged = true;
+    slot->overlay_hwnd = capture_window;
+    if (!SetWindowPos(capture_window, HWND_TOPMOST, slot->monitor_rect.left, slot->monitor_rect.top,
+                      slot->pixel_width, slot->pixel_height, SWP_NOACTIVATE | SWP_SHOWWINDOW))
+        win_overlay_release(slot);
 }
 
 /* Keep overlays hidden until all layers have been configured. */
@@ -690,21 +912,18 @@ bool win_overlay_open(win_context_t *win) {
     }
     for (int32_t i = 0; i < win->display_count; i++) {
         win_display_slot_t *slot = &win->slots[i];
-        HWND hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | (live || slot->editor_dib ? WS_EX_LAYERED : 0),
-            OVERLAY_CLASS,
-            L"sniplite",
-            WS_POPUP,
-            slot->monitor_rect.left,
-            slot->monitor_rect.top,
-            slot->pixel_width,
-            slot->pixel_height,
-            NULL,
-            NULL,
-            win->instance,
-            NULL);
-        if (hwnd == NULL) {
-            return false;
+        bool layered = live || slot->editor_dib;
+        HWND hwnd = layered ? NULL : capture_windows[i];
+        int x = slot->monitor_rect.left, y = slot->monitor_rect.top;
+        if (hwnd) {
+            if (!slot->staged && !SetWindowPos(hwnd, HWND_TOPMOST, x, y, slot->pixel_width, slot->pixel_height,
+                              SWP_NOACTIVATE | SWP_NOCOPYBITS)) return false;
+        } else {
+            DWORD style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | (layered ? WS_EX_LAYERED : 0);
+            hwnd = CreateWindowExW(style, OVERLAY_CLASS, L"sniplite", WS_POPUP, x, y,
+                                    slot->pixel_width, slot->pixel_height, NULL, NULL, win->instance, NULL);
+            if (!hwnd) return false;
+            if (!layered) capture_windows[i] = hwnd;
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)slot);
         slot->overlay_hwnd = hwnd;
@@ -717,18 +936,46 @@ bool win_overlay_open(win_context_t *win) {
     return true;
 }
 
-/* Close and destroy all active overlay windows. */
+/* Keep the frozen frame while the shell runs its nested dialog loop.
+ * A successful save goes straight to win_overlay_close. */
+void win_save_panel(void *ctx, bool opening) {
+    win_context_t *win = ctx;
+    dialog_open = opening;
+    if (opening) {
+        for (int i = 0; i < win->display_count; ++i)
+            ShowWindow(win->slots[i].overlay_hwnd, SW_HIDE);
+    } else {
+        win->first_frame = true;
+        win_layer_commit(win);
+    }
+}
+
+/* Always return focus on hide. A cloaked window left by a failed capture
+ * must never become the next invisible foreground window. */
+void win_overlay_release(win_display_slot_t *slot) {
+    HWND hwnd = slot->overlay_hwnd;
+    if (!hwnd) return;
+    win_ime_end(slot);
+    slot->dragging = false;
+    slot->overlay_hwnd = NULL;
+    if (hwnd == capture_windows[slot->display_index]) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if (GetCapture() == hwnd) ReleaseCapture();
+        KillTimer(hwnd, 95);
+        ShowWindow(hwnd, SW_HIDE);
+        bool reset = !slot->staged || cloak(hwnd, FALSE);
+        slot->staged = false;
+        if (reset && SetWindowPos(hwnd, NULL, 0, 0, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE)) return;
+    }
+    DestroyWindow(hwnd);
+}
+
 void win_overlay_close(win_context_t *win) {
-    assert(win != NULL);
+    dialog_open = false;
     if (win->picker_popup) DestroyWindow(win->picker_popup);
     win->picker_popup = NULL;
-    for (int32_t i = 0; i < win->display_count; i++) {
-        if (win->slots[i].overlay_hwnd != NULL) {
-            win->slots[i].dragging = false;
-            DestroyWindow(win->slots[i].overlay_hwnd);
-            win->slots[i].overlay_hwnd = NULL;
-        }
-    }
+    for (int32_t i = 0; i < win->display_count; i++)
+        win_overlay_release(&win->slots[i]);
 }
 
 /* Return opaque handle identifying a retained layer. */
@@ -776,6 +1023,21 @@ void win_layer_upload_dirty(void *ctx,
     win_layer_t *layer = &win->slots[d].layers[k];
     snip_rect_t full = { 0, 0, full_width, full_height };
     if (layer->is_solid) layer->dirty = true;
+    if (win_borrowed_layer(win, k)) {
+        /* Only the canvas has subrect uploads. The bars and magnifier
+         * replace their image in full, without a second allocation. */
+        win_display_slot_t *slot = &win->slots[d];
+        assert(stride_pixels == full_width);
+        if (stride_pixels != full_width) return;
+        if (k != SNIP_LAYER_CANVAS || layer->width != full_width || layer->height != full_height ||
+            slot->patch_count == ARRAYSIZE(slot->patches)) layer->dirty = true;
+        layer->pixels = (uint32_t *)pixels_bgra;
+        layer->width = full_width;
+        layer->height = full_height;
+        layer->is_solid = false;
+        if (!layer->dirty) slot->patches[slot->patch_count++] = intersect_rect(dirty_rect, full);
+        return;
+    }
     if (layer->width != full_width || layer->height != full_height || layer->pixels == NULL) {
         if ((size_t)full_height > SIZE_MAX / sizeof(uint32_t) / (size_t)full_width) return;
         size_t needed = (size_t)full_width * (size_t)full_height;
@@ -833,12 +1095,33 @@ void win_layer_commit(void *ctx) {
     for (int32_t i = 0; i < win->display_count; i++) {
         win_display_slot_t *slot = &win->slots[i];
         if (PtInRect(&slot->monitor_rect, pt)) focus = slot->overlay_hwnd;
-        ShowWindow(slot->overlay_hwnd, SW_SHOWNOACTIVATE);
-        UpdateWindow(slot->overlay_hwnd);
+        HWND hwnd = slot->overlay_hwnd;
+        if (slot->staged) {
+            HDC dc = GetDC(hwnd);
+            snip_rect_t full = {0, 0, slot->pixel_width, slot->pixel_height};
+            bool ok = dc && present_rect(slot, dc, full) && GdiFlush();
+            if (dc) ReleaseDC(hwnd, dc);
+            if (ok) ValidateRect(hwnd, NULL);
+            else RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
+            if (!cloak(hwnd, FALSE)) {
+                snip_core_cancel_capture();
+                return;
+            }
+            slot->staged = false;
+        } else {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            UpdateWindow(hwnd);
+        }
     }
+    if (win->first.ready) win->first.painted = win_now_ms(ctx);
     SetForegroundWindow(focus);
     SetFocus(focus);
     ScreenToClient(focus, &pt);
     SendMessageW(focus, WM_SETCURSOR, (WPARAM)focus, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
-    PostMessageW(focus, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
+    if (snip_core_picker_mode()) PostMessageW(focus, WM_MOUSEMOVE, 0, MAKELPARAM(pt.x, pt.y));
+    if (win->first.ready) {
+        win->first.focused = win_now_ms(ctx);
+        win->last = win->first;
+        win->first.ready = 0;
+    }
 }

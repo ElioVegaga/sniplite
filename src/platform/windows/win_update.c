@@ -4,7 +4,7 @@
  * Portable copies replace their executable. Installed copies update as a unit.
  */
 
-#include "win_platform.h"
+#include "win_cli.h"
 #include <bcrypt.h>
 #include <winhttp.h>
 #include <stdlib.h>
@@ -39,14 +39,17 @@ static bool write_image(const wchar_t *path, const BYTE *image, DWORD size) {
 
 /* Setup waits for our PID. A portable replacement resumes only after
  * shutdown has released the single-instance mutex. */
-static bool launch(const wchar_t *exe, wchar_t *cmd, const wchar_t *dir) {
+static bool launch(const wchar_t *exe, wchar_t *cmd, const wchar_t *dir, bool wait) {
     STARTUPINFOW si = { .cb = sizeof(si) };
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, cmd ? 0 : CREATE_SUSPENDED, NULL, dir, &si, &pi)) return false;
-    CloseHandle(pi.hProcess);
     if (cmd) CloseHandle(pi.hThread);
     else restart_thread = pi.hThread;
-    return true;
+    DWORD code;
+    bool ok = !wait || (WaitForSingleObject(pi.hProcess, 120000) == WAIT_OBJECT_0 &&
+                       GetExitCodeProcess(pi.hProcess, &code) && !code);
+    CloseHandle(pi.hProcess);
+    return ok;
 }
 
 #define REG_CAP (MAX_PATH + 64)
@@ -135,7 +138,7 @@ static bool get(HINTERNET session, const wchar_t *host, const wchar_t *path,
                 wchar_t url[256];
                 n = sizeof(url);
                 ok = WinHttpQueryHeaders(r, WINHTTP_QUERY_LOCATION, NULL, url, &n, NULL) &&
-                     WideCharToMultiByte(CP_UTF8, 0, url, -1, location, 256, NULL, NULL) > 0;
+                     win_utf8(url, location, 256) > 0;
             } else if (!location && status == 200) {
                 DWORD total = 0, got = 0;
                 BYTE extra;
@@ -173,7 +176,7 @@ static DWORD download(HINTERNET session, update_job_t *j) {
     int setup = installed(dir);
     if (setup < 0) return SNIP_UPDATE_INSTALL_ERROR;
     if (setup) asset = INSTALLER;
-    if (!MultiByteToWideChar(CP_UTF8, 0, j->tag, -1, tag, 24)) return SNIP_UPDATE_INVALID;
+    if (!win_wide(j->tag, tag, 24)) return SNIP_UPDATE_INVALID;
     wsprintfW(path, L"/repos" REPO L"/releases/tags/%s", tag);
     DWORD n = 0;
     BYTE expected[32], actual[32];
@@ -195,8 +198,7 @@ static DWORD download(HINTERNET session, update_job_t *j) {
     return 0;
 }
 
-static DWORD WINAPI worker(void *arg) {
-    update_job_t *j = arg;
+static void transfer(update_job_t *j) {
     HINTERNET session = WinHttpOpen(L"sniplite", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
     j->error = SNIP_UPDATE_NETWORK;
     if (session) {
@@ -205,6 +207,11 @@ static DWORD WINAPI worker(void *arg) {
         else if (get(session, L"github.com", REPO L"/releases/latest", NULL, 0, NULL, j->location)) j->error = 0;
         WinHttpCloseHandle(session);
     }
+}
+
+static DWORD WINAPI worker(void *arg) {
+    update_job_t *j = arg;
+    transfer(j);
     HWND owner = j->owner;
     InterlockedExchange(&j->complete, 1);
     PostMessageW(owner, WM_UPDATE_READY, 0, 0);
@@ -221,7 +228,7 @@ static bool replace_image(const BYTE *image, DWORD size) {
     if (!write_image(tmp, image, size)) return false;
     if (MoveFileW(app, backup)) {
         if (MoveFileW(tmp, app)) {
-            if (launch(app, NULL, NULL)) return true;
+            if (launch(app, NULL, NULL, false)) return true;
             MoveFileExW(backup, app, MOVEFILE_REPLACE_EXISTING);
         } else {
             /* A concurrent writer may have claimed the name. Keep both files. */
@@ -233,18 +240,51 @@ static bool replace_image(const BYTE *image, DWORD size) {
 }
 
 static bool busy(win_context_t *win) {
-    return win->pin_count || win->ocr_downloading || win->ocr_job || snip_core_is_capturing() || win_record_state() || win_long_active();
+    return win->pin_count || win_ocr_visible() || win->ocr_downloading || win->ocr_job || snip_core_is_capturing() || win_record_state() || win_long_active();
 }
 
-static bool install_update(void) {
+static bool install_update(bool wait) {
     wchar_t dir[MAX_PATH];
     if (installed(dir) != (job.guard != NULL)) return false;
     if (job.guard) {
         wchar_t cmd[MAX_PATH * 2 + 48];
-        wsprintfW(cmd, L"\"%s\" /update \"/D=%s\" /parent=%u", job.setup, dir, GetCurrentProcessId());
-        return launch(job.setup, cmd, dir);
+        // The console waits for setup. Only the GUI asks setup to wait for
+        // its parent process, which releases the mutex as it shuts down.
+        int n = wsprintfW(cmd, L"\"%s\" /update \"/D=%s\"", job.setup, dir);
+        if (!wait) wsprintfW(cmd+n, L" /parent=%u", GetCurrentProcessId());
+        return launch(job.setup, cmd, dir, wait);
     }
     return replace_image(job.image, job.size);
+}
+
+static void cleanup(void) {
+    if (job.guard) {
+        CloseHandle(job.guard);
+        job.guard = NULL;
+        if (job.error || !job.owner) DeleteFileW(job.setup);
+    }
+    free(job.image);
+    job.image = NULL;
+}
+
+/* The 1.x console never starts a daemon for update and only installs
+ * registered copies. Setup checks busy editors before touching files. */
+DWORD win_update_cli(bool install, char tag[24], bool *done) {
+    wchar_t dir[MAX_PATH];
+    int setup = installed(dir);
+    if (!setup) return 0;
+    if (setup < 0) return SNIP_UPDATE_INSTALL_ERROR;
+    transfer(&job);
+    if (job.error) return job.error;
+    DWORD state = snip_update_check(job.location, tag);
+    if (install && state == SNIP_UPDATE_AVAILABLE) {
+        memcpy(job.tag, tag, sizeof(job.tag));
+        transfer(&job);
+        if (!job.error && job.guard) *done = install_update(true);
+        cleanup();
+        if (!*done) return SNIP_UPDATE_INSTALL_ERROR;
+    }
+    return state;
 }
 
 void win_update_start(win_context_t *win, bool install) {
@@ -264,16 +304,10 @@ void win_update_finish(win_context_t *win) {
     if (!InterlockedExchange(&job.complete, 0)) return;
     if (!job.error && *job.tag) {
         if (busy(win)) job.error = SNIP_UPDATE_BUSY;
-        else if (!install_update()) job.error = SNIP_UPDATE_INSTALL_ERROR;
+        else if (!install_update(false)) job.error = SNIP_UPDATE_INSTALL_ERROR;
         else PostQuitMessage(0);
     }
-    if (job.guard) {
-        CloseHandle(job.guard);
-        job.guard = NULL;
-        if (job.error) DeleteFileW(job.setup);
-    }
-    free(job.image);
-    job.image = NULL;
+    cleanup();
     snip_update_end(job.error, job.error || *job.tag ? NULL : job.location);
     if (win->prefs_hwnd) InvalidateRect(win->prefs_hwnd, NULL, FALSE);
 }

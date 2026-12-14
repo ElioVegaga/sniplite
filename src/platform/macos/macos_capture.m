@@ -254,15 +254,94 @@ void macos_picker_copied(void) {
     }];
 }
 
-/* Capture every active display and open per-display borderless overlays. */
+/* Match the shared edge or aligned ends. With an offset on both ends,
+ * keep the middle of the shared segment aligned in native pixels. */
+static int attach_axis(int a, int b, int x, int y, int lo, int hi, int size) {
+    if (x == b) return hi;
+    if (y == a) return lo - size;
+    if (x == a) return lo;
+    if (y == b) return hi - size;
+    double mid = (MAX(a, x) + MIN(b, y)) * 0.5;
+    return lo + (int)llround((mid - a) * (hi - lo) / (b - a) - (mid - x) * size / (y - x));
+}
+
+/* The first NSScreen owns the desktop origin. Scaling each global origin
+ * independently would place a 1x screen halfway inside its 2x neighbour.
+ * Attach the longest shared edge first, without resampling either image. */
+int macos_desktop_layout(NSArray<NSScreen *> *screens, snip_rect_t *pixels) {
+    int n = MIN(screens.count, SNIP_MAX_DISPLAYS);
+    snip_rect_t points[SNIP_MAX_DISPLAYS];
+    CGFloat top = 0;
+    for (int i = 0; i < n; ++i) {
+        NSScreen *screen = screens[i];
+        NSRect frame = screen.frame;
+        if (NSWidth(frame) < 1 || NSHeight(frame) < 1) return 0;
+        CGFloat scale = fmax(1, screen.backingScaleFactor);
+        pixels[i] = (snip_rect_t){0, 0, llround(NSWidth(frame) * scale), llround(NSHeight(frame) * scale)};
+        if (n == 1) return n;
+        if (!i) top = NSMaxY(frame);
+        points[i] = (snip_rect_t){llround(NSMinX(frame)), llround(top - NSMaxY(frame)),
+                                  llround(NSMaxX(frame)), llround(top - NSMinY(frame))};
+    }
+    bool placed[SNIP_MAX_DISPLAYS] = {true};
+    for (int step = 1; step < n; ++step) {
+        int from = 0, next = 0, best = INT32_MIN;
+        for (int i = 0; i < n; ++i) if (placed[i]) {
+            snip_rect_t a = points[i];
+            for (int j = 1; j < n; ++j) if (!placed[j]) {
+                snip_rect_t b = points[j];
+                int dx = MIN(a.right, b.right) - MAX(a.left, b.left);
+                int dy = MIN(a.bottom, b.bottom) - MAX(a.top, b.top);
+                int edge = !dx ? dy : !dy ? dx : MIN(dx, dy);
+                if (edge > best) { best = edge; from = i; next = j; }
+            }
+        }
+        snip_rect_t a = points[from], b = points[next], p = pixels[from];
+        int w = pixels[next].right, h = pixels[next].bottom;
+        int x = attach_axis(a.left, a.right, b.left, b.right, p.left, p.right, w);
+        int y = attach_axis(a.top, a.bottom, b.top, b.bottom, p.top, p.bottom, h);
+        pixels[next] = (snip_rect_t){x, y, x + w, y + h};
+        placed[next] = true;
+    }
+    /* A mixed-scale grid can have incompatible edge lengths. Resolve
+     * collisions in point order, then translate back to the primary. */
+    bool moved;
+    do {
+        moved = false;
+        for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
+            snip_rect_t a = pixels[i], *b = &pixels[j];
+            if (i == j || b->left >= a.right || b->top >= a.bottom ||
+                b->right <= a.left || b->bottom <= a.top) continue;
+            if (points[i].right <= points[j].left) {
+                b->right += a.right - b->left;
+                b->left = a.right;
+            } else if (points[i].bottom <= points[j].top) {
+                b->bottom += a.bottom - b->top;
+                b->top = a.bottom;
+            } else continue;
+            moved = true;
+        }
+    } while (moved);
+    for (int i = n - 1; i >= 0; --i) {
+        pixels[i].right -= pixels[0].left;
+        pixels[i].bottom -= pixels[0].top;
+        pixels[i].left -= pixels[0].left;
+        pixels[i].top -= pixels[0].top;
+    }
+    return n;
+}
+
+/* Capture every active display and open overlays only for interactive sessions. */
 bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
     assert(ctx != NULL);
     assert(out_displays != NULL);
     macos_context_t *mac = (macos_context_t *)ctx;
 
     if (mac->capture_pending || mac->display_count > 0) return false;
+    bool direct = snip_core_direct_capture();
+    double start = direct ? 0 : CACurrentMediaTime();
     if (!macos_has_screen_permission(mac)) {
-        macos_settings_show_page(mac, 7);
+        if (!direct) macos_settings_show_page(mac, 7);
         return false;
     }
 
@@ -284,19 +363,21 @@ bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
     if (@available(macOS 15.2, *)) filtered = hdr;
     SCShareableContent *sc_content = filtered || picker_mode == 2 ? fetch_shareable_content() : nil;
     PendingShot shots[SNIP_MAX_DISPLAYS] = {0};
-    int n = MIN(screens.count, SNIP_MAX_DISPLAYS);
+    snip_rect_t layout[SNIP_MAX_DISPLAYS];
+    int n = macos_desktop_layout(screens, layout);
     for (int i = 0; i < n; i++) {
         NSScreen *screen = screens[i];
         PendingShot *shot = &shots[i];
         shot->display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
         shot->scale = fmax(screen.backingScaleFactor, 1.0);
-        shot->width = (int)llround(NSWidth(screen.frame) * shot->scale);
-        shot->height = (int)llround(NSHeight(screen.frame) * shot->scale);
+        shot->width = layout[i].right - layout[i].left;
+        shot->height = layout[i].bottom - layout[i].top;
         SCDisplay *target = filtered ? match_display(sc_content, shot->display) : nil;
         shot->read = request_shot(shot, target, hdr);
     }
 
     int32_t count = 0;
+    bool missing = false;
     for (int i = 0; i < n; i++) {
         PendingShot *shot = &shots[i];
         CGDirectDisplayID disp_id = shot->display;
@@ -315,12 +396,16 @@ bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
                 if (retry) img = retry();
             }
         }
-        if (!img) continue;
+        if (!img) {
+            if (snip_core_capture_requires(layout[i])) missing = true;
+            continue;
+        }
 
         macos_display_slot_t *slot = &mac->slots[count];
         *slot = (macos_display_slot_t){0};
         slot->screen = screens[i];
         slot->cg_display_id = disp_id;
+        slot->origin = (snip_point_t){layout[i].left, layout[i].top};
         slot->captured_image = img;
         slot->pixel_width = shot->width;
         slot->pixel_height = shot->height;
@@ -329,11 +414,7 @@ bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
         snip_display_t *out = &out_displays->displays[count];
         memset(out, 0, sizeof(*out));
         out->display_id = (int32_t)disp_id;
-        CGRect bounds = CGDisplayBounds(disp_id);
-        out->bounds.left = (int32_t)llround(bounds.origin.x * scale);
-        out->bounds.top = (int32_t)llround(bounds.origin.y * scale);
-        out->bounds.right = out->bounds.left + slot->pixel_width;
-        out->bounds.bottom = out->bounds.top + slot->pixel_height;
+        out->bounds = layout[i];
         out->scale_factor = slot->scale_factor;
         out->pixel_width = slot->pixel_width;
         out->pixel_height = slot->pixel_height;
@@ -359,11 +440,15 @@ bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
 
     mac->capture_pending = false;
     if (count == 0) {
-        macos_settings_show_page(mac, 7);
+        if (!direct) macos_settings_show_page(mac, 7);
         return false;
     }
 
     mac->display_count = count;
+    if (missing) {
+        macos_capture_end(mac);
+        return false;
+    }
     /* Waiting for the screenshot may have processed a display change. */
     for (int i = 0; i < count; i++) {
         macos_display_slot_t *slot = &mac->slots[i];
@@ -377,6 +462,7 @@ bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
         slot->screen = current;
     }
     out_displays->count = count;
+    if (direct) return true;
     if (picker_mode == 2) {
         picker.display = -1;
         picker_timer = [NSTimer scheduledTimerWithTimeInterval:0.10 repeats:YES block:^(NSTimer *timer) {
@@ -384,6 +470,7 @@ bool macos_capture_begin(void *ctx, snip_display_list_t *out_displays) {
             snip_core_tick(CACurrentMediaTime() * 1000);
         }];
     }
+    mac->first = (macos_timing_t){.start = start, .grab = CACurrentMediaTime()};
     if (macos_overlay_open(mac)) return true;
     macos_capture_end(mac);
     return false;
@@ -439,6 +526,8 @@ bool macos_capture_map_cpu(void *ctx, int32_t display_index, snip_display_t *dis
 void macos_capture_end(void *ctx) {
     assert(ctx != NULL);
     macos_context_t *mac = (macos_context_t *)ctx;
+    mac->first.start = 0;
+    mac->editor_toggle = (snip_hotkey_t){0};
     __atomic_add_fetch(&mac->snap_generation, 1, __ATOMIC_RELEASE);
     mac->snap_window = kCGNullWindowID;
     mac->snap_display = -1;

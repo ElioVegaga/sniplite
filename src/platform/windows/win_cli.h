@@ -7,11 +7,13 @@
 #pragma once
 #include "win_platform.h"
 
-#define WM_CLI_RESULT (WM_APP + 72)
-int win_cli_parse(void);
-int win_cli_forward(HWND daemon);
-int win_cli_start(win_context_t *win);
+#define TIMER_LAUNCH 1753
+bool win_cli_server(win_context_t *win, const char *arg);
+HWND win_cli_find(bool wait);
+int win_cli_run(void);
+DWORD win_update_cli(bool install, char tag[24], bool *done);
 bool win_cli_finished(win_context_t *win);
-int win_cli_exit_code(void);
-LRESULT win_cli_receive(win_context_t *win, const COPYDATASTRUCT *data);
-LRESULT win_cli_result(DWORD pid);
+void win_cli_capture_mode(bool fast);
+const char *win_capture_backend(void);
+unsigned win_cli_hotkeys(bool apply, bool *released);
+LRESULT win_cli_receive(win_context_t *win, HWND caller, const COPYDATASTRUCT *data);

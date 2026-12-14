@@ -100,8 +100,8 @@ static inline RECT rec_format_region(RECT selected, int format)
 }
 
 typedef struct {
-    WCHAR path[2 * MAX_PATH + 48]; /* final location, including a retained temporary file */
     int requested_audio, active_audio, lost_audio;
+    bool tag_hd_mp4;
 } RecOutput;
 
 typedef struct {
@@ -113,8 +113,11 @@ typedef struct {
     bool click_fx;
     volatile LONG *cursor; /* live toggle */
     volatile LONG *mute;   /* live toggle */
+    volatile LONG64 *origin; /* signed screen x/y, read together between frames */
 } RecParams;
 
+void rec_tag_mp4(const WCHAR *path);
+/* S_FALSE means the user stopped before any frame was written. */
 HRESULT rec_session_run(const RecParams *p, HANDLE stop, HANDLE pause, HANDLE changed, int max_ms,
                         HWND notify_wnd, RecOutput *output,
                         unsigned *out_written, HRESULT *out_close_hr);

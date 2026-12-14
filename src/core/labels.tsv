@@ -25,7 +25,6 @@ pref_hotkey_ocr	Capture and recognize text (F4)	截图并识别文字 (F4)	截�
 pref_picker_hex	Copy HEX format by default (uncheck for RGB; press Tab to switch)	取色默认复制 HEX 格式（取消则为 RGB，截图时按 Tab 切换）	取色預設複製 HEX 格式（取消則為 RGB，截圖時按 Tab 切換）	既定で HEX をコピー (Tab で RGB)	기본 HEX 복사 (Tab으로 RGB)	Copier en HEX (Tab pour RGB)	HEX kopieren (Tab für RGB)	Copiar HEX (Tab para RGB)
 pref_record_hint	Screen recording	录屏	錄影	画面録画	화면 녹화	Enregistrement d'écran	Bildschirmaufnahme	Grabar pantalla
 pref_update_check	Check for updates on GitHub Releases	检查 GitHub 新版本更新	檢查 GitHub 新版本更新	GitHub で更新を確認	GitHub에서 업데이트 확인	Vérifier sur GitHub	Auf GitHub prüfen	Buscar en GitHub
-pref_about_summary	sniplite	sniplite	sniplite	sniplite	sniplite	sniplite	sniplite	sniplite
 pref_image_format	Output format	输出格式	輸出格式	出力形式	출력 형식	Format de sortie	Ausgabeformat	Formato de salida
 pref_auto_update	Check for updates automatically	自动检查更新	自動檢查更新	自動で更新を確認	업데이트 자동 확인	Recherche automatique	Automatisch nach Updates suchen	Buscar automáticamente
 system	System	跟随系统	跟隨系統	システムに従う	시스템 설정	Système	System	Sistema
@@ -112,6 +111,10 @@ highlighter_opacity	Highlighter opacity	记号笔不透明度	螢光筆不透明
 random_mosaic	Random mosaic	随机马赛克	隨機馬賽克	ランダムモザイク	무작위 모자이크	Mosaïque aléatoire	Zufallsmosaik	Mosaico aleatorio
 bold	Bold	粗体	粗體	太字	굵게	Gras	Fett	Negrita
 italic	Italic	斜体	斜體	斜体	기울임꼴	Italique	Kursiv	Cursiva
+text_background	Text background	文字底色	文字底色	文字の背景	글자 배경	Fond du texte	Texthintergrund	Fondo del texto
+caption_tail	Point to number	指向序号	指向序號	番号を指す	번호 가리키기	Pointer vers le numéro	Auf die Nummer zeigen	Apuntar al número
+caption_frame	Note frame	注释边框	註解外框	注釈の枠	주석 테두리	Cadre de la note	Notizrahmen	Marco de la nota
+select_font	Choose font	选择字体	選擇字型	フォントを選択	글꼴 선택	Choisir la police	Schriftart wählen	Elegir fuente
 text_outline	Text outline (right-click for color)	文字描边（右键改色）	文字描邊（右鍵改色）	文字の縁取り（右クリックで色を変更）	글자 윤곽선(오른쪽 클릭으로 색 변경)	Contour du texte (clic droit pour la couleur)	Textumriss (Rechtsklick für Farbe)	Contorno del texto (clic derecho para cambiar el color)
 text_shadow	Text shadow	文字阴影	文字陰影	文字の影	텍스트 그림자	Ombre du texte	Textschatten	Sombra de texto
 bring_to_front	Bring to front	置于顶层	移到最上層	最前面へ移動	맨 앞으로 가져오기	Mettre au premier plan	In den Vordergrund	Traer al frente
@@ -150,12 +153,12 @@ launch_to_capture_login_starts	Launch to capture. Login starts the app in the ba
 configuration	Settings file	配置文件存储位置	設定檔位置	設定ファイルの場所	설정 파일 위치	Fichier de réglages	Einstellungsdatei	Archivo de ajustes
 load_existing_settings_or_copy	Use the folder's existing sniplite.ini, or copy your current settings there.	如果目录中已有 sniplite.ini，将使用该文件。否则会复制当前配置。	若資料夾中已有 sniplite.ini，將使用該檔案。否則會複製目前設定。	フォルダーに sniplite.ini があれば使用し、なければ現在の設定をコピーします。	폴더에 sniplite.ini가 있으면 사용하고, 없으면 현재 설정을 복사합니다.	Utilise le fichier sniplite.ini du dossier ou y copie les réglages actuels.	Vorhandene sniplite.ini verwenden, sonst aktuelle Einstellungen kopieren.	Usa el sniplite.ini de la carpeta o copia allí la configuración actual.
 open_config_folder	Open folder	打开所在文件夹	開啟資料夾	フォルダーを開く	폴더 열기	Ouvrir le dossier	Ordner öffnen	Abrir carpeta
-open_config_file	Open configuration file	打开配置文件	開啟設定檔	設定ファイルを開く	설정 파일 열기	Ouvrir le fichier de configuration	Konfigurationsdatei öffnen	Abrir archivo de configuración
+open_config_file	Open configuration file	打开配置文件	開啟設定檔	設定ファイルを開く	설정 파일 열기	Ouvrir le fichier INI	INI-Datei öffnen	Abrir archivo INI
 also_save_to_file_when	Save a file when copying or pinning	复制或贴图时同时保存	複製或貼圖時同時儲存	コピーやピン留め時にも保存する	복사하거나 고정할 때 파일로도 저장	Enregistrer aussi lors de la copie ou de l'épinglage	Beim Kopieren oder Anheften auch speichern	Guardar también al copiar o fijar
 hdr_output_mode	HDR output mode	HDR 输出模式	HDR輸出模式	HDR 出力モード	HDR 출력 모드	Sortie HDR	HDR-Ausgabemodus	Salida HDR
 file_name	Saving	保存	儲存	保存	저장	Enregistrement	Speichern	Guardado
 file_naming	File name format	文件名格式	檔案名稱格式	ファイル名の形式	파일 이름 형식	Format du nom	Dateinamenformat	Formato del nombre
-prefix_file_name_with	File name prefix	文件名前加上	檔案名稱前加上	ファイル名の先頭	파일 이름 앞에 붙이기	Préfixe du fichier	Dateinamen beginnen mit	Prefijo del archivo
+prefix_file_name_with	File name prefix	文件名前加上	檔案名稱前加上	ファイル名の先頭	파일 이름 앞에 붙이기	Préfixe du fichier	Dateinamenpräfix	Prefijo del archivo
 capture_behavior	Capture	截图	截圖	キャプチャ	캡처	Capture	Aufnahme	Captura
 exit_confirmation	Confirm when leaving capture	退出截图时确认	結束截圖時確認	キャプチャ終了時に確認する	캡처를 종료할 때 확인	Confirmer en quittant la capture	Beenden bestätigen	Confirmar al salir de la captura
 auto_detection	Detect	自动识别	自動辨識	自動検出	자동 감지	Détection	Erkennung	Detección
@@ -246,6 +249,7 @@ sc_toolbar_focus	Move toolbar focus	移动工具栏焦点	移動工具列焦點	
 sc_toolbar_activate	Activate focused button	执行焦点按钮	執行焦點按鈕	フォーカス中のボタンを実行	포커스에 있는 버튼 실행	Activer le bouton ciblé	Fokus aktivieren	Activar botón enfocado
 k_enter_space	Enter or Space	Enter 或空格	Enter 或空白鍵	Enter または Space	Enter 또는 Space	Entrée ou Espace	Eingabe oder Leertaste	Intro o Espacio
 sc_cancel	Cancel	退出	取消	キャンセル	취소	Quitter	Abbrechen	Cancelar
+edit_image	Edit image	编辑图片	編輯圖片	画像を編集	이미지 편집	Modifier l’image	Bild bearbeiten	Editar imagen
 sc_pin_edit	Edit pinned image	编辑贴图	編輯貼圖	ピン留め画像を編集	고정 이미지 편집	Modifier l’image épinglée	Angeheftetes Bild bearbeiten	Editar imagen fijada
 k_space	Space	空格	空白鍵	Space	Space	Espace	Leertaste	Espacio
 sc_zoom	Zoom	放大缩小	縮放	拡大縮小	확대/축소	Zoom	Zoomen	Zoom
@@ -260,3 +264,5 @@ sc_nudge	Move by one pixel	挪一个像素	移動一個像素	1 ピクセル移�
 k_arrows	Arrow keys, W A S D	方向键、W A S D	方向鍵、W A S D	矢印キー、W A S D	방향키, W A S D	Flèches, W A S D	Pfeiltasten, W A S D	Flechas, W A S D
 sc_nudge10	Move by ten pixels	挪十个像素	移動十個像素	10 ピクセル移動	10픽셀 이동	Déplacer de dix pixels	Um 10 Pixel verschieben	Mover diez píxeles
 k_shift_same	The same with Shift	同时按住 Shift	同時按住 Shift	Shift を押しながら	Shift를 누른 채	Les mêmes avec Shift	Dieselben mit Shift	Las mismas con Shift
+number_hint	Number (type a note, double-click to renumber)	序号（直接输入注释，双击改号）	序號（直接輸入註解，按兩下改號）	番号（入力で注釈、ダブルクリックで番号変更）	번호 (입력으로 주석 추가, 두 번 클릭해 번호 변경)	Numéro (saisir une note, double-clic pour renuméroter)	Nummer (Notiz eingeben, Doppelklick zum Ändern der Zahl)	Número (escribe una nota o haz doble clic para renumerar)
+text_hint	Text (Enter for a new line, drag a corner to resize)	文字（Enter 换行，拖动角点缩放）	文字（Enter 換行，拖曳角點縮放）	テキスト（Enter で改行、角をドラッグして拡大縮小）	텍스트 (Enter로 줄 바꿈, 모서리를 끌어 크기 조절)	Texte (Entrée pour une nouvelle ligne, tirer un coin pour redimensionner)	Text (Enter für Zeilenumbruch, an einer Ecke ziehen zum Skalieren)	Texto (Enter para una nueva línea, arrastra una esquina para ajustar el tamaño)

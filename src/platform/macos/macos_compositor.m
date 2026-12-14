@@ -37,8 +37,6 @@ static uint32_t translate_modifiers(NSEventModifierFlags flags) {
     return out;
 }
 
-uint32_t macos_pref_key(unsigned short code);
-
 /* Map macOS virtual keyCode into normalized snip_key_code_t. */
 static snip_key_code_t translate_keycode(unsigned short code) {
     switch (code) {
@@ -158,11 +156,14 @@ NSCursor *macos_cursor(snip_cursor_t kind, float scale, int32_t width) {
 }
 
 /* A first click can arrive on any display before AppKit delivers focus. */
-static BOOL overlay_engaged;
+static BOOL overlay_engaged, overlay_dragging;
+static NSTimeInterval leave_time;
+static NSPoint leave_point;
 
 /* Layer-hosted view forwarding mouse, wheel, keyboard, and IME text events to Zig core. */
 @interface SnipOverlayView : NSView <NSTextInputClient> {
     BOOL _contextClick;
+    BOOL _shiftDown;
     CGFloat _wheel;
     NSRange _markedSelection;
     CATextLayer *_input;
@@ -202,7 +203,7 @@ static BOOL overlay_engaged;
     if (!self.window.visible || macos_dialog_active()) return;
     int32_t width = 0;
     snip_cursor_t kind = snip_core_overlay_cursor(_displayIndex, x, y, &width);
-    [macos_cursor(kind, _scaleFactor, width) set];
+    [macos_cursor(kind == SNIP_CURSOR_HAND ? SNIP_CURSOR_MOVE : kind, _scaleFactor, width) set];
 }
 
 /* AppKit can reset the cursor on entry. A key can change the tool while
@@ -220,14 +221,30 @@ static BOOL overlay_engaged;
 }
 
 - (void)sendPointer:(NSEvent *)event kind:(snip_pointer_kind_t)kind button:(snip_button_t)button {
-    if (macos_dialog_active()) return;
-    if (kind == SNIP_POINTER_DOWN || kind == SNIP_POINTER_DOUBLE_CLICK) overlay_engaged = YES;
+    if (macos_dialog_active() || !self.window.visible) return;
+    BOOL press = kind == SNIP_POINTER_DOWN || kind == SNIP_POINTER_DOUBLE_CLICK;
+    /* A different app or a modal menu can consume mouseUp. Never join
+     * the old stroke to a new press or to ordinary pointer movement. */
+    BOOL hover = kind == SNIP_POINTER_MOVE && button == SNIP_BUTTON_NONE;
+    if (overlay_dragging && (hover || (press && button == SNIP_BUTTON_LEFT))) {
+        if (hover && (NSEvent.pressedMouseButtons & 1)) return;
+        overlay_dragging = NO;
+        snip_core_pointer_capture_lost();
+    }
+    if (button == SNIP_BUTTON_LEFT) {
+        if (!press && !overlay_dragging) return;
+        overlay_dragging = kind != SNIP_POINTER_UP;
+    }
+    if (press) overlay_engaged = YES;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     snip_pointer_event_t ev = {
         .display_index = _displayIndex, .kind = kind, .button = button,
         .x = (int32_t)floor(p.x * _scaleFactor), .y = (int32_t)floor(p.y * _scaleFactor),
         .modifiers = translate_modifiers(event.modifierFlags)
     };
+    /* Control-click opens the context menu on macOS. Command-click
+     * selects across tools, including the second press of a double-click. */
+    if (button == SNIP_BUTTON_LEFT && (ev.modifiers & SNIP_MOD_SUPER)) ev.modifiers |= SNIP_MOD_CTRL;
     if (kind == SNIP_POINTER_WHEEL) {
         CGFloat dy = event.scrollingDeltaY;
         if (event.hasPreciseScrollingDeltas) {
@@ -243,8 +260,9 @@ static BOOL overlay_engaged;
         ev.wheel_delta_y = (float)dy;
     }
     if (_markedString.length && (kind == SNIP_POINTER_DOWN || kind == SNIP_POINTER_DOUBLE_CLICK)) {
+        _markedString = nil;
         [self.inputContext discardMarkedText];
-        [self unmarkText];
+        [self syncTextInput];
     }
     snip_core_on_pointer(&ev);
     if (snip_core_is_capturing()) [self updateCursorX:ev.x y:ev.y];
@@ -259,6 +277,13 @@ static BOOL overlay_engaged;
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    if (leave_time) {
+        NSTimeInterval since = event.timestamp - leave_time;
+        leave_time = 0;
+        NSPoint p = NSEvent.mouseLocation;
+        if (since <= NSEvent.doubleClickInterval && fabs(p.x - leave_point.x) < 4 &&
+            fabs(p.y - leave_point.y) < 4) return;
+    }
     _contextClick = (event.modifierFlags & NSEventModifierFlagControl) != 0;
     if (_contextClick) return;
     snip_pointer_kind_t kind = event.clickCount == 2 ? SNIP_POINTER_DOUBLE_CLICK : SNIP_POINTER_DOWN;
@@ -290,7 +315,10 @@ static BOOL overlay_engaged;
     if ((event.modifierFlags & NSEventModifierFlagCommand) && !_markedString.length) {
         uint32_t key = macos_pref_key(event.keyCode);
         snip_rect_t caret;
-        if ((key == 'A' || key == 'C' || key == 'X' || key == 'V') && snip_core_text_caret(_displayIndex, &caret)) {
+        /* Select All also belongs to the numeric editors, which do not
+         * expose a composition caret. */
+        if (key == 'A' || ((key == 13 || key == 'C' || key == 'X' || key == 'V') &&
+                          snip_core_text_caret(_displayIndex, &caret))) {
             [self keyDown:event];
             return YES;
         }
@@ -302,9 +330,8 @@ static BOOL overlay_engaged;
     if (macos_dialog_active()) return;
     uint32_t mods = translate_modifiers(event.modifierFlags);
     snip_key_code_t code = translate_keycode(event.keyCode);
+    if (event.isARepeat && (code == SNIP_KEY_ESCAPE || code == SNIP_KEY_ENTER)) return;
     uint32_t key = macos_pref_key(event.keyCode);
-    if (event.keyCode == 115) key = 36; // Home
-    if (event.keyCode == 119) key = 35; // End
 
     /* Don't start composition for a tool shortcut or a size field. Once
      * composing, navigation and Enter belong to the input method. */
@@ -314,7 +341,8 @@ static BOOL overlay_engaged;
     if (!_markedString.length && key == 'V' && (mods & (SNIP_MOD_CTRL | SNIP_MOD_SUPER)) && !(mods & SNIP_MOD_ALT) &&
         snip_core_text_caret(_displayIndex, &caret)) {
         NSString *text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
-        if (text.length) [self insertText:text replacementRange:NSMakeRange(NSNotFound, 0)];
+        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (utf8.length) snip_core_paste_text(utf8.bytes, utf8.length);
         return;
     }
     if ((printable || _markedString.length) && snip_core_text_caret(_displayIndex, &caret)) {
@@ -328,14 +356,26 @@ static BOOL overlay_engaged;
 }
 
 - (void)flagsChanged:(NSEvent *)event {
-    if (macos_dialog_active()) return;
-    int mode = snip_core_picker_mode();
-    if ((mode == 1 || mode == 2) && (event.keyCode == 56 || event.keyCode == 60) &&
-        (event.modifierFlags & NSEventModifierFlagShift)) {
-        snip_key_event_t ev = { self.displayIndex, SNIP_KEY_TAB, SNIP_MOD_SHIFT, true, 0x10 };
+    uint32_t mods = translate_modifiers(event.modifierFlags);
+    snip_key_event_t ev = { self.displayIndex, SNIP_KEY_UNKNOWN, mods, false, 0 };
+    switch (event.keyCode) {
+        case 56: case 60: /* Shift. Holding both sides toggles the picker once. */
+            ev.virtual_key = 0x10;
+            ev.is_down = (mods & SNIP_MOD_SHIFT) != 0;
+            if (_shiftDown && ev.is_down) return;
+            _shiftDown = ev.is_down;
+            break;
+        case 58: case 61: /* Option */
+            ev.virtual_key = 0x12;
+            ev.is_down = (mods & SNIP_MOD_ALT) != 0;
+            break;
+        default:
+            [super flagsChanged:event];
+            return;
+    }
+    if (!macos_dialog_active()) {
         snip_core_on_key(&ev);
-    } else {
-        [super flagsChanged:event];
+        [self refreshCursor];
     }
 }
 
@@ -403,8 +443,8 @@ static BOOL overlay_engaged;
 }
 
 - (void)unmarkText {
-    _markedString = nil;
-    [self syncTextInput];
+    /* An input method can finalize the marked string without replacing it. */
+    if (_markedString.length) [self insertText:_markedString replacementRange:NSMakeRange(NSNotFound, 0)];
 }
 
 - (NSRange)selectedRange {
@@ -446,7 +486,9 @@ static BOOL overlay_engaged;
 }
 
 - (void)doCommandBySelector:(SEL)selector {
-    (void)selector;
+    /* A Return interpreted while composing may arrive as a selector. It
+     * accepts the candidate only. Plain Return goes directly to the core. */
+    if (selector == @selector(insertNewline:)) [self unmarkText];
 }
 
 @end
@@ -474,6 +516,12 @@ static unsigned dialog_depth;
 
 bool macos_dialog_active(void) {
     return dialog_depth || NSApp.modalWindow != nil;
+}
+
+void macos_list_fonts(void (*add)(void *, const char *), void *user) {
+    for (NSString *name in NSFontManager.sharedFontManager.availableFontFamilies) {
+        if (![name hasPrefix:@"."] && name.UTF8String) add(user, name.UTF8String);
+    }
 }
 
 static NSWindow *set_dialog_levels(BOOL presenting) {
@@ -519,14 +567,44 @@ NSModalResponse macos_run_dialog(id dialog) {
     return result;
 }
 
-bool macos_confirm_exit(void *ctx) {
+bool macos_confirm_exit(void *ctx, snip_exit_source_t source, bool editing) {
     (void)ctx;
     if (macos_dialog_active()) return false;
     NSAlert *alert = [NSAlert new];
-    alert.messageText = macos_label("Leave this capture?");
+    alert.messageText = macos_label(editing ? "Discard changes and leave the editor?" : "Leave this capture?");
+    [alert addButtonWithTitle:macos_label(editing ? "Keep editing" : "Keep capturing")];
     [alert addButtonWithTitle:macos_label("Leave")];
-    [alert addButtonWithTitle:macos_label("Keep capturing")].keyEquivalent = @"\033";
-    return macos_run_dialog(alert) == NSAlertFirstButtonReturn;
+    if (source != SNIP_EXIT_CLOSE) {
+        alert.showsSuppressionButton = YES;
+        alert.suppressionButton.title = macos_label(source == SNIP_EXIT_RIGHT ?
+            "Confirm exit with a right click" : "Confirm next time I exit with Esc");
+        alert.suppressionButton.state = NSControlStateValueOn;
+    }
+    alert.window.appearance = [NSAppearance appearanceNamed:snip_core_is_dark_theme() ?
+        NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+
+    /* Return and Escape must both preserve the capture. An NSButton can
+     * only have one key equivalent, so handle Escape in this alert alone. */
+    id keys = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+        if (NSApp.modalWindow == alert.window && e.keyCode == 53) {
+            [NSApp stopModalWithCode:NSModalResponseCancel];
+            return nil;
+        }
+        return e;
+    }];
+    NSModalResponse result;
+    @try {
+        result = macos_run_dialog(alert);
+    } @finally {
+        if (keys) [NSEvent removeMonitor:keys];
+    }
+    if (NSApp.currentEvent.type == NSEventTypeLeftMouseUp) {
+        leave_time = NSApp.currentEvent.timestamp;
+        leave_point = NSEvent.mouseLocation;
+    }
+    if (source != SNIP_EXIT_CLOSE && alert.suppressionButton.state == NSControlStateValueOff &&
+        !snip_core_disable_exit_ask(source)) macos_notice(macos_label("Save failed"));
+    return result == NSAlertSecondButtonReturn;
 }
 
 /* Keep the swatch and its buttons in one key window. A second modal alert
@@ -671,9 +749,11 @@ bool macos_overlay_open(macos_context_t *mac) {
         if (i == 0 || NSPointInRect(mouse, frame)) focus = panel;
     }
 
+    if (mac->first.start) mac->first.ready = CACurrentMediaTime();
     [focus makeKeyAndOrderFront:nil];
     [CATransaction commit];
     [NSApp activateIgnoringOtherApps:YES];
+    if (mac->first.start && focus.keyWindow) mac->first.focused = CACurrentMediaTime();
 
     /* macOS can decline activation while another app is receiving input.
      * Never leave a fresh, unfocused overlay covering the desktop. A weak
@@ -703,7 +783,7 @@ bool macos_overlay_open(macos_context_t *mac) {
             __weak NSPanel *owner = focus;
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSPanel *panel = owner;
-                if (!panel.visible || macos_dialog_active()) return;
+                if (!panel.visible || overlay_dragging || macos_dialog_active()) return;
                 snip_core_on_pointer(&ev);
                 [(SnipOverlayView *)panel.contentView refreshCursor];
             });
@@ -716,6 +796,7 @@ bool macos_overlay_open(macos_context_t *mac) {
 /* Close and release all active overlay panels and sublayers. */
 void macos_overlay_close(macos_context_t *mac) {
     assert(mac != NULL);
+    overlay_dragging = NO;
     for (int32_t i = 0; i < mac->display_count; i++) {
         macos_display_slot_t *slot = &mac->slots[i];
         if (slot->overlay_panel != NULL) {
@@ -780,13 +861,60 @@ void macos_layer_upload_dirty(void *ctx,
                               int32_t full_width,
                               int32_t full_height,
                               int32_t stride_pixels) {
-    (void)dirty_rect;
     macos_context_t *mac = (macos_context_t *)ctx;
-    CALayer *layer = resolve_layer(mac, handle, NULL);
-    if (layer == nil || pixels_bgra == NULL || full_width <= 0 || full_height <= 0) {
-        return;
+    int32_t index;
+    CALayer *layer = resolve_layer(mac, handle, &index);
+    if (!layer || !pixels_bgra || full_width <= 0 || full_height <= 0 || stride_pixels < full_width) return;
+    if ((handle & 0xffff) == SNIP_LAYER_CANVAS) {
+        /* A CALayer retains its CGImage beyond this call. Copy just the
+         * affected tiles, keeping contents and frames in one transaction. */
+        macos_display_slot_t *slot = &mac->slots[index];
+        const int side = 256;
+        if ((int64_t)full_width * full_height > 4 * side * side) {
+            int cols = (full_width + side - 1) / side, rows = (full_height + side - 1) / side;
+            CGFloat scale = layer.contentsScale;
+            NSArray<CALayer *> *tiles = layer.sublayers;
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            if (tiles.count != (NSUInteger)(rows * cols) ||
+                lround(layer.bounds.size.width * scale) != full_width ||
+                lround(layer.bounds.size.height * scale) != full_height) {
+                memset(slot->uploaded_tiles, 0, sizeof slot->uploaded_tiles);
+                layer.contents = nil;
+                layer.sublayers = nil;
+                for (int y = 0; y < full_height; y += side) {
+                    for (int x = 0; x < full_width; x += side) {
+                        CALayer *tile = [CALayer layer];
+                        tile.actions = layer.actions;
+                        tile.contentsScale = scale;
+                        tile.frame = CGRectMake(x / scale, y / scale, MIN(side, full_width - x) / scale,
+                                                 MIN(side, full_height - y) / scale);
+                        [layer addSublayer:tile];
+                    }
+                }
+                tiles = layer.sublayers;
+                dirty_rect = (snip_rect_t){0, 0, full_width, full_height};
+            }
+            for (int r = MAX(0, dirty_rect.top) / side; r < rows && r * side < dirty_rect.bottom; ++r) {
+                for (int c = MAX(0, dirty_rect.left) / side; c < cols && c * side < dirty_rect.right; ++c) {
+                    unsigned tile = (unsigned)(r * cols + c);
+                    uint64_t bit = UINT64_C(1) << (tile % 64);
+                    bool tracked = tile / 64 < sizeof slot->uploaded_tiles / sizeof(uint64_t);
+                    if (tracked && (slot->uploaded_tiles[tile / 64] & bit)) continue;
+                    int x = c * side, y = r * side;
+                    CGImageRef img = macos_create_cgimage_from_bgra(pixels_bgra + (size_t)y * stride_pixels + x,
+                        MIN(side, full_width - x), MIN(side, full_height - y), stride_pixels);
+                    if (!img) continue;
+                    tiles[tile].contents = (__bridge id)img;
+                    if (tracked) slot->uploaded_tiles[tile / 64] |= bit;
+                    CGImageRelease(img);
+                }
+            }
+            [CATransaction commit];
+            return;
+        }
+        if (layer.sublayers.count) layer.sublayers = nil;
     }
-
     CGImageRef img = macos_create_cgimage_from_bgra(pixels_bgra, full_width, full_height, stride_pixels);
     if (img == NULL) {
         return;
@@ -875,9 +1003,17 @@ static void sync_rotation(macos_display_slot_t *slot, int32_t index) {
 void macos_layer_commit(void *ctx) {
     macos_context_t *mac = ctx;
     for (int32_t i = 0; i < mac->display_count; ++i) {
+        memset(mac->slots[i].uploaded_tiles, 0, sizeof mac->slots[i].uploaded_tiles);
         sync_rotation(&mac->slots[i], i);
         NSPanel *panel = (__bridge NSPanel *)mac->slots[i].overlay_panel;
         [(SnipOverlayView *)panel.contentView syncTextInput];
     }
     [CATransaction flush];
+    /* AppKit activates the overlay before the first shared layer commit.
+     * Report CPU submission time only, never infer focus after a refusal. */
+    if (mac->first.start) {
+        if (mac->first.focused) mac->first.painted = CACurrentMediaTime();
+        mac->last = mac->first;
+        mac->first.start = 0;
+    }
 }

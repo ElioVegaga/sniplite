@@ -74,6 +74,10 @@ pub fn build(b: *std.Build) void {
         .linkage = .static,
         .root_module = core_mod,
     });
+    if (compact_windows(app_target, optimize)) {
+        core_lib.lto = .full;
+        core_mod.omit_frame_pointer = true;
+    }
     core_lib.link_function_sections = is_release;
     core_lib.link_data_sections = is_release;
     b.step("core", "Build the shared core library").dependOn(&b.addInstallArtifact(core_lib, .{}).step);
@@ -83,8 +87,8 @@ pub fn build(b: *std.Build) void {
     const prefix = b.graph.path(.install_prefix, "");
     // Windows includes the 1.x PP-OCRv6 pipeline. The models and
     // inference runtime remain external on both platforms.
-    const max_kib: usize = if (os_tag == .windows) 544 else 528;
-    const limit = b.fmt("{d}", .{max_kib * 1024});
+    const max_bytes: usize = if (os_tag == .windows) 500 * 1024 - 1 else 560 * 1024;
+    const limit = b.fmt("{d}", .{max_bytes});
     if (os_tag == .macos) {
         // Apple's linker coalesces Objective-C metadata and compact unwind
         // entries. Keep the same Zig core and build graph for both platforms.
@@ -124,7 +128,9 @@ pub fn build(b: *std.Build) void {
         package.dependOn(&bundle.step);
     } else if (os_tag == .windows) {
         const packager = host_tool(b, "package", "scripts/windows/package.zig");
+        const ids = generate.addOutputFileArg2("win_labels.h", .{});
         const plain = windows_app(b, app_target, optimize, core_lib);
+        plain.root_module.addIncludePath(ids.dirname());
         b.installArtifact(plain);
 
         const dist = windows_step(b, packager, "package");
@@ -144,6 +150,11 @@ fn windows_step(b: *std.Build, packager: *std.Build.Step.Compile, stage: []const
     run.addDirectoryArg(b.graph.path(.install_prefix, ""));
     run.addArg(b.graph.zig_exe);
     return run;
+}
+
+fn compact_windows(target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) bool {
+    const t = target.result;
+    return optimize == .small and t.os.tag == .windows and t.cpu.arch == .x86_64 and t.abi == .gnu;
 }
 
 fn windows_app(
@@ -168,6 +179,17 @@ fn windows_app(
     app.root_module.linkLibrary(core_lib);
     if (is_release) app.link_gc_sections = true;
 
+    const small = compact_windows(app_target, optimize);
+    if (small) {
+        // Zig's COFF runtime groups unrelated float conversions and transcendental
+        // functions into one object. Only three helpers are missing from UCRT.
+        app.bundle_compiler_rt = false;
+        app_mod.addAssemblyFile(b.path("src/platform/windows/win_probe.S"));
+        app_mod.addCSourceFile(.{
+            .file = b.path("src/platform/windows/win_rt.c"),
+            .flags = &.{ "-Oz", "-fno-builtin-sinf", "-fno-builtin-cosf" },
+        });
+    }
     const win_flags = [_][]const u8{
         "-std=c11",
         "-Oz",
@@ -185,6 +207,7 @@ fn windows_app(
             "src/platform/windows/win_update.c",
             "src/platform/windows/win_cli.c",
             "src/platform/windows/win_capture.c",
+            "src/platform/windows/win_bitmap.c",
             "src/platform/windows/win_compositor.c",
             "src/platform/windows/win_text.c",
             "src/platform/windows/win_io.c",
@@ -196,7 +219,7 @@ fn windows_app(
             "src/platform/windows/win_offline.c",
             "src/platform/windows/ocr/module.c",
         },
-        .flags = &win_flags,
+        .flags = if (small) &(win_flags ++ [_][]const u8{ "-flto", "-fomit-frame-pointer" }) else &win_flags,
     });
     app_mod.addWin32ResourceFile(.{
         .file = b.path("src/platform/windows/sniplite.rc"),

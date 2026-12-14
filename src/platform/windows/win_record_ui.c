@@ -2,27 +2,33 @@
  * win_record_ui.c
  *
  * The UI thread owns the editable frame, countdown and toolbar. The worker
- * gets an immutable region and private output path until the encoder drains.
+ * keeps a fixed frame size and reads the new origin between frames.
  */
 
 #include "win_media.h"
+#include "win_labels.h"
 #include <windowsx.h>
 
 enum { EDGE_L = 1, EDGE_T = 2, EDGE_R = 4, EDGE_B = 8, MOVE_FRAME = 15 };
-enum { TIMER_RECORD = 2 };
+enum { TIMER_RECORD = 2, TIMER_PAN = 4 };
 
 typedef struct {
-    HWND guide_hwnd, bar_hwnd, popup;
+    HWND guide_hwnd, bar_hwnd, popup, pan;
+    LONG64 origin;
     HANDLE stop, pause, changed, worker;
     RecParams params;
+    RecOutput output;
+    WCHAR destination[MAX_PATH];
     snip_record_bar_t bar;
-    RECT monitor, work, selection, drag_rect;
+    win_bar_drag_t drag;
+    RECT monitor, work, selection, region, drag_rect;
     POINT drag_point;
     float scale;
     LONG cursor, mute;
     int edges, frame_t, fps_video, fps_gif, saved_cd, remaining;
     ULONGLONG start, paused_at, delay;
-    bool discard, started, dialog, border, format_changed;
+    bool discard, started, dialog, border, format_changed, panning;
+    UINT shortcuts;
     HRESULT result;
     HFONT font;
     win_label_t text;
@@ -38,17 +44,40 @@ static int bar_height(void) { return px(30) + 2 * px(4) + (g_rec.bar.missing_aud
 static bool ready(void) { return !g_rec.bar.live && !g_rec.delay; }
 static void rec_action(int id);
 
+/* A nested screenshot owns Enter and Esc until its last editor closes.
+ * Restore the bindings for the current stage, even if recording started
+ * or finished while the screenshot was active. */
+void win_record_shortcuts(bool enable) {
+    HWND bar = g_rec.bar_hwnd;
+    if (!bar) return;
+    enable = enable && !snip_core_is_capturing() && !win_long_active();
+    if (!!g_rec.shortcuts == enable) return;
+    if (!enable) {
+        UnregisterHotKey(bar, SNIP_REC_START);
+        UnregisterHotKey(bar, SNIP_REC_CANCEL);
+        UnregisterHotKey(bar, SNIP_REC_PAUSE);
+        g_rec.shortcuts = 0;
+    } else if (g_rec.bar.live) {
+        if (RegisterHotKey(bar, SNIP_REC_PAUSE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'P'))
+            g_rec.shortcuts = 1u << SNIP_REC_PAUSE;
+    } else {
+        if (RegisterHotKey(bar, SNIP_REC_START, MOD_NOREPEAT, VK_RETURN))
+            g_rec.shortcuts |= 1u << SNIP_REC_START;
+        if (RegisterHotKey(bar, SNIP_REC_CANCEL, MOD_NOREPEAT, VK_ESCAPE))
+            g_rec.shortcuts |= 1u << SNIP_REC_CANCEL;
+    }
+}
+
 static void win_rec_cleanup(void) {
     if (g_rec.worker) CloseHandle(g_rec.worker);
     if (g_rec.stop) CloseHandle(g_rec.stop);
     if (g_rec.pause) CloseHandle(g_rec.pause);
     if (g_rec.changed) CloseHandle(g_rec.changed);
+    if (g_rec.pan) DestroyWindow(g_rec.pan);
     if (g_rec.popup) DestroyWindow(g_rec.popup);
     if (g_rec.guide_hwnd) DestroyWindow(g_rec.guide_hwnd);
     if (g_rec.bar_hwnd) {
-        UnregisterHotKey(g_rec.bar_hwnd, SNIP_REC_START);
-        UnregisterHotKey(g_rec.bar_hwnd, SNIP_REC_CANCEL);
-        UnregisterHotKey(g_rec.bar_hwnd, SNIP_REC_PAUSE);
+        win_record_shortcuts(false);
         DestroyWindow(g_rec.bar_hwnd);
     }
     if (g_rec.font) DeleteObject(g_rec.font);
@@ -62,8 +91,13 @@ static int fit(int pos, int low, int high, int size) {
     return CLAMPI(pos, low + margin, MAXI(low + margin, high - size - margin));
 }
 
+static RECT rec_bar_work(RECT *r) {
+    MONITORINFO mi = { .cbSize = sizeof(mi) };
+    return GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &mi) ? mi.rcWork : g_rec.work;
+}
+
 static void rec_layout(void) {
-    RECT area = g_rec.params.region, work = g_rec.work;
+    RECT area = g_rec.region, work = g_rec.work;
     int w = snip_core_record_bar(&g_rec.bar, g_rec.scale, -1, -1, NULL);
     int h = bar_height(), gap = g_rec.frame_t + px(6);
     int x = area.right - w, y = area.bottom + gap;
@@ -71,6 +105,12 @@ static void rec_layout(void) {
     if (y < work.top) {
         x = work.right - w - px(14);
         y = work.bottom - h - px(14);
+    }
+    RECT placed;
+    if (g_rec.drag.placed && GetWindowRect(g_rec.bar_hwnd, &placed)) {
+        work = rec_bar_work(&placed);
+        x = placed.left;
+        y = placed.top;
     }
     SetWindowPos(g_rec.bar_hwnd, HWND_TOPMOST, fit(x, work.left, work.right, w),
         fit(y, work.top, work.bottom, h), w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -81,10 +121,8 @@ static void rec_layout(void) {
  * allocating and clearing a desktop-sized BGRA buffer for each drag. */
 static HBRUSH stripe_brush(bool paused) {
     int period = 2 * MAXI(6, px(8));
-    BITMAPINFO bi = {0};
-    bi.bmiHeader = (BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER), period, -period, 1, 32, BI_RGB};
     uint32_t *pixels;
-    HBITMAP tile = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
+    HBITMAP tile = win_bitmap(period, period, &pixels);
     if (!tile) return NULL;
     for (int y = 0; y < period; ++y) {
         for (int x = 0; x < period; ++x) {
@@ -101,19 +139,19 @@ static void rec_frame(void) {
     HWND hwnd = g_rec.guide_hwnd;
     bool edit = ready();
     int t = g_rec.frame_t = edit ? MAXI(5, px(6)) : MAXI(2, px(3));
-    if (!edit && !g_rec.border) {
+    if (!edit && !g_rec.border && !g_rec.panning) {
         ShowWindow(hwnd, SW_HIDE);
         return;
     }
-    if (!edit) {
+    if (!edit && !(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT)) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
         if (g_rec.stripe) DeleteObject(g_rec.stripe);
         g_rec.stripe = NULL;
     }
-    RECT r = g_rec.params.region, last;
+    RECT r = g_rec.region, last;
     int w = r.right - r.left + 2 * t, h = r.bottom - r.top + 2 * t;
     GetClientRect(hwnd, &last);
-    if (w != last.right || h != last.bottom || !edit) {
+    if (w != last.right || h != last.bottom) {
         HRGN ring = CreateRectRgn(0, 0, w, h);
         HRGN hole = CreateRectRgn(t, t, w - t, h - t);
         bool ok = ring && hole && CombineRgn(ring, ring, hole, RGN_DIFF) != ERROR && SetWindowRgn(hwnd, ring, FALSE);
@@ -131,13 +169,25 @@ static void rec_frame(void) {
 static void rec_select(RECT rect) {
     g_rec.selection = rect;
     snip_record_bar_t *b = &g_rec.bar;
-    RecParams *p = &g_rec.params;
-    p->format = b->format == 1 ? REC_FORMAT_GIF : b->format == 2 ? REC_FORMAT_WMV : REC_FORMAT_MP4;
-    p->region = rec_format_region(rect, p->format);
-    b->width = p->region.right - p->region.left;
-    b->height = p->region.bottom - p->region.top;
+    if (!b->live) g_rec.params.format = b->format == 1 ? REC_FORMAT_GIF : b->format == 2 ? REC_FORMAT_WMV : REC_FORMAT_MP4;
+    RECT r = rec_format_region(rect, g_rec.params.format);
+    g_rec.region = r;
+    b->width = r.right - r.left;
+    b->height = r.bottom - r.top;
+    InterlockedExchange64(&g_rec.origin, (LONG64)(((ULONGLONG)(DWORD)r.top << 32) | (DWORD)r.left));
     rec_frame();
-    rec_layout();
+    if (!g_rec.delay) rec_layout();
+    else {
+        int side = px(92);
+        SetWindowPos(g_rec.popup, HWND_TOPMOST, (r.left + r.right - side) / 2,
+            (r.top + r.bottom - side) / 2, side, side, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+static void rec_pan_layout(void) {
+    RECT r = g_rec.region;
+    SetWindowPos(g_rec.pan, g_rec.delay ? HWND_TOPMOST : g_rec.bar_hwnd, r.left, r.top,
+        r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 static int frame_edges(HWND hwnd, POINT p) {
@@ -161,13 +211,63 @@ static void rec_drag(POINT p) {
         if (e & EDGE_T) r.top = CLAMPI(r.top + dy, m.top, r.bottom - 32);
         if (e & EDGE_B) r.bottom = CLAMPI(r.bottom + dy, r.top + 32, m.bottom);
     }
-    if (!EqualRect(&r, &g_rec.selection)) rec_select(r);
+    if (!EqualRect(&r, &g_rec.selection)) {
+        rec_select(r);
+        if (g_rec.panning) rec_pan_layout();
+    }
+}
+
+static bool can_pan(void) {
+    return !g_rec.bar.finishing && !g_rec.dialog && !snip_core_is_capturing() && !win_long_active();
+}
+
+/* A hollow guide must let clicks reach the recorded app. Cover the hole
+ * only while Alt is held, and keep the grab until the button is released.
+ * Non-activating windows cannot rely on the foreground app's key messages. */
+static void rec_pan_tick(void) {
+    POINT pt;
+    bool allowed = can_pan();
+    if (g_rec.panning) {
+        if (allowed) {
+            if (GetAsyncKeyState(VK_LBUTTON) < 0) {
+                if (GetCursorPos(&pt)) rec_drag(pt);
+                return;
+            }
+            // Drain a queued release before treating this as lost capture.
+            MSG pending;
+            if (PeekMessageW(&pending, g_rec.pan, WM_LBUTTONUP, WM_LBUTTONUP, PM_NOREMOVE)) return;
+        }
+        if (GetCapture() == g_rec.pan) ReleaseCapture();
+        g_rec.panning = false;
+        g_rec.edges = 0;
+    }
+    HWND pan = g_rec.pan;
+    bool show = allowed && GetAsyncKeyState(VK_MENU) < 0 && !g_rec.edges && !g_rec.drag.active;
+    if (show == !!IsWindowVisible(pan)) return;
+    if (show) {
+        rec_pan_layout();
+        if (GetCursorPos(&pt) && WindowFromPoint(pt) == pan) SetCursor(LoadCursorW(NULL, IDC_HAND));
+    } else ShowWindow(pan, SW_HIDE);
+}
+
+// Under encoder load the live cursor can be ahead of a queued press or release.
+static POINT message_point(void) {
+    DWORD pos = GetMessagePos();
+    return (POINT){ GET_X_LPARAM(pos), GET_Y_LPARAM(pos) };
 }
 
 static LRESULT CALLBACK rec_guide_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     POINT p;
+    bool pan = hwnd == g_rec.pan;
     switch (msg) {
+        case WM_TIMER:
+            if (wp == TIMER_PAN) rec_pan_tick();
+            return 0;
         case WM_SETCURSOR: {
+            if (pan) {
+                SetCursor(LoadCursorW(NULL, IDC_HAND));
+                return TRUE;
+            }
             if (!ready() || !GetCursorPos(&p)) break;
             int e = g_rec.edges ? g_rec.edges : frame_edges(hwnd, p);
             LPCWSTR cursor = e == MOVE_FRAME ? IDC_SIZEALL :
@@ -178,22 +278,26 @@ static LRESULT CALLBACK rec_guide_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             return TRUE;
         }
         case WM_LBUTTONDOWN:
-            if (ready() && GetCursorPos(&g_rec.drag_point)) {
+            if (pan ? can_pan() && GetKeyState(VK_MENU) < 0 : ready()) {
+                g_rec.drag_point = message_point();
                 g_rec.drag_rect = g_rec.selection;
-                g_rec.edges = frame_edges(hwnd, g_rec.drag_point);
+                g_rec.panning = pan;
+                g_rec.edges = pan ? MOVE_FRAME : frame_edges(hwnd, g_rec.drag_point);
                 SetCapture(hwnd);
             }
             return 0;
         case WM_MOUSEMOVE:
-            if (g_rec.edges && ready() && GetCursorPos(&p)) rec_drag(p);
-            return 0;
         case WM_LBUTTONUP:
-            if (GetCapture() == hwnd) ReleaseCapture();
+            if (g_rec.edges && (pan ? g_rec.panning && can_pan() : ready())) rec_drag(message_point());
+            if (msg == WM_LBUTTONUP && GetCapture() == hwnd) ReleaseCapture();
             return 0;
         case WM_CAPTURECHANGED:
             g_rec.edges = 0;
+            g_rec.panning = false;
+            if (pan && !ready() && !g_rec.border) ShowWindow(g_rec.guide_hwnd, SW_HIDE);
             return 0;
         case WM_PAINT: {
+            if (pan) break;
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(hwnd, &ps);
             RECT r;
@@ -257,13 +361,16 @@ static LRESULT CALLBACK rec_popup_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 static void rec_tip(void) {
     if (!g_rec.popup || g_rec.delay) return;
     int center;
-    const char *text = snip_core_record_hint(&g_rec.bar, g_rec.scale, &center);
-    if (!text || !MultiByteToWideChar(CP_UTF8, 0, text, -1, g_rec.text, 160)) {
+    UINT hover = g_rec.bar.hover;
+    bool bound = hover <= SNIP_REC_STOP && (g_rec.shortcuts & (1u << hover));
+    const char *text = snip_core_record_hint(&g_rec.bar, g_rec.scale, bound, &center);
+    if (!text || !win_wide(text, g_rec.text, 160)) {
         ShowWindow(g_rec.popup, SW_HIDE);
         return;
     }
-    RECT r, work = g_rec.work;
+    RECT r;
     GetWindowRect(g_rec.bar_hwnd, &r);
+    RECT work = rec_bar_work(&r);
     HDC dc = GetDC(g_rec.popup);
     HGDIOBJ old = SelectObject(dc, g_rec.font);
     SIZE size = {0};
@@ -286,8 +393,13 @@ static DWORD WINAPI record_worker(void *unused) {
     (void)unused;
     HRESULT close_hr = S_OK;
     HRESULT hr = rec_session_run(&g_rec.params, g_rec.stop, g_rec.pause, g_rec.changed,
-                                 0, g_rec.bar_hwnd, NULL, NULL, &close_hr);
-    g_rec.result = FAILED(hr) ? hr : close_hr;
+                                 0, g_rec.bar_hwnd, &g_rec.output, NULL, &close_hr);
+    g_rec.result = hr == S_OK ? close_hr : hr;
+    /* The UI publishes its one-time discard decision before signalling stop.
+     * A failed or unsignalled worker must not read it or edit the file. */
+    if (g_rec.result == S_OK && g_rec.output.tag_hd_mp4 &&
+        WaitForSingleObject(g_rec.stop, 0) == WAIT_OBJECT_0 && !g_rec.discard)
+        rec_tag_mp4(g_rec.params.path);
     return 0;
 }
 
@@ -297,14 +409,14 @@ static bool record_begin(void) {
     if (!len || len >= MAX_PATH - 56) return false;
     RecParams *p = &g_rec.params;
     snip_record_bar_t *b = &g_rec.bar;
+    p->region = g_rec.region;
+    p->origin = &g_rec.origin;
     wsprintfW(p->path, L"%ssniplite-%08x-%08x.%s", folder, GetCurrentProcessId(), GetTickCount(), rec_ext());
     HANDLE file = CreateFileW(p->path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (file == INVALID_HANDLE_VALUE) return false;
     CloseHandle(file);
 
-    UnregisterHotKey(g_rec.bar_hwnd, SNIP_REC_START);
-    UnregisterHotKey(g_rec.bar_hwnd, SNIP_REC_CANCEL);
-    RegisterHotKey(g_rec.bar_hwnd, SNIP_REC_PAUSE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'P');
+    win_record_shortcuts(false);
     ShowWindow(g_rec.popup, SW_HIDE);
     if (g_rec.delay) {
         popup_font(false);
@@ -319,6 +431,7 @@ static bool record_begin(void) {
     p->mute = &g_rec.mute;
     g_rec.cursor = b->cursor;
     b->live = true;
+    win_record_shortcuts(true);
     b->hover = 0;
     g_rec.delay = 0;
     rec_frame();
@@ -351,14 +464,24 @@ static bool record_size(uint64_t *bytes) {
     return true;
 }
 
+/* Another screenshot can change the active app while the recorder is open.
+ * Keep the original folder, title and timestamp, just as in 1.x. */
+static void record_destination(void) {
+    WCHAR stem[MAX_PATH];
+    WCHAR *path = g_rec.destination;
+    int n = win_capture_folder(path, snip_core_output_dir(true));
+    if (n && win_capture_stem(stem) && n + lstrlenW(stem) + 12 < MAX_PATH)
+        lstrcpyW(path + n, stem);
+    else
+        path[0] = 0;
+}
+
 /* Move only after the encoder closes. Never overwrite a file created while
  * recording or fall back to deleting a recording on a failed save. */
-static bool record_publish(WCHAR *path) {
-    WCHAR stem[MAX_PATH];
-    int n = win_capture_folder(path, snip_core_output_dir(true));
-    if (!n || !win_capture_stem(stem) || n + lstrlenW(stem) + 12 >= MAX_PATH) return false;
-    lstrcpyW(path + n, stem);
-    n = lstrlenW(path);
+static bool record_publish(void) {
+    WCHAR *path = g_rec.destination;
+    int n = lstrlenW(path);
+    if (!n) return false;
     for (int i = 0; i < 1000; ++i) {
         if (i) wsprintfW(path + n, L"_%d.%s", i, rec_ext());
         else wsprintfW(path + n, L".%s", rec_ext());
@@ -369,25 +492,46 @@ static bool record_publish(WCHAR *path) {
     return false;
 }
 
+/* Report what the encoder actually received, including device loss after
+ * the last toolbar update. The worker has exited before we read its result. */
+static void record_notice(const WCHAR *path) {
+    const RecOutput *out = &g_rec.output;
+    win_label_t title;
+    win_label(title, WL_RECORDING_SAVED);
+    if (out->requested_audio == out->active_audio) {
+        win_notice_recorded(title, path, &g_rec.work, false);
+        return;
+    }
+    static const uint16_t sources[REC_AUD_COUNT] = {WL_OFF, WL_SYSTEM, WL_MIC, WL_BOTH};
+    unsigned pattern = out->lost_audio ? WL_S_PARTIAL_AUDIO_S : WL_S_AUDIO_S;
+    int source = out->lost_audio ? out->lost_audio : out->active_audio;
+    win_label_t format, audio;
+    WCHAR summary[256];
+    wsprintfW(summary, win_label(format, pattern), title, win_label(audio, sources[source]));
+    win_notice_recorded(summary, path, &g_rec.work, true);
+}
+
 static void record_save(void) {
     g_rec.dialog = true;
     KillTimer(g_rec.bar_hwnd, TIMER_RECORD);
     ShowWindow(g_rec.popup, SW_HIDE);
+    ShowWindow(g_rec.pan, SW_HIDE);
     ShowWindow(g_rec.guide_hwnd, SW_HIDE);
     ShowWindow(g_rec.bar_hwnd, SW_HIDE);
     win_label_t text;
-    WCHAR path[MAX_PATH];
     const WCHAR *temp = g_rec.params.path;
-    if (g_rec.discard) {
+    uint64_t bytes;
+    bool exists = record_size(&bytes);
+    if (g_rec.discard || g_rec.result == S_FALSE) {
         DeleteFileW(temp);
-    } else if (record_size(&g_rec.bar.file_bytes) && !g_rec.bar.file_bytes) {
-        DeleteFileW(temp);
-        MessageBoxW(NULL, win_label(text, "Recording failed. Check the encoder or choose another format."), L"sniplite", MB_ICONERROR);
-    } else if (FAILED(g_rec.result) || !record_publish(path)) {
-        const char *msg = FAILED(g_rec.result) ? "Recording failed. Temporary file retained" : "Save failed. Temporary file retained";
+    } else if (!exists || !bytes) {
+        if (exists) DeleteFileW(temp);
+        MessageBoxW(NULL, win_label(text, WL_RECORDING_FAILED_CHECK_THE_ENCODER_OR_CHOOSE_ANOTHER_FORMAT), L"sniplite", MB_ICONERROR);
+    } else if (FAILED(g_rec.result) || !record_publish()) {
+        unsigned msg = FAILED(g_rec.result) ? WL_RECORDING_FAILED_TEMPORARY_FILE_RETAINED : WL_SAVE_FAILED_TEMPORARY_FILE_RETAINED;
         MessageBoxW(NULL, temp, win_label(text, msg), MB_ICONWARNING);
     } else {
-        win_notice_saved("Recording saved", path, &g_rec.work);
+        record_notice(g_rec.destination);
     }
     win_rec_cleanup();
 }
@@ -460,31 +604,28 @@ static void rec_action(int id) {
         case SNIP_REC_MUTE:
             b->muted = !b->muted;
             InterlockedExchange(&g_rec.mute, b->muted);
+            SetEvent(g_rec.changed);
             break;
         case SNIP_REC_START:
             if (g_rec.edges) ReleaseCapture();
             if (!g_rec.delay && !SetTimer(g_rec.bar_hwnd, TIMER_RECORD, 100, NULL)) {
                 win_rec_cleanup();
                 win_label_t text;
-                MessageBoxW(NULL, win_label(text, "Recording failed. Check the encoder or choose another format."), L"sniplite", MB_ICONERROR);
+                MessageBoxW(NULL, win_label(text, WL_RECORDING_FAILED_CHECK_THE_ENCODER_OR_CHOOSE_ANOTHER_FORMAT), L"sniplite", MB_ICONERROR);
                 return;
             }
             if (b->countdown && !g_rec.delay) {
                 g_rec.remaining = b->countdown;
                 g_rec.delay = GetTickCount64() + b->countdown * 1000;
                 ShowWindow(g_rec.bar_hwnd, SW_HIDE);
-                rec_frame();
-                RECT r = g_rec.params.region;
-                int side = px(92);
                 popup_font(true);
                 SetLayeredWindowAttributes(g_rec.popup, 0, 232, LWA_ALPHA);
-                SetWindowPos(g_rec.popup, HWND_TOPMOST, (r.left + r.right - side) / 2,
-                    (r.top + r.bottom - side) / 2, side, side, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                rec_select(g_rec.selection);
                 InvalidateRect(g_rec.popup, NULL, FALSE);
             } else if (!record_begin()) {
                 win_rec_cleanup();
                 win_label_t text;
-                MessageBoxW(NULL, win_label(text, "Cannot create recording file."), L"sniplite", MB_ICONERROR);
+                MessageBoxW(NULL, win_label(text, WL_CANNOT_CREATE_RECORDING_FILE), L"sniplite", MB_ICONERROR);
             }
             return;
         case SNIP_REC_CANCEL: win_rec_cleanup(); return;
@@ -534,6 +675,10 @@ static void rec_hover(HWND hwnd, int id) {
 
 static LRESULT CALLBACK rec_bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     snip_record_bar_t *b = &g_rec.bar;
+    if (win_bar_drag(hwnd, msg, wp, lp, &g_rec.drag)) {
+        rec_hover(hwnd, 0);
+        return TRUE;
+    }
     switch (msg) {
         case WM_SETCURSOR: {
             POINT pt;
@@ -561,7 +706,7 @@ static LRESULT CALLBACK rec_bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             if (!g_rec.dialog && wp == TIMER_RECORD) rec_tick();
             return 0;
         case WM_HOTKEY:
-            if ((wp == SNIP_REC_PAUSE) == b->live) rec_action((int)wp);
+            if (wp <= SNIP_REC_STOP && (g_rec.shortcuts & (1u << wp))) rec_action((int)wp);
             return 0;
         case WM_MOUSEMOVE:
         case WM_LBUTTONDOWN:
@@ -583,8 +728,9 @@ static LRESULT CALLBACK rec_bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             return 0;
         }
         case WM_EXITSIZEMOVE: {
-            RECT r, work = g_rec.work;
+            RECT r;
             GetWindowRect(hwnd, &r);
+            RECT work = rec_bar_work(&r);
             SetWindowPos(hwnd, NULL, fit(r.left, work.left, work.right, r.right - r.left),
                 fit(r.top, work.top, work.bottom, r.bottom - r.top), 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
             return 0;
@@ -631,6 +777,7 @@ void win_record_start(void *ctx, int32_t display_index, snip_rect_t region, bool
     snip_settings_t prefs = snip_core_settings();
     MONITORINFO info = { .cbSize = sizeof(info) };
     if (!GetMonitorInfoW(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), &info)) return;
+    record_destination();
     g_rec.monitor = info.rcMonitor;
     g_rec.work = info.rcWork;
     g_rec.scale = slot->scale_factor;
@@ -649,6 +796,10 @@ void win_record_start(void *ctx, int32_t display_index, snip_rect_t region, bool
             .hCursor=LoadCursorW(NULL, IDC_ARROW), .lpfnWndProc=rec_guide_proc,
             .lpszClassName=L"sniplite_next.rec_guide" };
         RegisterClassExW(&wc);
+        wc.lpszClassName = L"sniplite_next.rec_pan";
+        wc.hbrBackground = GetStockObject(BLACK_BRUSH);
+        RegisterClassExW(&wc);
+        wc.hbrBackground = NULL;
         wc.lpfnWndProc = rec_bar_proc;
         wc.lpszClassName = L"sniplite_next.rec_bar";
         RegisterClassExW(&wc);
@@ -659,6 +810,8 @@ void win_record_start(void *ctx, int32_t display_index, snip_rect_t region, bool
     }
     DWORD ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     g_rec.guide_hwnd = CreateWindowExW(ex | WS_EX_LAYERED, L"sniplite_next.rec_guide", L"", WS_POPUP,
+        0, 0, 1, 1, NULL, NULL, win->instance, NULL);
+    g_rec.pan = CreateWindowExW(ex | WS_EX_LAYERED, L"sniplite_next.rec_pan", L"", WS_POPUP,
         0, 0, 1, 1, NULL, NULL, win->instance, NULL);
     g_rec.bar_hwnd = CreateWindowExW(ex, L"sniplite_next.rec_bar", L"", WS_POPUP,
         0, 0, 1, 1, NULL, NULL, win->instance, NULL);
@@ -673,7 +826,10 @@ void win_record_start(void *ctx, int32_t display_index, snip_rect_t region, bool
     SetLayeredWindowAttributes(g_rec.popup, 0, 255, LWA_ALPHA);
     SetWindowDisplayAffinity(g_rec.bar_hwnd, WDA_EXCLUDEFROMCAPTURE);
     SetWindowDisplayAffinity(g_rec.popup, WDA_EXCLUDEFROMCAPTURE);
-    RegisterHotKey(g_rec.bar_hwnd, SNIP_REC_START, MOD_NOREPEAT, VK_RETURN);
-    RegisterHotKey(g_rec.bar_hwnd, SNIP_REC_CANCEL, MOD_NOREPEAT, VK_ESCAPE);
+    if (g_rec.pan && SetLayeredWindowAttributes(g_rec.pan, 0, 1, LWA_ALPHA)) {
+        SetWindowDisplayAffinity(g_rec.pan, WDA_EXCLUDEFROMCAPTURE);
+        SetTimer(g_rec.pan, TIMER_PAN, 16, NULL);
+    }
+    win_record_shortcuts(true);
     rec_select(area);
 }

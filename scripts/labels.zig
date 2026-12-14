@@ -96,9 +96,32 @@ fn read_table(io: Io, arena: mem.Allocator, path: []const u8, keyed: bool) ![]Ro
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 5) return error.ExpectedSharedNativeAndOutputPaths;
+    if (args.len != 5 and args.len != 6) return error.ExpectedSharedNativeAndOutputPaths;
     const shared = try read_table(init.io, arena, args[1], true);
     const native = try read_table(init.io, arena, args[2], false);
+
+    // Windows C callers refer directly to the same sorted native rows.
+    // Punctuation delimits words. Duplicate identifiers fail the C build.
+    if (args.len == 6) {
+        var header: Io.Writer.Allocating = .init(arena);
+        try header.writer.writeAll("#pragma once\nenum {\n");
+        for (native) |row| {
+            try header.writer.writeAll("    WL");
+            var sep = true;
+            for (row.key) |byte| {
+                if (!std.ascii.isAlphanumeric(byte)) {
+                    sep = true;
+                    continue;
+                }
+                if (sep) try header.writer.writeByte('_');
+                try header.writer.writeByte(std.ascii.toUpper(byte));
+                sep = false;
+            }
+            try header.writer.writeAll(",\n");
+        }
+        try header.writer.writeAll("};\n");
+        try Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[5], .data = header.written() });
+    }
 
     const flate = std.compress.flate;
     var compressed = try Io.Writer.Allocating.initCapacity(arena, 32 * 1024);

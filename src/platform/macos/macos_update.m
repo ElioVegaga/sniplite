@@ -82,10 +82,36 @@ static BOOL matches(NSURL *image, uint32_t size, NSData *digest) {
            CC_SHA256(bytes.bytes, size, actual) && !memcmp(actual, digest.bytes, sizeof(actual));
 }
 
+/* The CLI owns the same single-flight check as Preferences. A successful
+ * download is not an installation until the verified swap and relaunch. */
+static void (^command_result)(uint32_t, NSString *, BOOL);
+static macos_context_t *install_after_check;
+static NSString *command_tag;
+static bool updating;
+
+bool macos_update_active(void) {
+    return updating;
+}
+
+static void report_update(uint32_t status, BOOL installed) {
+    if (!command_result) return;
+    command_result(status, command_tag, installed);
+    command_result = nil;
+    command_tag = nil;
+    install_after_check = NULL;
+}
+
 static void finish(uint32_t error, NSString *location) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        snip_update_end(error, location.UTF8String);
+        updating = false;
+        uint32_t status = snip_update_end(error, location.UTF8String);
         macos_preferences_refresh();
+        if (!command_result) return;
+        if (status == SNIP_UPDATE_AVAILABLE || status == SNIP_UPDATE_LATEST)
+            command_tag = location.lastPathComponent;
+        if (install_after_check && status == SNIP_UPDATE_AVAILABLE)
+            macos_update_start(install_after_check, true);
+        else report_update(status, NO);
     });
 }
 
@@ -109,6 +135,7 @@ static void install(macos_context_t *mac, NSURL *archive, NSString *tag) {
             if (swap_apps(current, candidate)) {
                 if (macos_relaunch(@"--updated", NULL)) {
                     [fm removeItemAtURL:stage error:nil];
+                    report_update(SNIP_UPDATE_AVAILABLE, YES);
                     [NSApp terminate:nil];
                     return;
                 }
@@ -149,13 +176,15 @@ static void download(macos_context_t *mac, NSString *tag) {
     }] resume];
 }
 
-void macos_update_start(macos_context_t *mac, bool install_now) {
+static bool start_update(macos_context_t *mac, bool install_now) {
     char tag[24];
-    if (!snip_update_begin(install_now, tag)) return;
+    if (!snip_update_begin(install_now, tag)) return false;
+    updating = true;
     macos_preferences_refresh();
     if (install_now) {
-        if (busy(mac)) return finish(SNIP_UPDATE_BUSY, nil);
-        return download(mac, [NSString stringWithUTF8String:tag]);
+        if (busy(mac)) finish(SNIP_UPDATE_BUSY, nil);
+        else download(mac, [NSString stringWithUTF8String:tag]);
+        return true;
     }
     NSMutableURLRequest *req = request(REPO @"/releases/latest");
     req.HTTPMethod = @"HEAD";
@@ -164,6 +193,19 @@ void macos_update_start(macos_context_t *mac, bool install_now) {
         if (err || [(NSHTTPURLResponse *)r statusCode] != 200) return finish(SNIP_UPDATE_NETWORK, nil);
         finish(0, r.URL.absoluteString);
     }] resume];
+    return true;
+}
+
+void macos_update_start(macos_context_t *mac, bool install_now) {
+    start_update(mac, install_now);
+}
+
+bool macos_update_command(macos_context_t *mac, bool install_now,
+                          void (^complete)(uint32_t, NSString *, BOOL)) {
+    if (command_result || !start_update(mac, false)) return false;
+    command_result = complete;
+    install_after_check = install_now ? mac : NULL;
+    return true;
 }
 
 void macos_update_schedule(macos_context_t *mac) {

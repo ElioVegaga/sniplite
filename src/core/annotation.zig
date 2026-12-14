@@ -97,9 +97,15 @@ pub const Annotation = struct {
     start: Point = .{},
     end: Point = .{},
     number_value: u32 = 0,
+    number_at: ?Point = null,
+    caption_moved: bool = false,
+    caption_frame: bool = false,
+    caption_tail: bool = true,
+    family: ?[*:0]const u8 = null,
     mosaic_seed: u32 = 0,
     stroke_points: std.ArrayList(f32) = .empty,
     text_utf8: std.ArrayList(u8) = .empty,
+    line_height: i32 = 0,
 
     // Release owned dynamic buffers for this annotation.
     pub fn deinit(self: *Annotation, allocator: std.mem.Allocator) void {
@@ -139,7 +145,8 @@ pub const Annotation = struct {
 
     fn text_font(self: *const Annotation, scale: f32) types.Font {
         return .{
-            .pixel_size = self.effective_stroke_px(scale),
+            .pixel_size = self.effective_stroke_px(scale) * (if (self.tool == .number) @as(f32, 1.5) else 1),
+            .family = self.family,
             .bold = self.text_style & TEXT_BOLD != 0,
             .italic = self.text_style & TEXT_ITALIC != 0,
         };
@@ -148,15 +155,149 @@ pub const Annotation = struct {
     // Text uses end as its exclusive bottom-right corner. Measure on edits,
     // so hover, dragging, shadow and undo all share the same native extent.
     pub fn measure_text(self: *Annotation, platform: *const types.Platform, scale: f32) void {
-        if (self.tool != .text) return;
+        if (!self.has_text()) return;
         self.end = self.start;
-        const bytes = self.text_utf8.items;
-        if (bytes.len == 0) return;
         const measure = platform.text_measure orelse return;
         const font = self.text_font(scale);
-        const size = measure(platform.context, &font, bytes.ptr, bytes.len);
-        self.end.x += size.width;
-        self.end.y += size.height;
+        var lines = std.mem.splitScalar(u8, self.text_utf8.items, '\n');
+        var count: i32 = 0;
+        self.line_height = 0;
+        while (lines.next()) |line| {
+            count += 1;
+            if (line.len == 0) continue;
+            const size = measure(platform.context, &font, line.ptr, line.len);
+            self.end.x = @max(self.end.x, self.start.x + size.width);
+            self.line_height = @max(self.line_height, size.height);
+        }
+        if (self.line_height == 0) self.line_height = measure(platform.context, &font, "M", 1).height;
+        self.end.y += self.line_height * count;
+    }
+
+    pub fn has_text(self: *const Annotation) bool {
+        return self.tool == .text or self.tool == .number;
+    }
+
+    // The note stays horizontal on screen even when the selection rotates.
+    // Slide it along each side of the number in order of preference.
+    pub fn place_caption(self: *Annotation, selection: Rect, rot: @import("rotation.zig").Rotation, display: *const types.Display) void {
+        const p = self.number_at orelse return;
+        if (self.caption_moved or self.line_height == 0) return;
+        const scale = display.scale_factor;
+        const area = rot.bounds(selection, .{ .right = display.pixel_width, .bottom = display.pixel_height });
+        const frame = self.caption_box(scale);
+        const badge = self.number_box(scale);
+        const gap: i32 = @intFromFloat(@round(9 * scale));
+        const w = frame.width();
+        const h = frame.height();
+        const x = p.x - @divTrunc(w, 2);
+        const y = p.y - @divTrunc(h, 2);
+        const positions = [_]Point{
+            .{ .x = badge.right + gap, .y = y },
+            .{ .x = badge.left - gap - w, .y = y },
+            .{ .x = x, .y = badge.bottom + gap },
+            .{ .x = x, .y = badge.top - gap - h },
+        };
+        for (positions, 0..) |pos, i| {
+            const side = i < 2;
+            if (side) {
+                if (pos.x < area.left or pos.x + w > area.right) continue;
+            } else if (pos.y < area.top or pos.y + h > area.bottom) continue;
+            var lo: f32 = @floatFromInt(if (side) area.top - pos.y else area.left - pos.x);
+            var hi: f32 = @floatFromInt(if (side) area.bottom - pos.y - h else area.right - pos.x - w);
+            if (rot.s != 0 and rot.c != 0) {
+                // On each selection axis the projected center must leave
+                // room for the entire frame. Intersect both allowed ranges.
+                const dx = @as(f32, @floatFromInt(2 * pos.x + w - selection.left - selection.right)) * 0.5;
+                const dy = @as(f32, @floatFromInt(2 * pos.y + h - selection.top - selection.bottom)) * 0.5;
+                for ([_]f32{ rot.c, -rot.s }, [_]f32{ rot.s, rot.c }, [_]i32{ selection.width(), selection.height() }) |u, v, length| {
+                    const step = if (side) v else u;
+                    const center = -(u * dx + v * dy) / step;
+                    const room = @as(f32, @floatFromInt(length)) - @abs(u) * @as(f32, @floatFromInt(w)) - @abs(v) * @as(f32, @floatFromInt(h));
+                    const span = room * 0.5 / @abs(step);
+                    lo = @max(lo, @ceil(center - span));
+                    hi = @min(hi, @floor(center + span));
+                }
+            }
+            if (lo > hi) continue;
+            const shift: i32 = @intFromFloat(std.math.clamp(0, lo, hi));
+            return self.move_caption(pos.x - frame.left + if (side) 0 else shift, pos.y - frame.top + if (side) shift else 0);
+        }
+        // A note larger than the available space cannot fit on any side.
+        const fallback = if (p.y - area.top < area.bottom - p.y) positions[2] else positions[3];
+        self.move_caption(@max(area.left, @min(area.right - w, x)) - frame.left, @max(area.top, @min(area.bottom - h, fallback.y)) - frame.top);
+    }
+
+    // A circle suffices for two digits. Grow only the horizontal span for
+    // longer step numbers instead of shrinking the type into illegibility.
+    pub fn number_box(self: *const Annotation, scale: f32) Rect {
+        const p = self.number_at orelse self.start;
+        const r: i32 = @intFromFloat(@ceil(self.effective_stroke_px(scale)));
+        var half = r;
+        var n = self.number_value;
+        while (n >= 100) : (n /= 10) half += @divTrunc(r + 1, 2);
+        return .{ .left = p.x - half, .top = p.y - r, .right = p.x + half, .bottom = p.y + r };
+    }
+
+    fn dark_ink(rgb: u32) bool {
+        return ((rgb >> 16) * 3 + ((rgb >> 8) & 255) * 6 + (rgb & 255)) < 1400;
+    }
+
+    // Attach the base to a straight edge, never to the rounded corner.
+    // A clipped or manually moved note may sit on any side of its number.
+    fn render_background(self: *const Annotation, dst: *const draw.Surface, scale: f32) void {
+        const r = self.caption_box(scale);
+        const gray: u32 = if (self.tool == .text and dark_ink(self.color_rgb)) 0xd6d6d6 else 0x505050;
+        const alpha = 216;
+        draw.fill_rounded_rect(dst, r, 7 * scale, gray, alpha);
+        const p = self.number_at orelse return;
+        if (!self.caption_tail) return;
+        const dx = p.x - std.math.clamp(p.x, r.left, r.right);
+        const dy = p.y - std.math.clamp(p.y, r.top, r.bottom);
+        const horizontal = @abs(dx) > @abs(dy);
+        const distance = if (horizontal) dx else dy;
+        const gap = if (horizontal) self.number_box(scale).width() else self.number_box(scale).height();
+        const room = @as(i32, @intCast(@abs(distance))) - @divTrunc(gap, 2);
+        if (room < 2) return;
+        const edge: f32 = @floatFromInt(if (horizontal) (if (dx < 0) r.left else r.right) else (if (dy < 0) r.top else r.bottom));
+        const lo: f32 = @floatFromInt(if (horizontal) r.top else r.left);
+        const hi: f32 = @floatFromInt(if (horizontal) r.bottom else r.right);
+        const len = @min(6 * scale, @as(f32, @floatFromInt(room - 1)));
+        const half = @min(len, (hi - lo) * 0.25);
+        const mid = @min(hi - 2 * half, @max(lo + 2 * half, @as(f32, @floatFromInt(if (horizontal) p.y else p.x))));
+        const tip = edge + (if (distance < 0) -len else len);
+        const shift = (@as(f32, @floatFromInt(if (horizontal) p.y else p.x)) - mid) * len / @as(f32, @floatFromInt(@abs(distance)));
+        const aim = mid + std.math.clamp(shift, -half, half);
+        const points: [6]f32 = if (horizontal) .{ edge, mid - half, tip, aim, edge, mid + half } else .{ mid - half, edge, aim, tip, mid + half, edge };
+        draw.draw_convex_polygon(dst, &points, gray, alpha);
+    }
+
+    pub fn caption_box(self: *const Annotation, scale: f32) Rect {
+        return self.text_box().inflate(@intFromFloat(@ceil(6 * scale)));
+    }
+
+    pub fn row_height(self: *const Annotation, scale: f32) i32 {
+        if (self.line_height > 0) return self.line_height;
+        return @max(1, @as(i32, @intFromFloat(@ceil(self.effective_stroke_px(scale) * 1.25))));
+    }
+
+    pub fn line_start(self: *const Annotation, at: usize) usize {
+        var start = at;
+        while (start != 0 and self.text_utf8.items[start - 1] != '\n') start -= 1;
+        return start;
+    }
+
+    pub fn line_end(self: *const Annotation, at: usize) usize {
+        const text = self.text_utf8.items;
+        return if (std.mem.indexOfScalar(u8, text[at..], '\n')) |n| at + n else text.len;
+    }
+
+    pub fn line_y(self: *const Annotation, scale: f32, at: usize) i32 {
+        var y = self.start.y;
+        const height = self.row_height(scale);
+        for (self.text_utf8.items[0..at]) |ch| {
+            if (ch == '\n') y += height;
+        }
+        return y;
     }
 
     fn text_box(self: *const Annotation) Rect {
@@ -165,11 +306,12 @@ pub const Annotation = struct {
 
     // Measure the prefix in the same face, weight and scale as the annotation.
     pub fn text_x(self: *const Annotation, platform: *const types.Platform, scale: f32, offset: usize) i32 {
-        if (offset == 0) return self.start.x;
-        if (offset >= self.text_utf8.items.len) return self.end.x;
+        const start = self.line_start(offset);
+        if (start == offset) return self.start.x;
+        if (start == 0 and offset == self.text_utf8.items.len) return self.end.x;
         const measure = platform.text_measure orelse return self.start.x;
         const font = self.text_font(scale);
-        return self.start.x + measure(platform.context, &font, self.text_utf8.items.ptr, offset).width;
+        return self.start.x + measure(platform.context, &font, self.text_utf8.items[start..].ptr, offset - start).width;
     }
 
     // Keep freehand bounds as points arrive. Hovering outside a long stroke
@@ -195,21 +337,16 @@ pub const Annotation = struct {
                 return Rect.from_corners(self.start, self.end).inflate(pad);
             },
             .number => {
-                const rad: i32 = @intFromFloat(@ceil(sw) + 2.0);
-                return .{
-                    .left = self.start.x - rad,
-                    .top = self.start.y - rad,
-                    .right = self.start.x + rad,
-                    .bottom = self.start.y + rad,
-                };
+                const circle = self.number_box(scale).inflate(2);
+                return if (self.number_at != null) circle.unite(self.caption_box(scale)) else circle;
             },
             .text => {
                 var box = self.text_box();
                 if (box.is_empty()) {
                     box.right = box.left + 1;
-                    box.bottom = box.top + @as(i32, @intFromFloat(@ceil(sw * 1.25)));
+                    box.bottom = @max(box.bottom, box.top + @as(i32, @intFromFloat(@ceil(sw * 1.25))));
                 }
-                return box.inflate(@intFromFloat(@round(3 * scale)));
+                return box.inflate(@intFromFloat(@round((if (self.caption_frame) @as(f32, 6) else 3) * scale)));
             },
             else => {
                 return Rect.from_corners(self.start, self.end).inflate(pad);
@@ -303,11 +440,19 @@ pub const Annotation = struct {
     }
 
     // Offset all coordinates of this annotation by (dx, dy) pixels.
-    pub fn translate(self: *Annotation, dx: i32, dy: i32) void {
+    pub fn move_caption(self: *Annotation, dx: i32, dy: i32) void {
         self.start.x += dx;
         self.start.y += dy;
         self.end.x += dx;
         self.end.y += dy;
+    }
+
+    pub fn translate(self: *Annotation, dx: i32, dy: i32) void {
+        self.move_caption(dx, dy);
+        if (self.number_at) |*p| {
+            p.x += dx;
+            p.y += dy;
+        }
         const dxf: f32 = @floatFromInt(dx);
         const dyf: f32 = @floatFromInt(dy);
         var i: usize = 0;
@@ -428,8 +573,11 @@ pub const Annotation = struct {
                 return false;
             },
             .number => {
-                const dx = pxf - @as(f32, @floatFromInt(self.start.x));
-                const dy = pyf - @as(f32, @floatFromInt(self.start.y));
+                if (self.text_utf8.items.len != 0 and self.caption_box(scale).contains(px, py)) return true;
+                if (self.number_value >= 100) return self.number_box(scale).inflate(2).contains(px, py);
+                const p = self.number_at orelse self.start;
+                const dx = pxf - @as(f32, @floatFromInt(p.x));
+                const dy = pyf - @as(f32, @floatFromInt(p.y));
                 const r = self.effective_stroke_px(scale) + tol * 0.5;
                 return dx * dx + dy * dy <= r * r;
             },
@@ -551,36 +699,51 @@ pub const Annotation = struct {
                 }
             },
             .lens => {
-                const layout = self.lens(dst.clip);
+                const layout = self.lens(dst.extent());
                 draw.draw_lens(dst, src_bg orelse return, layout.sample, layout.display, @max(@as(i32, @intFromFloat(@round(2.0 * scale))), 2), self.color_rgb);
             },
-            .number => {
-                const rad = sw;
-                draw.draw_disc(dst, @floatFromInt(self.start.x), @floatFromInt(self.start.y), rad, self.color_rgb, self.alpha);
-                var num_buf: [16]u8 = undefined;
-                const label = std.fmt.bufPrint(&num_buf, "{d}", .{self.number_value}) catch return;
-                render_native_text(dst, platform, self.start.x, self.start.y, rad * 1.15, true, label, 0xFFFFFF, self.alpha, true);
-            },
-            .text => {
+            .number, .text => {
+                if (self.tool == .number) {
+                    const p = self.number_at orelse self.start;
+                    if (self.number_value < 100)
+                        draw.draw_disc(dst, @floatFromInt(p.x), @floatFromInt(p.y), sw, self.color_rgb, self.alpha)
+                    else
+                        draw.fill_rounded_rect(dst, self.number_box(scale), sw, self.color_rgb, self.alpha);
+                    var num_buf: [16]u8 = undefined;
+                    const label = std.fmt.bufPrint(&num_buf, "{d}", .{self.number_value}) catch return;
+                    render_native_text(dst, platform, p.x, p.y, sw * 1.15, true, label, if (dark_ink(self.color_rgb)) 0xffffff else 0x171717, self.alpha, true);
+                }
                 if (self.text_utf8.items.len == 0) return;
+                const framed = self.tool == .number and self.caption_frame;
+                if (self.caption_frame) self.render_background(dst, scale);
                 const font = self.text_font(scale);
                 const box = self.text_box();
-                const size = types.Size{ .width = box.width(), .height = box.height() };
+                const size = types.Size{ .width = box.width(), .height = if (self.line_height > 0) self.line_height else box.height() };
                 const effects = TextEffects{
-                    .shadow = if (self.text_style & TEXT_SHADOW != 0) @max(@as(i32, @intFromFloat(@round(1.5 * scale))), 1) else 0,
+                    .shadow = if (!framed and self.text_style & TEXT_SHADOW != 0) @max(@as(i32, @intFromFloat(@round(1.5 * scale))), 1) else 0,
                     .radius = if (self.text_style & TEXT_OUTLINE != 0) std.math.clamp(@as(i32, @intFromFloat(@round(font.pixel_size / 18))), 1, 6) else 0,
                     .color = self.stroke_color_rgb,
                 };
-                render_styled_text(dst, platform, self.start.x, self.start.y, &font, size, self.text_utf8.items, self.color_rgb, self.alpha, false, effects);
+                var lines = std.mem.splitScalar(u8, self.text_utf8.items, '\n');
+                var y = self.start.y;
+                const pad = effects.radius + effects.shadow;
+                while (lines.next()) |line| : (y += size.height) {
+                    if (y - pad >= dst.clip.bottom) break;
+                    if (size.height > 0 and y + size.height + pad <= dst.clip.top) continue;
+                    render_styled_text(dst, platform, self.start.x, y, &font, size, line, if (framed) 0xffffff else self.color_rgb, self.alpha, false, effects);
+                }
             },
             .spot, .none => {},
         }
     }
 
-    pub fn has_box_handles(self: *const Annotation) bool {
+    // The text frame sits just outside the caret. Its opposite corners
+    // scale a single font size, so it has no independent edge handles.
+    pub fn handle_box(self: *const Annotation, scale: f32) ?Rect {
         return switch (self.tool) {
-            .rect, .ellipse, .star, .spot, .lens, .mosaic => true,
-            else => false,
+            .rect, .ellipse, .star, .spot, .lens, .mosaic => Rect.from_corners(self.start, self.end),
+            .text => if (self.text_box().is_empty()) null else self.bounds(scale),
+            else => null,
         };
     }
 
@@ -592,14 +755,15 @@ pub const Annotation = struct {
             draw.draw_disc(dst, @floatFromInt(self.start.x), @floatFromInt(self.start.y), rad - 1.0, 0x1A8CFF, 255);
             draw.draw_disc(dst, @floatFromInt(self.end.x), @floatFromInt(self.end.y), rad + 1.0, 0xFFFFFF, 255);
             draw.draw_disc(dst, @floatFromInt(self.end.x), @floatFromInt(self.end.y), rad - 1.0, 0x1A8CFF, 255);
-        } else if (self.has_box_handles()) {
-            for (box_handles(Rect.from_corners(self.start, self.end))) |p| {
+        } else if (self.handle_box(scale)) |box| {
+            if (self.tool == .text) draw.draw_frame(dst, box, 1, 0x1A8CFF, 200);
+            for (box_handles(box), 0..) |p, i| {
+                if (self.tool == .text and (i == 1 or i == 3 or i == 4 or i == 6)) continue;
                 draw.draw_disc(dst, @floatFromInt(p.x), @floatFromInt(p.y), rad, 0xffffff, 255);
                 draw.draw_disc(dst, @floatFromInt(p.x), @floatFromInt(p.y), rad - 1, 0x1a8cff, 255);
             }
-        } else {
-            const box = self.bounds(scale);
-            draw.draw_frame(dst, box, 1, 0x1A8CFF, 200);
+        } else if (self.tool != .number) {
+            draw.draw_frame(dst, self.bounds(scale), 1, 0x1A8CFF, 200);
         }
     }
 };
@@ -644,9 +808,16 @@ pub fn render_styled_text(
     const sz = if (measured.width > 0 and measured.height > 0) measured else measure_fn(plat.context, font, text.ptr, text.len);
     if (sz.width <= 0 or sz.height <= 0) return;
 
-    const w_u: usize = @intCast(@min(sz.width, @max(1, if (centered) dst.clip.width() else dst.clip.right - x + effects.radius)));
-    const h_u: usize = @intCast(@min(sz.height, @max(1, if (centered) dst.clip.height() else dst.clip.bottom - y + effects.radius)));
+    const w_u: usize = @intCast(@min(sz.width, @max(1, if (centered) dst.extent().width() else dst.extent().right - x + effects.radius)));
+    const h_u: usize = @intCast(if (centered) @min(sz.height, dst.extent().height()) else sz.height);
     if (w_u > 32768 or h_u > 4096) return;
+    const draw_x = if (centered) x - @divTrunc(@as(i32, @intCast(w_u)), 2) else x;
+    const draw_y = if (centered) y - @divTrunc(@as(i32, @intCast(h_u)), 2) else y;
+    const width: i32 = @intCast(w_u);
+    const height: i32 = @intCast(h_u);
+    const pad = effects.radius + effects.shadow;
+    if (draw_x >= dst.clip.right + pad or draw_x + width + pad <= dst.clip.left or
+        draw_y >= dst.clip.bottom + pad or draw_y + height + pad <= dst.clip.top) return;
     var local: [128 * 64]u8 = undefined;
     const count = w_u * h_u;
     const mask = if (count <= local.len) local[0..count] else std.heap.c_allocator.alloc(u8, count) catch return;
@@ -654,10 +825,6 @@ pub fn render_styled_text(
     @memset(mask, 0);
 
     raster_fn(plat.context, font, text.ptr, text.len, mask.ptr, @intCast(w_u), @intCast(h_u), @intCast(w_u));
-    const draw_x = if (centered) x - @divTrunc(@as(i32, @intCast(w_u)), 2) else x;
-    const draw_y = if (centered) y - @divTrunc(@as(i32, @intCast(h_u)), 2) else y;
-    const width: i32 = @intCast(w_u);
-    const height: i32 = @intCast(h_u);
     if (effects.shadow > 0) {
         const offset = effects.shadow + effects.radius;
         draw.draw_alpha_mask(dst, draw_x + offset, draw_y + offset, mask.ptr, width, height, width, 0, 170);
@@ -678,6 +845,8 @@ const HistoryOp = struct {
     kind: OpKind,
     index: usize,
     target_index: usize = 0,
+    caret: ?usize = null,
+    sequence: u32 = 0,
     snapshot: ?Annotation = null,
 
     fn deinit(self: *HistoryOp, allocator: std.mem.Allocator) void {
@@ -691,6 +860,8 @@ pub const AnnotationList = struct {
     undo_ops: std.ArrayList(HistoryOp) = .empty,
     redo_ops: std.ArrayList(HistoryOp) = .empty,
     next_number: u32 = 1,
+    draft: bool = false,
+    undone_text: bool = false,
 
     // Release all annotations and undo/redo history snapshots.
     pub fn deinit(self: *AnnotationList, allocator: std.mem.Allocator) void {
@@ -708,6 +879,7 @@ pub const AnnotationList = struct {
         self.undo_ops.clearRetainingCapacity();
         self.clear_redo(allocator);
         self.next_number = 1;
+        self.draft = false;
     }
 
     // Clear redo history when a new edit happens.
@@ -716,13 +888,56 @@ pub const AnnotationList = struct {
         self.redo_ops.clearRetainingCapacity();
     }
 
+    // A new text caret participates in layout, not history. Keep redo
+    // until the first character is actually inserted.
+    pub fn begin_text(self: *AnnotationList, allocator: std.mem.Allocator, a: Annotation) !void {
+        std.debug.assert(!self.draft and a.tool == .text);
+        try self.undo_ops.ensureUnusedCapacity(allocator, 1);
+        try self.items.append(allocator, a);
+        self.draft = true;
+        self.undone_text = false;
+    }
+
+    pub fn finish_text(self: *AnnotationList, allocator: std.mem.Allocator, keep: bool) void {
+        if (!self.draft) return;
+        self.draft = false;
+        if (keep) {
+            self.clear_redo(allocator);
+            self.undo_ops.appendAssumeCapacity(.{ .kind = .add, .index = self.items.items.len - 1 });
+        } else {
+            var empty = self.items.pop().?;
+            empty.deinit(allocator);
+        }
+    }
+
+    // Leaving a cleared text box is a deletion. Reuse the pre-edit snapshot
+    // so one undo restores the text and no empty layer survives a redo.
+    pub fn discard_empty(self: *AnnotationList, allocator: std.mem.Allocator, selected: ?usize) bool {
+        if (self.draft) {
+            self.finish_text(allocator, false);
+            return true;
+        }
+        const idx = selected orelse return false;
+        if (idx >= self.items.items.len or self.undo_ops.items.len == 0) return false;
+        const item = &self.items.items[idx];
+        if (item.tool != .text or item.text_utf8.items.len != 0) return false;
+        const last = &self.undo_ops.items[self.undo_ops.items.len - 1];
+        if (last.kind != .edit or last.index != idx) return false;
+        last.kind = .delete;
+        var empty = self.items.orderedRemove(idx);
+        empty.deinit(allocator);
+        return true;
+    }
+
     // Reserve before mutating either stack. If memory is tight a failed
     // operation must not consume a snapshot or destroy the redo history.
     pub fn push(self: *AnnotationList, allocator: std.mem.Allocator, anno: Annotation) !void {
         try self.undo_ops.ensureUnusedCapacity(allocator, 1);
         try self.items.ensureUnusedCapacity(allocator, 1);
         self.clear_redo(allocator);
-        self.undo_ops.appendAssumeCapacity(.{ .kind = .add, .index = self.items.items.len });
+        const numbered = anno.tool == .number;
+        self.undo_ops.appendAssumeCapacity(.{ .kind = .add, .index = self.items.items.len, .sequence = if (numbered) self.next_number else 0 });
+        if (numbered) self.next_number = anno.number_value +| 1;
         self.items.appendAssumeCapacity(anno);
     }
 
@@ -735,7 +950,7 @@ pub const AnnotationList = struct {
 
     // Takes ownership of before, restoring it if the edit cannot be committed.
     pub fn record_edit(self: *AnnotationList, allocator: std.mem.Allocator, idx: usize, before: Annotation) !void {
-        if (idx >= self.items.items.len) {
+        if (idx >= self.items.items.len or (before.tool == .text and before.text_utf8.items.len == 0)) {
             var unused = before;
             unused.deinit(allocator);
             return;
@@ -746,7 +961,10 @@ pub const AnnotationList = struct {
         }
         try self.undo_ops.ensureUnusedCapacity(allocator, 1);
         self.clear_redo(allocator);
-        self.undo_ops.appendAssumeCapacity(.{ .kind = .edit, .index = idx, .snapshot = before });
+        const value = self.items.items[idx].number_value;
+        const renumber = before.tool == .number and value != before.number_value;
+        self.undo_ops.appendAssumeCapacity(.{ .kind = .edit, .index = idx, .snapshot = before, .sequence = if (renumber) self.next_number else 0 });
+        if (renumber) self.next_number = value +| 1;
     }
 
     pub fn reorder(self: *AnnotationList, allocator: std.mem.Allocator, idx: usize, to_front: bool) !usize {
@@ -786,7 +1004,43 @@ pub const AnnotationList = struct {
     }
 
     pub fn redo(self: *AnnotationList, allocator: std.mem.Allocator) bool {
-        return self.transfer(allocator, &self.redo_ops, &self.undo_ops, false);
+        if (!self.transfer(allocator, &self.redo_ops, &self.undo_ops, false)) return false;
+        // Outside the editor a redone clear must remove the layer.
+        _ = self.discard_empty(allocator, self.undo_ops.items[self.undo_ops.items.len - 1].index);
+        return true;
+    }
+
+    // A typing shortcut cannot move another layer or dismiss the editor.
+    // Undoing the first insertion leaves an empty caret over the redo entry.
+    pub fn text_history(self: *AnnotationList, allocator: std.mem.Allocator, idx: usize, forward: bool, offset: usize) ?usize {
+        const stack = if (forward) &self.redo_ops else &self.undo_ops;
+        if (stack.items.len == 0) return null;
+        const op = &stack.items[stack.items.len - 1];
+        if (op.index != idx) return null;
+        var caret = op.caret;
+        if (self.draft) {
+            if (!forward or !self.undone_text or op.kind != .add) return null;
+            self.finish_text(allocator, false);
+            // Undo already reserved the item and operation slots.
+            if (!self.redo(allocator)) unreachable;
+        } else if (op.kind == .edit) {
+            // Style changes keep the current insertion point in either direction.
+            if (std.mem.eql(u8, op.snapshot.?.text_utf8.items, self.items.items[idx].text_utf8.items)) caret = offset;
+            const dest = if (forward) &self.undo_ops else &self.redo_ops;
+            if (!self.transfer(allocator, stack, dest, !forward)) return null;
+            dest.items[dest.items.len - 1].caret = offset;
+        } else if (op.kind == .add and !forward and self.items.items[idx].tool == .text) {
+            if (!self.undo(allocator)) return null;
+            var blank = self.redo_ops.getLast().snapshot.?;
+            blank.text_utf8 = .empty;
+            blank.stroke_points = .empty;
+            blank.end = blank.start;
+            self.items.appendAssumeCapacity(blank);
+            self.draft = true;
+            self.undone_text = true;
+            return 0;
+        } else return null;
+        return caret orelse self.items.items[idx].text_utf8.items.len;
     }
 
     // The same reversible operation moves between stacks without a deep copy.
@@ -794,6 +1048,10 @@ pub const AnnotationList = struct {
         if (src.items.len == 0) return false;
         dst.ensureUnusedCapacity(allocator, 1) catch return false;
         var op = src.pop().?;
+        // A caret belongs to the outgoing snapshot only. Toolbar history
+        // has no cursor to save for the opposite direction.
+        op.caret = null;
+        if (op.sequence != 0) std.mem.swap(u32, &op.sequence, &self.next_number);
         switch (op.kind) {
             .add, .delete => {
                 if (op.snapshot) |item| {
@@ -831,7 +1089,7 @@ pub const AnnotationList = struct {
             const a = if (i < self.items.items.len) &self.items.items[i] else live.?;
             if (a.tool == .spot or a.tool == .lens) return selection;
             var bounds = a.bounds(scale);
-            if (a.tool == .text and a.text_utf8.items.len != 0 and a.text_box().is_empty()) {
+            if (a.tool == .text and a.text_utf8.items.len != 0 and a.line_height == 0) {
                 // Unmeasured text falls back to the native rasterizer.
                 bounds.right = selection.right;
                 bounds.bottom = @max(bounds.bottom, a.start.y + @as(i32, @intFromFloat(@ceil(a.effective_stroke_px(scale) * 2))));
@@ -850,7 +1108,7 @@ pub const AnnotationList = struct {
     // Drawing over older shapes must not move them. Text and lens tools can
     // reselect their own objects without testing unrelated freehand paths.
     pub fn pick(self: *const AnnotationList, px: i32, py: i32, scale: f32, area: Rect, tool: ToolKind, picked: ?usize) ?usize {
-        if (tool != .none and tool != .text and tool != .lens) {
+        if (tool != .none and tool != .text and tool != .number and tool != .lens) {
             const i = picked orelse return null;
             if (i >= self.items.items.len) return null;
             return if (self.items.items[i].hit_test(px, py, scale)) i else null;
@@ -898,7 +1156,14 @@ pub const AnnotationList = struct {
     ) void {
         const holes = Spotlights{ .items = self.items.items, .live = live_anno };
         var scan = holes;
-        if (scan.next() != null) draw.draw_spotlight(dst, holes);
+        const masked = scan.next() != null;
+        if (dst.viewport != null) {
+            // The preview starts transparent. Write the premultiplied mask
+            // directly instead of blending it over millions of zeroes.
+            dst.clear(dst.clip, if (masked) @as(u32, draw.spotlight_alpha) << 24 else 0);
+            var it = holes;
+            while (it.next()) |hole| dst.clear(hole, 0);
+        } else if (masked) draw.draw_spotlight(dst, holes);
 
         for (self.items.items) |*anno| {
             if (anno.tool != .spot) {

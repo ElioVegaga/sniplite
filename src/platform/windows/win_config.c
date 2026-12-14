@@ -357,6 +357,6 @@ bool win_use_config_directory(const WCHAR *dir) {
 size_t win_config_path(void *ctx, char *out_path, size_t out_cap) {
     (void)ctx;
     if (!out_path || !out_cap || !*win_config_name()) return 0;
-    int len = WideCharToMultiByte(CP_UTF8, 0, win_config_name(), -1, out_path, (int)out_cap, NULL, NULL);
+    int len = win_utf8(win_config_name(), out_path, (int)out_cap);
     return len > 0 ? (size_t)len - 1 : 0;
 }

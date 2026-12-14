@@ -76,6 +76,7 @@ void snip_core_draw_cursor(snip_cursor_t kind, uint32_t *pixels, int32_t side);
 
 /* Route a pointer move, button, or wheel event from an overlay window. */
 void snip_core_on_pointer(const snip_pointer_event_t *event);
+void snip_core_pointer_capture_lost(void);
 
 /* Route a normalized keyboard event from an overlay window. */
 void snip_core_on_key(const snip_key_event_t *event);
@@ -85,6 +86,7 @@ bool snip_core_text_caret(int32_t display, snip_rect_t *caret);
 
 /* Commit composed UTF-8 text from the OS input method into an active text box. */
 void snip_core_on_text_input(const char *text_utf8, size_t text_len);
+void snip_core_paste_text(const char *text_utf8, size_t text_len);
 
 /* Apply a preference item mutation triggered from the native settings window. */
 void snip_core_on_pref_changed(uint32_t item_id,
@@ -95,6 +97,10 @@ void snip_core_on_pref_changed(uint32_t item_id,
 /* Flush pending dirty regions and commit retained layers to the compositor. */
 void snip_core_tick(double now_ms);
 void snip_core_show_tooltip(void);
+/* A caller such as quick save needs the desktop without a selection window. */
+bool snip_core_direct_capture(void);
+/* During capture_begin, would dropping this physical display truncate the request? */
+bool snip_core_capture_requires(snip_rect_t bounds);
 /* 0 normal, 1 frozen picker, 2 live requested, 3 editor swatch sampler. */
 int32_t snip_core_picker_mode(void);
 void snip_core_picker_cursor(uint32_t *pixels, int32_t side);
@@ -103,9 +109,12 @@ void snip_core_picker_cursor(uint32_t *pixels, int32_t side);
 bool snip_core_is_capturing(void);
 
 /* In-process one-shot capture, on the UI thread. Pixel pointers expire on return.
- * A null BGRA pointer indicates cancellation. A negative index spans displays. */
-typedef void (*snip_capture_sink_t)(void *context, int32_t display_index, snip_rect_t region,
-                                     const uint32_t *bgra, const uint8_t *png, size_t png_len);
+ * COPY hands pixels to the caller. Other actions describe an already completed
+ * operation and have no pixels. A negative index spans displays. Return false
+ * on a rejected interactive copy to keep the editor available for a retry. */
+enum { SNIP_CAPTURE_CANCEL, SNIP_CAPTURE_COPY, SNIP_CAPTURE_PIN, SNIP_CAPTURE_SAVE, SNIP_CAPTURE_TEXT, SNIP_CAPTURE_VIEW, SNIP_CAPTURE_FAILURE };
+typedef bool (*snip_capture_sink_t)(void *context, int32_t display_index, snip_rect_t region,
+                                     const uint32_t *bgra, const uint8_t *png, size_t png_len, uint32_t action, bool scrolling);
 bool snip_core_capture_to(bool full, const snip_rect_t *rect, snip_capture_sink_t sink, void *context);
 
 /* Return the current declarative preferences schema pointer. */
@@ -124,16 +133,17 @@ const char *snip_core_simd_name(void);
 const char *snip_core_version(void);
 
 /* Begin/end run on the main thread. Workers own copies of the validated tag. */
-enum { SNIP_UPDATE_NETWORK = 5, SNIP_UPDATE_INVALID, SNIP_UPDATE_BUSY, SNIP_UPDATE_INSTALL_ERROR };
+enum { SNIP_UPDATE_AVAILABLE = 2, SNIP_UPDATE_LATEST, SNIP_UPDATE_NETWORK = 5, SNIP_UPDATE_INVALID, SNIP_UPDATE_BUSY, SNIP_UPDATE_INSTALL_ERROR };
+uint32_t snip_update_check(const char *url, char tag[24]);
 bool snip_update_auto(void);
 uint32_t snip_update_asset(const void *json, size_t len, const char *tag, const char *name, uint8_t sha[32]);
 bool snip_update_begin(bool install, char tag[24]);
-void snip_update_end(uint32_t result, const char *location);
+uint32_t snip_update_end(uint32_t result, const char *location);
 
 /* Darken a BGRA row with the selected SIMD kernel. */
 bool snip_core_rotation(int32_t display, snip_point_t points[4]);
 void snip_core_rotation_band(const snip_point_t points[4], snip_rect_t band, uint32_t *dst,
-                             const uint32_t *src, size_t stride, float scale, uint32_t color);
+                             const uint32_t *src, size_t stride, size_t dst_pitch, float scale, uint32_t color);
 void snip_core_dim_row(uint32_t *dst, const uint32_t *src, size_t count);
 
 /* The same measured recording controls drive hit-testing and painting. */
@@ -151,7 +161,7 @@ enum {
 };
 void snip_core_record_event(uint32_t control);
 void snip_core_record_remember(const snip_record_bar_t *bar, bool format_changed);
-const char *snip_core_record_hint(const snip_record_bar_t *bar, float scale, int32_t *center);
+const char *snip_core_record_hint(const snip_record_bar_t *bar, float scale, bool shortcut, int32_t *center);
 int32_t snip_core_record_bar(const snip_record_bar_t *bar, float scale,
                              int32_t x, int32_t y, uint32_t *pixels);
 
@@ -206,14 +216,22 @@ size_t snip_core_config_snapshot(char *out, size_t capacity);
 void snip_core_reload_config(void);
 const char *snip_core_block_apps(void);
 bool snip_core_set_block_apps(const char *text);
-snip_rect_t snip_core_prefs_apps_rect(void);
+bool snip_core_disable_exit_ask(snip_exit_source_t source);
+snip_rect_t snip_core_prefs_field_rect(void);
+/* The visible native text field uses the host action for its setting. */
+enum { SNIP_FIELD_SAVE = 9, SNIP_FIELD_RECORD = 10, SNIP_FIELD_APPS = 16 };
+uint32_t snip_core_prefs_field(void);
+const char *snip_core_prefs_field_text(void);
 const char *snip_core_last_dir(void);
 void snip_core_set_last_dir(const char *path);
 const char *snip_core_output_dir(bool recording);
 bool snip_core_set_output_dir(bool recording, const char *path);
 bool snip_core_file_stem(const uint16_t date[6], char *out, size_t capacity);
 void snip_core_bgra_to_bgr24(uint8_t *dst, const uint32_t *src, size_t count);
+bool snip_core_override_hotkeys(const char keys[SNIP_HOTKEY_COUNT][32]);
 snip_hotkey_t snip_core_hotkey(uint32_t slot);
+snip_hotkey_t snip_core_pin_shortcut(void);
+snip_hotkey_t snip_core_save_shortcut(void);
 void snip_core_on_hotkey(uint32_t slot);
 void snip_core_capture_gif(void);
 void snip_core_hotkey_label(uint32_t slot, char out[32]);
@@ -240,17 +258,24 @@ typedef struct {
     int32_t width, height, hover, down, automatic;
     int32_t rows, position;
     bool lost, full;
+    uint8_t paint_revision;
 } snip_long_bar_t;
 enum {
     SNIP_LONG_COPY = 1, SNIP_LONG_SAVE, SNIP_LONG_PIN, SNIP_LONG_OCR,
-    SNIP_LONG_TEXT, SNIP_LONG_CANCEL, SNIP_LONG_AUTO,
+    SNIP_LONG_TEXT, SNIP_LONG_EDIT, SNIP_LONG_CANCEL, SNIP_LONG_AUTO,
 };
 int32_t snip_core_stitch_bar(snip_long_bar_t *bar, int32_t x, int32_t y, uint32_t *pixels);
 
-/* Finish long screenshot: 0 copy, 1 save, 2 pin, 3 recognize, 4 copy text.
+/* Borrow the original pixels until the next feed or cancel. Starting the
+ * editor transfers their lifetime to its session. */
+const uint32_t *snip_core_stitch_source(int32_t width, int32_t height, snip_rect_t *view, snip_size_t *size);
+
+/* Finish long screenshot: 0 copy, 1 save, 2 pin, 3 recognize, 4 copy text, 5 edit.
  * A failed operation or cancelled save keeps the current canvas. */
 bool snip_core_stitch_finish(int32_t output_mode, int32_t display_index, snip_rect_t frame);
 
+/* Ask only on user dismissal, never on teardown or successful export. */
+bool snip_core_stitch_can_leave(snip_exit_source_t source);
 /* Cancel and release any active long-screenshot stitcher buffers. */
 void snip_core_stitch_cancel(void);
 

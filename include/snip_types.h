@@ -208,6 +208,7 @@ typedef struct {
     bool bold;
     bool monospace;
     bool italic;
+    const char *family; /* Optional UTF-8 family for annotations. */
 } snip_font_t;
 
 /* Platform visibility bitmask for declarative preference items. */

@@ -215,7 +215,7 @@ pub const SchemaBuilder = struct {
                 .page_index = PAGE_ABOUT,
                 .kind = .section,
                 .platform_mask = types.PLAT_ALL,
-                .label_utf8 = i18n.text(lang, .pref_about_summary),
+                .label_utf8 = config.product,
             },
         };
 

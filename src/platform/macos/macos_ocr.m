@@ -165,9 +165,14 @@ static BOOL remove_module(NSURL *dir) {
 
 /* Preferences and completion blocks run on the main thread. */
 static BOOL installing, removing, failed;
+static unsigned pending_ocr;
+
+bool macos_ocr_active(void) {
+    return installing || removing || pending_ocr;
+}
 
 int macos_ocr_refresh(void) {
-    int state = installing ? 2 : failed ? 3 : available(module_directory(), NO);
+    int state = installing ? 2 : removing ? 0 : failed ? 3 : available(module_directory(), NO);
     snip_core_ocr_state(state);
     return state;
 }
@@ -186,6 +191,7 @@ void macos_ocr_change(BOOL install) {
     NSURL *dir = module_directory();
     if (!install) {
         removing = YES;
+        macos_preferences_refresh();
         dispatch_async(worker_queue(), ^{ finish_change(remove_module(dir)); });
         return;
     }
@@ -313,11 +319,13 @@ bool macos_ocr_request(const uint32_t *px, int w, int h, int stride, void (^comp
     if (!request) return false;
     NSURL *dir = module_directory();
     BOOL table = snip_core_settings().ocr_table;
+    ++pending_ocr;
     dispatch_async(worker_queue(), ^{
         @autoreleasepool {
             NSData *text = recognize(dir, request, w, h, table);
             BOOL broken = !text && !available(dir, YES);
             dispatch_async(dispatch_get_main_queue(), ^{
+                --pending_ocr;
                 if (broken && !removing && !installing) {
                     failed = YES;
                     macos_preferences_refresh();

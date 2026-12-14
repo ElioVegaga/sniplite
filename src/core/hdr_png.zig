@@ -8,7 +8,7 @@
 const std = @import("std");
 const Rotation = @import("rotation.zig").Rotation;
 const types = @import("types.zig");
-const flate = std.compress.flate;
+const Deflate = @import("deflate.zig");
 const Buffer = std.Io.Writer.Allocating;
 const Rgb = @Vector(3, f32);
 
@@ -102,11 +102,9 @@ pub fn encode(alloc: std.mem.Allocator, disp: *const types.Display, rect: types.
     table.init();
     const row = try alloc.alloc(u8, width * 6 + 1);
     defer alloc.free(row);
-    const window = try alloc.alloc(u8, flate.max_window_len);
-    defer alloc.free(window);
-    const compressor = try alloc.create(flate.Compress);
+    const compressor = try alloc.create(Deflate);
     defer alloc.destroy(compressor);
-    compressor.* = try flate.Compress.init(w, window, .zlib, .fastest);
+    try compressor.init(w);
     const pitch: usize = @intCast(disp.hdr_stride_pixels);
     const first = @as(usize, @intCast(rect.top)) * pitch + @as(usize, @intCast(rect.left));
 
@@ -135,7 +133,7 @@ pub fn encode(alloc: std.mem.Allocator, disp: *const types.Display, rect: types.
             inline for (0..6) |c| row[1 + x * 6 + c] = sample[c] -% previous[c];
             previous = sample;
         }
-        try compressor.writer.writeAll(row);
+        try compressor.write(row);
     }
     try compressor.finish();
     try finish_chunk(&out, idat);

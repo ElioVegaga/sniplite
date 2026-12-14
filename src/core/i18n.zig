@@ -21,8 +21,8 @@ pub const Locale = struct {
         return .{ .language = language(id) };
     }
 
-    pub fn tr(self: Locale, id: StringId) []const u8 {
-        return std.mem.span(text(self.language, id));
+    pub fn tr(self: Locale, id: StringId) [:0]const u8 {
+        return lookup(@backingInt(id), self.language);
     }
 
     // One name per editor action for both shortcuts and hover descriptions.
@@ -60,7 +60,8 @@ pub const Locale = struct {
 const columns = 8;
 // Keep compact offsets relative to each language, even beyond 64 KiB total.
 var bases: [columns]usize = undefined;
-var offsets: [columns][catalog.total]u16 = undefined;
+// One past the final label, so a lookup never scans for its terminator.
+var offsets: [columns][catalog.total + 1]u16 = undefined;
 var strings: [catalog.size]u8 = undefined;
 var ready = std.atomic.Value(u8).init(0);
 
@@ -86,24 +87,31 @@ fn ensure_catalog() void {
     var i: usize = 0;
     for (&bases, &offsets) |*base, *column| {
         base.* = i;
-        for (column) |*offset| {
+        for (column[0..catalog.total]) |*offset| {
             offset.* = @intCast(i - base.*);
             i += (std.mem.indexOfScalar(u8, strings[i..], 0) orelse unreachable) + 1;
         }
+        column[catalog.total] = @intCast(i - base.*);
     }
     std.debug.assert(i == strings.len);
     ready.store(2, .release);
 }
 
-fn lookup(row: usize, lang: config.Language) [*:0]const u8 {
+fn lookup(row: usize, lang: config.Language) [:0]const u8 {
     ensure_catalog();
     const col: usize = @intCast(@max(0, @backingInt(lang) - 1));
-    return @ptrCast(&strings[bases[col] + offsets[col][row]]);
+    const start = bases[col] + offsets[col][row];
+    const end = bases[col] + offsets[col][row + 1] - 1;
+    return strings[start..end :0];
 }
 
 pub fn text(lang: config.Language, id: StringId) [*:0]const u8 {
-    if (id == .pref_about_summary) return config.product;
-    return lookup(@backingInt(id), lang);
+    return (Locale{ .language = lang }).tr(id).ptr;
+}
+
+pub export fn snip_core_win_label(lang: u32, id: u32) callconv(.c) [*:0]const u8 {
+    if (id >= catalog.total - catalog.shared) return "";
+    return lookup(catalog.shared + id, language(lang)).ptr;
 }
 
 pub fn native(lang: config.Language, key: [*:0]const u8) [*:0]const u8 {
@@ -113,8 +121,8 @@ pub fn native(lang: config.Language, key: [*:0]const u8) [*:0]const u8 {
     const english = std.mem.span(key);
     while (left < right) {
         const i = (left + right) / 2;
-        switch (std.mem.order(u8, std.mem.span(lookup(i, .en)), english)) {
-            .eq => return lookup(i, lang),
+        switch (std.mem.order(u8, lookup(i, .en), english)) {
+            .eq => return lookup(i, lang).ptr,
             .lt => left = i + 1,
             .gt => right = i,
         }
@@ -123,9 +131,5 @@ pub fn native(lang: config.Language, key: [*:0]const u8) [*:0]const u8 {
 }
 
 export fn snip_inflate(src: [*]const u8, len: usize, dst: [*]u8, capacity: usize) bool {
-    var input = std.Io.Reader.fixed(src[0..len]);
-    var output = std.Io.Writer.fixed(dst[0..capacity]);
-    var decoder = std.compress.flate.Decompress.init(&input, .raw, &.{});
-    const written = decoder.reader.streamRemaining(&output) catch return false;
-    return written == capacity;
+    return @import("inflate.zig").inflate(src[0..len], dst[0..capacity]);
 }

@@ -252,6 +252,15 @@ Function ${prefix}ClosePrevious
     System::Call 'kernel32::QueryFullProcessImageNameW(p r2, i 0, w .r3, *i ${NSIS_MAX_STRLEN}) i.r4'
     StrCmp $4 0 failed
     StrCmp $3 "$INSTDIR\${MAIN}" 0 release
+    ; The 1.x daemon cancels its recorder on exit. The toolbar belongs
+    ; to a helper process, outside the daemon's own window list.
+    ${If} $Original == 1
+        FindWindow $3 "sniplite.recorder"
+        StrCmp $3 0 0 failed
+    ${EndIf}
+    ; A transient notification owns no work. Defer closing Preferences until
+    ; all other windows have been checked, including owned modal dialogs.
+    StrCpy $6 0
     System::Call 'user32::GetTopWindow(p 0) p.r3'
     StrCpy $5 8192
 next:
@@ -260,23 +269,42 @@ next:
     StrCmp $5 0 failed
     System::Call 'user32::GetWindowThreadProcessId(p r3, *i.r4)'
     ${If} $4 == $1
-        System::Call 'user32::IsWindowVisible(p r3) i.r4'
-        StrCmp $4 0 0 failed
+        System::Call 'user32::GetClassNameW(p r3, w .r4, i 64)'
+        ; A hidden pin is still in use.
+        StrCmp $4 "sniplite.pin" failed
+        StrCmp $4 "sniplite_next.pin" failed
+        System::Call 'user32::IsWindowVisible(p r3) i.r7'
+        ${If} $7 <> 0
+            ${If} $4 == "sniplite_next.prefs"
+                StrCpy $6 $3
+            ${ElseIf} $4 != "sniplite.notice"
+                Goto failed
+            ${EndIf}
+        ${EndIf}
     ${EndIf}
     System::Call 'user32::GetWindow(p r3, i 2) p.r3'
     Goto next
 close:
     System::Call 'user32::GetWindowThreadProcessId(p r0, *i.r4)'
     StrCmp $4 $1 0 failed
-    ${If} $Original == 1
-        System::Call 'user32::PostMessageW(p r0, i 16, p 0, p 0) i.r3'
+    ${If} $6 <> 0
+        System::Call 'user32::GetWindowThreadProcessId(p r6, *i.r4)'
+        StrCmp $4 $1 0 failed
+        ; Do not discard an unapplied program list. EM_GETMODIFY resets
+        ; when Preferences reloads the value after Apply.
+        System::Call 'user32::FindWindowExW(p r6, p 0, w "EDIT", p 0) p.r3'
+        ${If} $3 <> 0
+            System::Call 'user32::SendMessageTimeoutW(p r3, i 0xB8, p 0, p 0, i 3, i 1000, *p.r4) p.r5'
+            StrCmp $5 0 failed
+            StrCmp $4 0 0 failed
+        ${EndIf}
+        System::Call 'user32::PostMessageW(p r6, i 16, p 0, p 0) i.r3'
         StrCmp $3 0 failed
-    ${Else}
-        ClearErrors
-        ExecWait '"$INSTDIR\${MAIN}" quit' $3
-        IfErrors failed
-        StrCmp $3 0 0 failed
     ${EndIf}
+    ; Both windows use the same UI queue. WM_CLOSE lets the daemon
+    ; refuse to exit for hidden pins, recordings and other work in flight.
+    System::Call 'user32::PostMessageW(p r0, i 16, p 0, p 0) i.r3'
+    StrCmp $3 0 failed
     System::Call 'kernel32::WaitForSingleObject(p r2, i 5000) i.r3'
     StrCmp $3 0 0 failed
     StrCpy $Restart 1
