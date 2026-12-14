@@ -91,7 +91,7 @@ typedef struct {
     HWND overlay_hwnd;
     int32_t display_index;
     wchar_t high_surrogate;
-    bool dragging, staged, text_input, composing, read_failed;
+    bool dragging, staged, primed, text_input, composing, read_failed;
     snip_point_t corners[4];
     bool rotated;
     win_layer_t layers[SNIP_LAYER_COUNT];
@@ -104,7 +104,7 @@ void win_present_release(struct win_present *);
 bool win_scene_commit(struct win_scene *);
 struct win_scene *win_scene_freeze(struct win_present *, struct ID3D11DeviceContext *, struct ID3D11Texture2D *,
                                    int, int);
-void win_scene_close(struct win_scene **);
+bool win_scene_close(struct win_scene **, bool reuse);
 bool win_scene_present(win_display_slot_t *);
 void win_queue_pixels(win_display_slot_t *);
 bool win_read_pixels(win_display_slot_t *);
@@ -115,7 +115,7 @@ typedef struct {
     HWND daemon_hwnd;
     int32_t display_count;
     int32_t captured_count;
-    bool first_frame;
+    bool first_frame, refresh_gpu;
     bool transient;
     struct {
         double start, grab, ready, painted, focused;
@@ -150,6 +150,7 @@ void win_opaque(uint32_t *p, size_t count);
 float win_monitor_scale(HMONITOR monitor);
 double win_now_ms(void *ctx);
 void win_capture_set_fast(bool fast);
+void win_capture_changed(void);
 void win_capture_shutdown(void);
 bool win_capture_begin(void *ctx, snip_display_list_t *out_displays);
 bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *pixels);
@@ -164,9 +165,11 @@ void win_snap_query_async(void *ctx,
 
 /* Overlay window creation and retained layer compositing (win_compositor.c). */
 bool win_exclude_from_capture(HWND hwnd);
+#define OVERLAY_CLASS L"sniplite_next.overlay"
 bool win_overlay_register_class(HINSTANCE instance);
 void win_overlay_prepare(HINSTANCE instance);
 void win_overlay_stage(win_display_slot_t *slot);
+void win_overlay_prime(const RECT *bounds, int n, HWND *windows);
 void win_overlay_release(win_display_slot_t *slot);
 bool win_overlay_open(win_context_t *win);
 bool win_prepare_backbuffer(win_display_slot_t *slot);

@@ -36,16 +36,20 @@ struct Device {
     const struct {
         IUnknownVtbl base;
         HRESULT(WINAPI *commit)(Device *);
-        void *wait, *stats;
+        HRESULT(WINAPI *wait)(Device *);
+        void *stats;
         HRESULT(WINAPI *target)(Device *, HWND, BOOL, Target **);
         HRESULT(WINAPI *visual)(Device *, Visual **);
         HRESULT(WINAPI *surface)(Device *, UINT, UINT, DXGI_FORMAT, DXGI_ALPHA_MODE, Surface **);
     } *vt;
 };
 
+#define DIM_BGRA 0x70000000u
+
 struct win_present {
     HMODULE lib;
     Device *dev;
+    Surface *dim;
     /* The display worker and the UI can release the same adapter independently. */
     LONG refs;
     bool dirty;
@@ -67,14 +71,15 @@ static void scene_release(void *ptr) {
     if (ptr) IUnknown_Release((IUnknown *)ptr);
 }
 
-void win_scene_close(struct win_scene **ptr) {
+bool win_scene_close(struct win_scene **ptr, bool reuse) {
     struct win_scene *s = *ptr;
-    if (!s) return;
+    if (!s) return true;
     *ptr = NULL;
-    if (s->target) {
-        s->target->vt->root(s->target, NULL);
-        s->present->dev->vt->commit(s->present->dev);
-    }
+    /* An empty target is reused before the next frame is available. Do
+     * not expose its old desktop on a quick Esc followed by F1. */
+    Device *dev = s->present->dev;
+    bool empty = !s->target || (SUCCEEDED(s->target->vt->root(s->target, NULL)) &&
+                                SUCCEEDED(dev->vt->commit(dev)) && (!reuse || SUCCEEDED(dev->vt->wait(dev))));
     for (int i = 0; i < SNIP_LAYER_COUNT; i++) {
         scene_release(s->planes[i].image);
         scene_release(s->layers[i]);
@@ -82,6 +87,7 @@ void win_scene_close(struct win_scene **ptr) {
     scene_release(s->target);
     win_present_release(s->present);
     free(s);
+    return empty;
 }
 
 /* DWM may return a tile in the middle of its atlas. BeginDraw's offset is
@@ -127,7 +133,7 @@ static bool upload(struct win_scene *s, ID3D11DeviceContext *dc, int k, int w, i
     scene_release(dst);
     if (FAILED(image->vt->end(image))) return false;
     Visual *v = s->layers[k];
-    return !fresh || SUCCEEDED(v->vt->content(v, image));
+    return !v || !fresh || SUCCEEDED(v->vt->content(v, image));
 }
 
 struct win_present *win_present_ref(struct win_present *p) {
@@ -137,6 +143,7 @@ struct win_present *win_present_ref(struct win_present *p) {
 
 void win_present_release(struct win_present *p) {
     if (p && !InterlockedDecrement(&p->refs)) {
+        scene_release(p->dim);
         scene_release(p->dev);
         if (p->lib) FreeLibrary(p->lib);
         free(p);
@@ -160,7 +167,20 @@ struct win_present *win_present_open(ID3D11Device *device) {
     if (create && SUCCEEDED(ID3D11Device_QueryInterface(device, &iid_dxgi, (void **)&dxgi))) {
         HRESULT hr = create(dxgi, &iid_device, (void **)&s->dev);
         scene_release(dxgi);
-        if (SUCCEEDED(hr)) return s;
+        if (SUCCEEDED(hr)) {
+            /* A single immutable texel covers all four sides of the selection.
+             * Initialize the upload path before F1 without touching the desktop. */
+            struct win_scene prep = { .present = s };
+            ID3D11DeviceContext *dc;
+            ID3D11Device_GetImmediateContext(device, &dc);
+            const uint32_t pixel = DIM_BGRA;
+            if (upload(&prep, dc, 0, 1, 1, &pixel, NULL, NULL) && SUCCEEDED(s->dev->vt->commit(s->dev)))
+                s->dim = prep.planes[0].image;
+            else
+                scene_release(prep.planes[0].image);
+            scene_release(dc);
+            return s;
+        }
     }
     win_present_release(s);
     return NULL;
@@ -174,7 +194,7 @@ struct win_scene *win_scene_freeze(struct win_present *p, ID3D11DeviceContext *d
     s->present = win_present_ref(p);
     if (SUCCEEDED(p->dev->vt->visual(p->dev, &s->layers[0])) && upload(s, dc, 0, w, h, NULL, frame, NULL))
         return s;
-    win_scene_close(&s);
+    win_scene_close(&s, false);
     return NULL;
 }
 
@@ -217,7 +237,11 @@ bool win_scene_present(win_display_slot_t *slot) {
         if (!l->prev_visible || l->dirty || l->dirty_rect.right > l->dirty_rect.left) {
             bool solid = l->is_solid;
             if (!solid && !l->pixels) return false;
-            if (!upload(s, slot->reader, k, solid ? 1 : l->width, solid ? 1 : l->height,
+            if (solid && l->solid_bgra == DIM_BGRA && s->present->dim) {
+                if (FAILED(v->vt->content(v, s->present->dim))) return false;
+                scene_release(s->planes[k].image);
+                s->planes[k].image = NULL;
+            } else if (!upload(s, slot->reader, k, solid ? 1 : l->width, solid ? 1 : l->height,
                         solid ? &l->solid_bgra : l->pixels, NULL, NULL))
                 return false;
             changed = true;

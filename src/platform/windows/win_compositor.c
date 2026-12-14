@@ -19,8 +19,9 @@
 #include <windowsx.h>
 
 static HWND capture_windows[SNIP_MAX_DISPLAYS];
+static HWND gpu_windows[SNIP_MAX_DISPLAYS];
 static UINT taskbar_created;
-static const wchar_t *OVERLAY_CLASS = L"sniplite_next.overlay";
+#define DISPLAY_TIMER 146
 static bool dialog_open;
 
 /* Encode (display_index, layer_kind) into an opaque handle. */
@@ -322,7 +323,7 @@ static snip_rect_t corner_bounds(const snip_point_t corners[4], int pad) {
 static bool software_overlay(win_display_slot_t *slot) {
     /* An unmappable first frame is handled once by the owner at commit. */
     if (!win_read_pixels(slot)) return false;
-    win_scene_close(&slot->scene);
+    win_scene_close(&slot->scene, false);
     HWND hwnd = slot->overlay_hwnd;
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if (ex & WS_EX_NOREDIRECTIONBITMAP) {
@@ -699,16 +700,30 @@ static void create_capture_window(HINSTANCE instance, int i) {
 
 /* Dispatch overlay window input messages directly into the shared Zig core. */
 static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    /* Collapse display changes from the same reconnect into one rebuild. */
+    if (hwnd == capture_windows[0] && msg == WM_DISPLAYCHANGE) {
+        if (!SetTimer(hwnd, DISPLAY_TIMER, 180, NULL)) win_capture_changed();
+    } else if (hwnd == capture_windows[0] && msg == WM_TIMER && wparam == DISPLAY_TIMER) {
+        KillTimer(hwnd, DISPLAY_TIMER);
+        win_capture_changed();
+        return 0;
+    }
     if (msg == taskbar_created && msg && hwnd == capture_windows[0]) {
         win_tray_restore();
         return 0;
     }
     win_display_slot_t *slot = (win_display_slot_t *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!slot) {
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         /* Reserve single-key shortcuts for the overlay until text entry. */
-        if (msg == WM_CREATE) ImmAssociateContext(hwnd, NULL);
+        if (msg == WM_CREATE) {
+            BOOL disable = TRUE;
+            DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
+            ImmAssociateContext(hwnd, NULL);
+        }
         if (msg == WM_NCDESTROY) {
             for (int i = 0; i < SNIP_MAX_DISPLAYS; i++) {
+                if (hwnd == gpu_windows[i]) gpu_windows[i] = NULL;
                 if (hwnd != capture_windows[i]) continue;
                 capture_windows[i] = NULL;
                 if (!i) create_capture_window((HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE), i);
@@ -906,11 +921,47 @@ bool win_overlay_register_class(HINSTANCE instance) {
     return true;
 }
 
-/* Keep only hidden 1x1 windows between captures. Secondary monitors
- * otherwise pay for a new top-level window on every hotkey. */
+/* A primed window must never have a GDI bitmap or a previous desktop.
+ * Keep the software pool separate for mixed HDR and SDR configurations. */
+static HWND gpu_window(int i) {
+    if (!gpu_windows[i])
+        gpu_windows[i] = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                                         OVERLAY_CLASS, L"sniplite", WS_POPUP, 0, 0, 1, 1,
+                                         NULL, NULL, GetModuleHandleW(NULL), NULL);
+    return gpu_windows[i];
+}
+
 void win_overlay_prepare(HINSTANCE instance) {
     int count = min(GetSystemMetrics(SM_CMONITORS), SNIP_MAX_DISPLAYS);
-    for (int i = 1; i < count; i++) create_capture_window(instance, i);
+    for (int i = 1; i < count; ++i) create_capture_window(instance, i);
+    if (!snip_core_settings().capture_gdi)
+        for (int i = 0; i < count; ++i) gpu_window(i);
+}
+
+/* Overlap the first desktop refresh with displaying empty targets. Never
+ * activate them until the complete frozen image is ready for input. */
+void win_overlay_prime(const RECT *bounds, int n, HWND *windows) {
+    const UINT flags = SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS | SWP_SHOWWINDOW;
+    for (int i = 0; i < n; ++i)
+        if (!gpu_window(i)) return;
+    bool ok;
+    if (n == 1) {
+        RECT r = bounds[0];
+        ok = SetWindowPos(gpu_windows[0], HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+    } else {
+        HDWP pos = BeginDeferWindowPos(n);
+        for (int i = 0; i < n && pos; ++i) {
+            RECT r = bounds[i];
+            pos = DeferWindowPos(pos, gpu_windows[i], HWND_TOPMOST, r.left, r.top,
+                                 r.right - r.left, r.bottom - r.top, flags);
+        }
+        ok = pos && EndDeferWindowPos(pos);
+    }
+    if (ok) {
+        memcpy(windows, gpu_windows, n * sizeof(*windows));
+    } else {
+        for (int i = 0; i < n; ++i) ShowWindow(gpu_windows[i], SW_HIDE);
+    }
 }
 
 /* Let DWM allocate the first window in parallel with the GDI readback.
@@ -952,7 +1003,9 @@ bool win_overlay_open(win_context_t *win) {
         bool layered = live || slot->editor_dib;
         HWND hwnd = layered ? NULL : capture_windows[i];
         int x = slot->monitor_rect.left, y = slot->monitor_rect.top;
-        if (hwnd) {
+        if (slot->primed) {
+            hwnd = slot->overlay_hwnd;
+        } else if (hwnd) {
             LONG_PTR flags = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             LONG_PTR wanted =
                 slot->scene ? flags | WS_EX_NOREDIRECTIONBITMAP : flags & ~WS_EX_NOREDIRECTIONBITMAP;
@@ -1001,14 +1054,16 @@ void win_overlay_release(win_display_slot_t *slot) {
     win_ime_end(slot);
     slot->dragging = false;
     slot->overlay_hwnd = NULL;
-    if (hwnd == capture_windows[slot->display_index]) {
+    if (slot->primed || hwnd == capture_windows[slot->display_index]) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if (GetCapture() == hwnd) ReleaseCapture();
         KillTimer(hwnd, 95);
         ShowWindow(hwnd, SW_HIDE);
-        win_scene_close(&slot->scene);
-        bool reset = !slot->staged || cloak(hwnd, FALSE);
-        slot->staged = false;
+        /* A software fallback gives a primed window a redirection bitmap.
+         * Retire that HWND instead of revealing the old bitmap next time. */
+        bool reset = (!slot->primed || slot->scene) && win_scene_close(&slot->scene, slot->primed);
+        if (slot->staged && !cloak(hwnd, FALSE)) reset = false;
+        slot->staged = slot->primed = false;
         if (reset && SetWindowPos(hwnd, NULL, 0, 0, 1, 1, SWP_NOZORDER | SWP_NOACTIVATE)) return;
     }
     DestroyWindow(hwnd);
@@ -1018,6 +1073,10 @@ void win_overlay_close(win_context_t *win) {
     dialog_open = false;
     if (win->picker_popup) DestroyWindow(win->picker_popup);
     win->picker_popup = NULL;
+    /* Hide every screen before waiting for any composition target. */
+    if (win->display_count > 1)
+        for (int i = 0; i < win->display_count; ++i)
+            if (win->slots[i].overlay_hwnd) ShowWindow(win->slots[i].overlay_hwnd, SW_HIDE);
     for (int32_t i = 0; i < win->display_count; i++)
         win_overlay_release(&win->slots[i]);
 }
@@ -1153,7 +1212,7 @@ void win_layer_commit(void *ctx) {
     GetCursorPos(&pt);
     HWND focus = win->slots[0].overlay_hwnd;
     /* Reveal the committed GPU targets together. GDI windows still need WM_PAINT. */
-    bool batch = win->display_count > 1;
+    bool batch = win->display_count > 1 && !IsWindowVisible(focus);
     for (int i = 0; batch && i < win->display_count; i++) batch = win->slots[i].scene != NULL;
     if (batch) {
         HDWP pos = BeginDeferWindowPos(win->display_count);
@@ -1168,7 +1227,7 @@ void win_layer_commit(void *ctx) {
         win_display_slot_t *slot = &win->slots[i];
         if (PtInRect(&slot->monitor_rect, pt)) focus = slot->overlay_hwnd;
         HWND hwnd = slot->overlay_hwnd;
-        if (batch) {
+        if (batch || (slot->scene && IsWindowVisible(hwnd))) {
             ValidateRect(hwnd, NULL);
         } else if (slot->staged) {
             HDC dc = GetDC(hwnd);

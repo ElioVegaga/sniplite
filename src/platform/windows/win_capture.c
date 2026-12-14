@@ -19,6 +19,7 @@ typedef struct {
     HMONITOR monitor;
     IDXGIOutput1 *output;
     ID3D11Device *device;
+    LUID adapter;
     bool use_gdi;
     struct win_present *present;
 } gpu_output_t;
@@ -26,7 +27,8 @@ typedef struct {
 static struct {
     SRWLOCK lock;
     PTP_WORK worker;
-    LONG enabled;
+    LONG enabled, reset;
+    bool pending; /* UI thread only, while a screenshot owns the outputs. */
     HMODULE dxgi, d3d;
     IDXGIFactory1 *factory;
     gpu_output_t outputs[SNIP_MAX_DISPLAYS];
@@ -38,14 +40,18 @@ static const GUID kOutput1 = { 0x00cddea8, 0x939b, 0x4b83, { 0xa3, 0x40, 0xa6, 0
 static const GUID kTexture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 static const GUID kDevice3 = { 0x6007896c, 0x3244, 0x4afd, { 0xbf, 0x18, 0xa6, 0xd3, 0xbe, 0xda, 0x50, 0x23 } };
 
-/* Drop device references after a topology change or a switch back to GDI. */
-static void release_gpu(void) {
-    while (gpu.count > 0) {
-        gpu_output_t *item = &gpu.outputs[--gpu.count];
+static void release_outputs(gpu_output_t *outputs, int count) {
+    while (count > 0) {
+        gpu_output_t *item = &outputs[--count];
         win_present_release(item->present);
         IDXGIOutput1_Release(item->output);
         ID3D11Device_Release(item->device);
     }
+}
+
+static void release_gpu(void) {
+    release_outputs(gpu.outputs, gpu.count);
+    gpu.count = 0;
     if (gpu.factory) IDXGIFactory1_Release(gpu.factory);
     if (gpu.d3d) FreeLibrary(gpu.d3d);
     if (gpu.dxgi) FreeLibrary(gpu.dxgi);
@@ -54,9 +60,9 @@ static void release_gpu(void) {
 }
 
 /* One hardware device per adapter, shared across attached displays. */
-static void build_gpu(void) {
-    gpu.dxgi = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    gpu.d3d = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+static void build_gpu(const gpu_output_t *previous, int count) {
+    if (!gpu.dxgi) gpu.dxgi = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!gpu.d3d) gpu.d3d = LoadLibraryExW(L"d3d11.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!gpu.dxgi || !gpu.d3d) return;
     HRESULT (WINAPI *create_factory)(REFIID, void **) = (void *)GetProcAddress(gpu.dxgi, "CreateDXGIFactory1");
     PFN_D3D11_CREATE_DEVICE create_device = (void *)GetProcAddress(gpu.d3d, "D3D11CreateDevice");
@@ -74,12 +80,23 @@ static void build_gpu(void) {
             if (FAILED(IDXGIAdapter1_EnumOutputs(adapter, oi, &output))) break;
             DXGI_OUTPUT_DESC desc;
             if (SUCCEEDED(IDXGIOutput_GetDesc(output, &desc)) && desc.AttachedToDesktop) {
+                /* A display event invalidates the output list, often leaving
+                 * the adapter and its composition device intact. */
+                for (int i = 0; !device && i < count; ++i) {
+                    const gpu_output_t *old = &previous[i];
+                    if (!old->present || memcmp(&old->adapter, &info.AdapterLuid, sizeof(LUID)) ||
+                        FAILED(ID3D11Device_GetDeviceRemovedReason(old->device))) continue;
+                    device = old->device;
+                    ID3D11Device_AddRef(device);
+                    present = win_present_ref(old->present);
+                }
                 if (!device) {
                     create_device((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                   NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL);
                 }
                 gpu_output_t *item = &gpu.outputs[gpu.count];
                 if (device && SUCCEEDED(IDXGIOutput_QueryInterface(output, &kOutput1, (void **)&item->output))) {
+                    item->adapter = info.AdapterLuid;
                     item->monitor = desc.Monitor;
                     item->device = device;
                     if (!present) present = win_present_open(device);
@@ -103,18 +120,42 @@ static void CALLBACK prepare_gpu(PTP_CALLBACK_INSTANCE instance, void *context, 
     (void)context;
     (void)work;
     AcquireSRWLockExclusive(&gpu.lock);
-    release_gpu();
+    bool reset = InterlockedExchange(&gpu.reset, FALSE);
     if (InterlockedCompareExchange(&gpu.enabled, 0, 0)) {
-        build_gpu();
+        /* A second notification can be queued before the first finishes. */
+        if (!reset && gpu.factory && IDXGIFactory1_IsCurrent(gpu.factory)) {
+            ReleaseSRWLockExclusive(&gpu.lock);
+            return;
+        }
+        gpu_output_t previous[SNIP_MAX_DISPLAYS];
+        int count = gpu.count;
+        memcpy(previous, gpu.outputs, count * sizeof(*previous));
+        gpu.count = 0;
+        if (gpu.factory) IDXGIFactory1_Release(gpu.factory);
+        gpu.factory = NULL;
+        build_gpu(previous, reset ? 0 : count);
+        release_outputs(previous, count);
         if (!gpu.count) release_gpu();
-    }
+    } else release_gpu();
     ReleaseSRWLockExclusive(&gpu.lock);
+}
+
+static void request_gpu(bool reset) {
+    if (!gpu.worker) return;
+    if (reset) InterlockedExchange(&gpu.reset, TRUE);
+    SubmitThreadpoolWork(gpu.worker);
 }
 
 void win_capture_set_fast(bool fast) {
     if (InterlockedExchange(&gpu.enabled, fast) == (LONG)fast) return;
     if (!gpu.worker) gpu.worker = CreateThreadpoolWork(prepare_gpu, NULL, NULL);
-    if (gpu.worker) SubmitThreadpoolWork(gpu.worker);
+    request_gpu(true);
+}
+
+void win_capture_changed(void) {
+    if (!gpu.enabled) return;
+    if (snip_core_is_capturing()) gpu.pending = true;
+    else request_gpu(false);
 }
 
 const char *win_capture_backend(void) {
@@ -155,6 +196,7 @@ void win_queue_pixels(win_display_slot_t *slot) {
     if (!slot->desktop) return;
     ID3D11DeviceContext_CopyResource(slot->reader, (ID3D11Resource *)slot->staging,
                                      (ID3D11Resource *)slot->desktop);
+    ID3D11DeviceContext_Flush(slot->reader);
     release_frame(slot->held, slot->desktop);
     slot->held = NULL;
     slot->desktop = NULL;
@@ -171,7 +213,7 @@ bool win_read_pixels(win_display_slot_t *slot) {
         /* A removed device cannot service a later mouse move. Rebuild once. */
         if (slot->scene && (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)) {
             slot->read_failed = true;
-            if (gpu.worker) SubmitThreadpoolWork(gpu.worker);
+            request_gpu(true);
         }
         return false;
     }
@@ -206,7 +248,7 @@ typedef struct {
     RECT bounds;
     HRESULT status;
     UINT white;
-    bool hdr, masked;
+    bool hdr, masked, compose;
     ID3D11Texture2D *probe, *desktop;
     RECT sample;
     struct win_scene *scene;
@@ -220,7 +262,9 @@ typedef struct {
     HDC screen_dc;
     int count;
     bool stale;
+    double deadline;
     desktop_frame_t frames[SNIP_MAX_DISPLAYS];
+    HWND windows[SNIP_MAX_DISPLAYS];
 } enum_monitor_ctx_t;
 
 /* Queue all outputs before waiting on any of them. Software and HDR paths
@@ -237,18 +281,17 @@ static bool stage_texture(gpu_output_t *item, ID3D11Texture2D *texture, desktop_
     desc.Usage = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | (white ? 0 : D3D11_CPU_ACCESS_WRITE);
     ID3D11Texture2D *stage = NULL;
-    if (FAILED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &stage))) return false;
 
     ID3D11DeviceContext *ctx = NULL;
     ID3D11Device_GetImmediateContext(device, &ctx);
-    if (!white && !snip_core_direct_capture() && !snip_core_picker_mode())
-        frame->scene = win_scene_freeze(item->present, ctx, texture, w, h);
+    bool compose = frame->compose && item->present && !white;
     /* The last row holds four RGB probes outside the magnifier tile. */
-    if (frame->scene && w >= 25 && h >= 19) {
-        desc.Width = 25;
-        desc.Height = 20;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &frame->probe))) {
+    if (compose && w >= 25 && h >= 19) {
+        D3D11_TEXTURE2D_DESC tile = desc;
+        tile.Width = 25;
+        tile.Height = 20;
+        tile.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(device, &tile, NULL, &frame->probe))) {
             POINT pt;
             if (GetCursorPos(&pt) && PtInRect(&frame->bounds, pt)) {
                 int x = pt.x - frame->bounds.left, y = pt.y - frame->bounds.top;
@@ -265,9 +308,18 @@ static bool stage_texture(gpu_output_t *item, ID3D11Texture2D *texture, desktop_
                 ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)frame->probe, 0, i, 19, 0,
                                                           (ID3D11Resource *)texture, 0, &box);
             }
-            ID3D11Texture2D_AddRef(texture);
-            frame->desktop = texture;
+            /* Submit the tile ahead of the full-size surface allocation. */
+            ID3D11DeviceContext_Flush(ctx);
         }
+    }
+    if (compose) frame->scene = win_scene_freeze(item->present, ctx, texture, w, h);
+    if (FAILED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &stage))) {
+        ID3D11DeviceContext_Release(ctx);
+        return false;
+    }
+    if (frame->scene && frame->probe) {
+        ID3D11Texture2D_AddRef(texture);
+        frame->desktop = texture;
     }
     if (!frame->desktop)
         ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)stage, (ID3D11Resource *)texture);
@@ -277,7 +329,7 @@ static bool stage_texture(gpu_output_t *item, ID3D11Texture2D *texture, desktop_
 }
 
 static void drop_frame(desktop_frame_t *frame) {
-    win_scene_close(&frame->scene);
+    win_scene_close(&frame->scene, false);
     if (frame->stage) {
         ID3D11Texture2D_Release(frame->stage);
         ID3D11DeviceContext_Release(frame->ctx);
@@ -381,10 +433,16 @@ static bool has_color(const win_display_slot_t *slot) {
 }
 
 /* Start all duplications before waiting for the first refresh. */
-static HRESULT duplicate_output(gpu_output_t *item, desktop_frame_t *frame) {
+static HRESULT duplicate_output(gpu_output_t *item, desktop_frame_t *frame, bool changed) {
     DXGI_OUTPUT_DESC desc;
-    if (FAILED(IDXGIOutput1_GetDesc(item->output, &desc)) || desc.Monitor != item->monitor)
+    if (FAILED(IDXGIOutput1_GetDesc(item->output, &desc)) || !desc.AttachedToDesktop ||
+        desc.Monitor != item->monitor)
         return DXGI_ERROR_ACCESS_LOST;
+    if (changed) {
+        MONITORINFOEXW mi = { .cbSize = sizeof(mi) };
+        if (!GetMonitorInfoW(desc.Monitor, (MONITORINFO *)&mi) || lstrcmpiW(mi.szDevice, desc.DeviceName) ||
+            !EqualRect(&mi.rcMonitor, &desc.DesktopCoordinates)) return DXGI_ERROR_ACCESS_LOST;
+    }
     frame->bounds = desc.DesktopCoordinates;
     int mode = shot_output_mode((IDXGIOutput *)item->output, desc.DeviceName);
     frame->hdr = mode == SHOT_COLOR_HDR;
@@ -396,12 +454,25 @@ static HRESULT duplicate_output(gpu_output_t *item, desktop_frame_t *frame) {
     return frame->white ? S_OK : S_FALSE;
 }
 
-static HRESULT queue_output(gpu_output_t *item, desktop_frame_t *source, UINT wait) {
+static UINT frame_wait(win_context_t *win, double deadline) {
+    double remaining = deadline - win_now_ms(win);
+    return remaining > 0 ? (UINT)(remaining + 0.999) : 0;
+}
+
+static HRESULT queue_output(win_context_t *win, gpu_output_t *item, desktop_frame_t *source, double deadline) {
     IDXGIOutputDuplication *dup = source->dup;
-    if (source->status != S_OK || !dup) return source->status;
     DXGI_OUTDUPL_FRAME_INFO frame;
     IDXGIResource *resource;
-    HRESULT hr = win_first_frame(dup, wait, &frame, &resource);
+    HRESULT hr = win_first_frame(dup, frame_wait(win, deadline), &frame, &resource);
+    /* Retry a lost duplication once within the same multi-display deadline. */
+    if (hr == DXGI_ERROR_ACCESS_LOST && !source->hdr && frame_wait(win, deadline)) {
+        IDXGIOutputDuplication_Release(dup);
+        source->dup = NULL;
+        hr = duplicate_output(item, source, true);
+        if (hr != S_OK || !source->dup) return hr;
+        dup = source->dup;
+        hr = win_first_frame(dup, frame_wait(win, deadline), &frame, &resource);
+    }
     if (SUCCEEDED(hr)) {
         ID3D11Texture2D *texture = NULL;
         bool ok = resource && SUCCEEDED(IDXGIResource_QueryInterface(resource, &kTexture2D, (void **)&texture)) &&
@@ -415,6 +486,45 @@ static HRESULT queue_output(gpu_output_t *item, desktop_frame_t *source, UINT wa
     return hr;
 }
 
+/* All output handles already exist on entry. The UI thread owns all
+ * windows and does not touch the D3D context until the worker returns. */
+static void CALLBACK acquire_frames(PTP_CALLBACK_INSTANCE instance, void *arg, PTP_WORK work) {
+    (void)instance;
+    (void)work;
+    enum_monitor_ctx_t *batch = arg;
+    for (int i = 0; i < batch->count; ++i) {
+        desktop_frame_t *f = &batch->frames[i];
+        if (f->status == S_OK && f->dup)
+            f->status = queue_output(batch->win, &gpu.outputs[i], f, batch->deadline);
+    }
+}
+
+/* Only start empty targets if the whole desktop supports composition.
+ * Window discovery, the first refresh and window placement can overlap. */
+static bool prime_desktop(enum_monitor_ctx_t *batch) {
+    if (!batch->count || batch->count != GetSystemMetrics(SM_CMONITORS)) return false;
+    RECT bounds[SNIP_MAX_DISPLAYS];
+    for (int i = 0; i < batch->count; i++) {
+        const desktop_frame_t *f = &batch->frames[i];
+        if (f->status != S_OK || f->hdr || !gpu.outputs[i].present) return false;
+        bounds[i] = f->bounds;
+    }
+    PTP_WORK work = CreateThreadpoolWork(acquire_frames, batch, NULL);
+    if (!work) return false;
+    SubmitThreadpoolWork(work);
+    win_overlay_prime(bounds, batch->count, batch->windows);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CloseThreadpoolWork(work);
+    /* On a static desktop the window itself can trigger the first refresh.
+     * If showing it outlasted the wait, check once without blocking. */
+    for (int i = 0; i < batch->count; ++i) {
+        desktop_frame_t *f = &batch->frames[i];
+        if (f->status == DXGI_ERROR_WAIT_TIMEOUT && f->dup && batch->windows[i])
+            f->status = queue_output(batch->win, &gpu.outputs[i], f, 0);
+    }
+    return true;
+}
+
 /* GDI remains available if the device is cold, rotated, or temporarily unavailable. */
 static HRESULT capture_fast(enum_monitor_ctx_t *batch, win_display_slot_t *slot, bool *hdr) {
     bool preserve = snip_core_settings().hdr_output && !snip_core_picker_mode();
@@ -425,8 +535,11 @@ static HRESULT capture_fast(enum_monitor_ctx_t *batch, win_display_slot_t *slot,
         if (item->monitor != slot->monitor) continue;
         desktop_frame_t *source = &batch->frames[i];
         hr = source->status;
-        if (hr != DXGI_ERROR_ACCESS_LOST && !EqualRect(&slot->monitor_rect, &source->bounds))
+        if (!EqualRect(&slot->monitor_rect, &source->bounds)) {
+            batch->stale = true;
+            if (source->masked || hr == E_ABORT) return E_ABORT;
             hr = DXGI_ERROR_ACCESS_LOST;
+        }
         if (hr != DXGI_ERROR_ACCESS_LOST) *hdr = source->hdr;
         if (hr == S_OK) {
             if (!source->stage || !read_texture(source, slot, preserve)) {
@@ -438,6 +551,15 @@ static HRESULT capture_fast(enum_monitor_ctx_t *batch, win_display_slot_t *slot,
             } else {
                 slot->scene = source->scene;
                 source->scene = NULL;
+                /* Output order can differ from EnumDisplayMonitors. A reconnect
+                 * during acquisition can also move an otherwise valid output. */
+                RECT bounds;
+                if (slot->scene && batch->windows[i] && GetWindowRect(batch->windows[i], &bounds) &&
+                    EqualRect(&bounds, &slot->monitor_rect)) {
+                    slot->primed = true;
+                    slot->overlay_hwnd = batch->windows[i];
+                    batch->windows[i] = NULL;
+                }
             }
         }
         known = hr != DXGI_ERROR_ACCESS_LOST;
@@ -594,7 +716,7 @@ bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *p
 
 /* Release the captured image and compositor scratch without losing the monitor origin. */
 static void release_bitmaps(win_display_slot_t *slot) {
-    win_scene_close(&slot->scene);
+    win_scene_close(&slot->scene, false);
     release_staging(slot);
     if (slot->screen_dib != NULL) DeleteObject(slot->screen_dib);
     if (slot->back_dc) DeleteDC(slot->back_dc);
@@ -654,7 +776,8 @@ static BOOL CALLBACK enum_monitor_proc(HMONITOR monitor, HDC hdc, LPRECT rect, L
         if (hr == E_ABORT) { release_bitmaps(slot); return skip_monitor(rect); }
         if (!slot->display_index && !direct && !snip_core_picker_mode())
             win_overlay_stage(slot);
-        HDC dc = CreateCompatibleDC(ectx->screen_dc);
+        if (!ectx->screen_dc) ectx->screen_dc = GetDC(NULL);
+        HDC dc = ectx->screen_dc ? CreateCompatibleDC(ectx->screen_dc) : NULL;
         bool captured = dc && ensure_bitmap(slot) && SelectObject(dc, slot->screen_dib) &&
                         BitBlt(dc, 0, 0, width, height, ectx->screen_dc, rect->left, rect->top, SRCCOPY | CAPTUREBLT) &&
                         GdiFlush();
@@ -725,34 +848,38 @@ bool win_capture_begin(void *ctx, snip_display_list_t *out_displays) {
          * desktop without composition falls back to the normal frozen image. */
         win_capture_end(win);
     }
-    enum_monitor_ctx_t ectx = {.win = win, .out_list = out_displays, .screen_dc = GetDC(NULL)};
-    if (ectx.screen_dc == NULL) return false;
-    /* Snapshot the window stack in parallel with the desktop. Only the
-     * worker writes snap_* until the join. All overlays are still hidden. */
+    enum_monitor_ctx_t ectx = {.win = win, .out_list = out_displays};
     bool direct = snip_core_direct_capture();
     bool snap = !direct && !snip_core_picker_mode();
     PTP_WORK work = snap ? CreateThreadpoolWork(collect_windows, win, NULL) : NULL;
     if (work) SubmitThreadpoolWork(work);
     bool locked = gpu.enabled && TryAcquireSRWLockExclusive(&gpu.lock);
     if (locked) {
-        ectx.stale = gpu.factory && !IDXGIFactory1_IsCurrent(gpu.factory);
-        if (!ectx.stale) ectx.count = gpu.count;
-        for (int i = 0; i < ectx.count; ++i)
-            ectx.frames[i].status = duplicate_output(&gpu.outputs[i], &ectx.frames[i]);
-        double start = win_now_ms(win);
+        /* An unrelated display event can expire the factory. Validate the
+         * outputs now and refresh the adapter list after the overlay closes. */
+        bool changed = gpu.factory && !IDXGIFactory1_IsCurrent(gpu.factory);
+        gpu.pending |= changed;
+        ectx.count = gpu.count;
         for (int i = 0; i < ectx.count; ++i) {
-            UINT elapsed = i ? (UINT)(win_now_ms(win) - start) : 0;
-            ectx.frames[i].status =
-                queue_output(&gpu.outputs[i], &ectx.frames[i], elapsed < 36 ? 36 - elapsed : 0);
+            desktop_frame_t *f = &ectx.frames[i];
+            f->compose = snap;
+            f->status = duplicate_output(&gpu.outputs[i], f, changed);
         }
+    }
+    if (ectx.count) {
+        ectx.deadline = win_now_ms(win) + 36;
+        if (!snap || !prime_desktop(&ectx)) acquire_frames(NULL, &ectx, NULL);
     }
     BOOL complete = EnumDisplayMonitors(NULL, NULL, enum_monitor_proc, (LPARAM)&ectx);
     if (locked) {
-        for (int i = 0; i < ectx.count; ++i) drop_frame(&ectx.frames[i]);
+        for (int i = 0; i < ectx.count; ++i) {
+            if (ectx.windows[i]) DestroyWindow(ectx.windows[i]);
+            drop_frame(&ectx.frames[i]);
+        }
         ReleaseSRWLockExclusive(&gpu.lock);
-        if (ectx.stale) SubmitThreadpoolWork(gpu.worker);
+        win->refresh_gpu = ectx.stale;
     }
-    ReleaseDC(NULL, ectx.screen_dc);
+    if (ectx.screen_dc) ReleaseDC(NULL, ectx.screen_dc);
     win->first.grab = win_now_ms(ctx);
     bool ready = win->display_count > 0 && (direct ? complete : win_overlay_open(win));
     if (work) {
@@ -814,6 +941,10 @@ void win_capture_end(void *ctx) {
     win->display_count = 0;
     GdiFlush();
     trim_gpu();
+    if (win->refresh_gpu || gpu.pending) {
+        if (gpu.enabled) request_gpu(win->refresh_gpu);
+        win->refresh_gpu = gpu.pending = false;
+    }
 }
 
 static bool window_bounds(HWND hwnd, RECT *bounds) {
@@ -825,7 +956,7 @@ static bool capture_window(HWND hwnd, bool foreground) {
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
     WCHAR name[32];
     if (GetClassNameW(hwnd, name, ARRAYSIZE(name)) &&
-        (!lstrcmpW(name, L"Progman") || !lstrcmpW(name, L"WorkerW") ||
+        (!lstrcmpW(name, OVERLAY_CLASS) || !lstrcmpW(name, L"Progman") || !lstrcmpW(name, L"WorkerW") ||
          (foreground && (!lstrcmpW(name, L"Shell_TrayWnd") || !lstrcmpW(name, L"Shell_SecondaryTrayWnd")))))
         return false;
     DWORD cloaked = 0;
