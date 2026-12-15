@@ -18,7 +18,7 @@
 #define WM_MANUAL_LAUNCH (WM_APP + 11)
 #define TIMER_UPDATE 34
 #define TIMER_HOTKEY_RETRY 35
-#define TIMER_HOTKEY_RESUME 36
+#define TIMER_HOTKEY_FOCUS 36
 
 static win_context_t g_win_ctx;
 static NOTIFYICONDATAW g_tray;
@@ -251,6 +251,10 @@ static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwnd, L
     (void)time;
     if (hook == g_foreground_hook) {
         update_foreground(IsWindow(hwnd) ? hwnd : NULL);
+        /* Restoring a window can activate a temporary foreground window
+         * first. Recheck once after the activation messages settle. */
+        if (!g_yielding && (g_fullscreen || *snip_core_block_apps()))
+            SetTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_FOCUS, 80, NULL);
         retry_unavailable();
     } else if (hook == g_size_hook && event == EVENT_OBJECT_LOCATIONCHANGE &&
                hwnd == g_watched && object == OBJID_WINDOW && child == CHILDID_SELF) update_foreground(NULL);
@@ -276,8 +280,8 @@ static void update_foreground(HWND activated) {
         g_yielding = suspend;
         /* A popup can take focus without an activation event. Check only
          * while yielding, when no hotkey can wake us to resume capture. */
-        if (suspend) SetTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_RESUME, 250, NULL);
-        else KillTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_RESUME);
+        if (suspend) SetTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_FOCUS, 250, NULL);
+        else KillTimer(g_win_ctx.daemon_hwnd, TIMER_HOTKEY_FOCUS);
         sync_foreground_hotkeys();
     }
 }
@@ -614,8 +618,9 @@ static LRESULT CALLBACK daemon_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         win_update_finish(&g_win_ctx);
         return 0;
     }
-    if (msg == WM_TIMER && wparam == TIMER_HOTKEY_RESUME) {
-        if (g_yielding && GetForegroundWindow() != g_watched) update_foreground(NULL);
+    if (msg == WM_TIMER && wparam == TIMER_HOTKEY_FOCUS) {
+        if (!g_yielding) KillTimer(hwnd, TIMER_HOTKEY_FOCUS);
+        if (GetForegroundWindow() != g_watched) update_foreground(NULL);
         return 0;
     }
     if (msg == WM_TIMER && wparam == TIMER_LAUNCH) {

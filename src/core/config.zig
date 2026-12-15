@@ -146,6 +146,18 @@ pub const Hotkey = extern struct {
         return hk;
     }
 
+    // Match the 1.x recorder. Do not grab everyday typing in other apps.
+    // Explicit INI and command line bindings keep their existing semantics.
+    pub fn record_global(self: Hotkey, buf: *[32]u8) ?[]const u8 {
+        if (self.modifiers == types.MOD_NONE) switch (self.key) {
+            0x70...0x87, 0x60...0x69 => {}, // F1–F24 and the numeric keypad
+            19, 44, 145, 192 => {}, // Pause, Print Screen, Scroll Lock, backtick
+            33...36, 45, 46 => {}, // Page Up/Down, End, Home, Insert, Delete
+            else => return null,
+        };
+        return self.label(buf);
+    }
+
     pub fn label(self: Hotkey, buf: *[32]u8) ?[]const u8 {
         if (self.key == 0) return "None";
         var n: usize = 0;

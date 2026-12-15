@@ -987,18 +987,17 @@ pub const PrefsUi = struct {
             return true;
         }
         if (self.recording_hk_slot >= 0) {
-            if (key == 0) return false;
+            if (key == 0 or (key >= 16 and key <= 18) or key == 91 or key == 92) return false;
+            const clear = mods == types.MOD_NONE and (key == 27 or key == 8);
             const slot: usize = @intCast(self.recording_hk_slot);
-            const hk = config.Hotkey{ .key = key, .modifiers = mods };
             self.hotkey_conflict = false;
             self.hotkey_reserved = false;
             if (slot >= config.HOTKEY_COUNT) {
                 const index = slot - config.HOTKEY_COUNT;
-                if (key == 27 or key == 8 or key == 46) {
+                if (clear) {
                     cfg.editor_keys[index] = .{};
                 } else {
                     const local = config.editor_key(key, mods) orelse {
-                        if (key == 16 or key == 17 or key == 18 or key == 91 or key == 92) return false;
                         self.hotkey_reserved = true;
                         return true;
                     };
@@ -1010,29 +1009,29 @@ pub const PrefsUi = struct {
                     }
                     cfg.editor_keys[index] = local;
                 }
-                self.recording_hk_slot = -1;
-                out_config_changed.* = true;
-                return true;
-            }
-            var buf: [32]u8 = undefined;
-            const text = if (key == 27 or key == 8 or key == 46) "None" else hk.label(&buf) orelse return false;
-            if (!std.mem.eql(u8, text, "None")) {
-                for (0..config.HOTKEY_COUNT) |i| {
-                    // Reject both a current conflict and one that would only
-                    // surface on the next launch after an override expires.
-                    if (i != slot and (std.mem.eql(u8, cfg.effective_key(self.temporary, i), text) or
-                        std.mem.eql(u8, cfg.hotkey_slice(i), text)))
-                    {
-                        self.hotkey_conflict = true;
-                        return true;
+            } else {
+                const hk = config.Hotkey{ .key = key, .modifiers = mods };
+                var buf: [32]u8 = undefined;
+                const text = if (clear) "None" else hk.record_global(&buf) orelse {
+                    self.hotkey_reserved = true;
+                    return true;
+                };
+                if (!clear) {
+                    for (0..config.HOTKEY_COUNT) |i| {
+                        // Reject both a current conflict and one that would only
+                        // surface on the next launch after an override expires.
+                        if (i != slot and (std.mem.eql(u8, cfg.effective_key(self.temporary, i), text) or
+                            std.mem.eql(u8, cfg.hotkey_slice(i), text)))
+                        {
+                            self.hotkey_conflict = true;
+                            return true;
+                        }
                     }
                 }
+                if (self.temporary) |keys| keys[slot][0] = 0;
+                cfg.set_hotkey(slot, text);
             }
-            if (self.temporary) |keys| keys[slot][0] = 0;
-            cfg.set_hotkey(slot, text);
             self.recording_hk_slot = -1;
-            self.hotkey_conflict = false;
-            self.hotkey_reserved = false;
             out_config_changed.* = true;
             return true;
         }
