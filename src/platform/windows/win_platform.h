@@ -220,6 +220,7 @@ void win_list_fonts(void (*add)(void *, const char *), void *user);
 
 /* Preferences window (win_preferences.c). */
 void win_settings_show(void *ctx);
+bool win_prefs_active(void);
 
 /* Clipboard, file saving, Pin windows, OCR results and scrolling capture (win_io.c). */
 bool win_clipboard_write_image(void *ctx, const uint32_t *px, int32_t w, int32_t h, int32_t stride);
@@ -278,6 +279,7 @@ typedef struct {
 } win_bar_drag_t;
 
 bool win_bar_drag(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, win_bar_drag_t *drag);
+void win_bar_refresh_shortcuts(void);
 bool win_long_active(void);
 DWORD win_long_save(HWND panel, bool enable);
 uint32_t win_modifiers(void);

@@ -54,6 +54,7 @@ void win_record_shortcuts(bool enable) {
     if (!bar) return;
     enable = enable && !snip_core_is_capturing() && !win_long_active();
     if (g_rec.bar.live) enable = enable && pause_allowed && !g_rec.bar.finishing && !g_rec.dialog;
+    else if (win_prefs_active()) enable = false;
     if (!!g_rec.shortcuts == enable) return;
     if (!enable) {
         UnregisterHotKey(bar, SNIP_REC_START);

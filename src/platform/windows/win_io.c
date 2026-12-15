@@ -2122,7 +2122,7 @@ static struct {
     HDC dc;
     HBITMAP dib;
     uint32_t *pixels, *scratch;
-    bool busy, disconnected;
+    bool busy, disconnected, cancel_key, copy_key;
 } scrolling;
 
 /* An error over a paused strip would become new pixels when capture resumes.
@@ -2158,15 +2158,23 @@ static bool long_grab(void) {
 static void long_hotkeys(bool enable) {
     HWND panel = scrolling.panel;
     if (!panel) return;
+    if (enable) win_record_shortcuts(false);
+    enable = enable && !win_prefs_active();
     if (enable) {
-        win_record_shortcuts(false);
-        RegisterHotKey(panel, SNIP_LONG_CANCEL, MOD_NOREPEAT, VK_ESCAPE);
-        RegisterHotKey(panel, SNIP_LONG_COPY, MOD_NOREPEAT, VK_RETURN);
+        if (!scrolling.cancel_key) scrolling.cancel_key = RegisterHotKey(panel, SNIP_LONG_CANCEL, MOD_NOREPEAT, VK_ESCAPE);
+        if (!scrolling.copy_key) scrolling.copy_key = RegisterHotKey(panel, SNIP_LONG_COPY, MOD_NOREPEAT, VK_RETURN);
     } else {
-        UnregisterHotKey(panel, SNIP_LONG_CANCEL);
-        UnregisterHotKey(panel, SNIP_LONG_COPY);
+        if (scrolling.cancel_key) UnregisterHotKey(panel, SNIP_LONG_CANCEL);
+        if (scrolling.copy_key) UnregisterHotKey(panel, SNIP_LONG_COPY);
+        scrolling.cancel_key = scrolling.copy_key = false;
     }
     scrolling.save_key = win_long_save(panel, enable);
+}
+
+/* The active dialog owns Enter and Esc. A live recording keeps Pause. */
+void win_bar_refresh_shortcuts(void) {
+    if (!scrolling.panel) win_record_shortcuts(true);
+    else if (!scrolling.busy) long_hotkeys(true);
 }
 
 bool win_long_active(void) {
@@ -2345,12 +2353,14 @@ static LRESULT CALLBACK long_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     switch (msg) {
     case WM_TIMER:
-        if (wp == 1) long_tick();
+        /* Do not stitch Preferences into a page behind it. */
+        if (wp == 1 && !win_prefs_active()) long_tick();
         if (wp == 2) long_step();
         return 0;
     case WM_HOTKEY:
-        if (wp == SNIP_LONG_CANCEL) long_close(SNIP_EXIT_ESC);
-        else if (wp == SNIP_LONG_COPY || (wp == SNIP_LONG_SAVE && scrolling.save_key && scrolling.save_key == (DWORD)lp))
+        if (wp == SNIP_LONG_CANCEL && scrolling.cancel_key) long_close(SNIP_EXIT_ESC);
+        else if ((wp == SNIP_LONG_COPY && scrolling.copy_key) ||
+                 (wp == SNIP_LONG_SAVE && scrolling.save_key && scrolling.save_key == (DWORD)lp))
             long_command((int)wp);
         return 0;
     case WM_CLOSE:

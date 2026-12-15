@@ -23,7 +23,7 @@ typedef struct {
     uint32_t *pixels;
     int32_t w;
     int32_t h;
-    bool timer_running;
+    bool timer_running, active, raised;
     HWND field;
     UINT field_id;
     WNDPROC edit_proc;
@@ -32,6 +32,10 @@ typedef struct {
 } win_prefs_canvas_t;
 
 static win_prefs_canvas_t g_prefs;
+
+bool win_prefs_active(void) {
+    return g_prefs.active;
+}
 
 /* Monotonic timestamp in milliseconds using QPC for smooth 320ms ripple animation. */
 static double win_prefs_now_ms(void) {
@@ -335,9 +339,32 @@ static void fit_preferences(HWND hwnd, const RECT *suggested, UINT dpi) {
     SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+/* Keep the same key owner across native child edits and the folder dialog. */
+static void prefs_activation(bool active) {
+    if (active == g_prefs.active) return;
+    g_prefs.active = active;
+    win_bar_refresh_shortcuts();
+    /* A topmost preview can cover the close button. Share its level only
+     * while Preferences is active, leaving live recording controls alone. */
+    bool raise = active && (win_long_active() || win_record_state() < 0);
+    if (raise != g_prefs.raised &&
+        SetWindowPos(g_prefs.win->prefs_hwnd, raise ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+        g_prefs.raised = raise;
+}
+
 /* Window procedure routing input & ripple animation frames to shared Zig PrefsUi. */
 static LRESULT CALLBACK prefs_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     switch (msg) {
+        case WM_ACTIVATE:
+            prefs_activation(LOWORD(wparam) != WA_INACTIVE || !IsWindowEnabled(hwnd));
+            break;
+        case WM_ENABLE:
+            if (wparam) prefs_activation(GetActiveWindow() == hwnd);
+            break;
+        case WM_SHOWWINDOW:
+            if (!wparam) prefs_activation(false);
+            break;
         case WM_CTLCOLOREDIT: {
             bool dark = snip_core_is_dark_theme();
             HDC dc = (HDC)wparam;
