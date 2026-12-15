@@ -153,8 +153,7 @@ typedef struct {
     NSPanel *_panel;
     NSTimer *_timer;
     CGFloat _scale;
-    int _videoFPS, _gifFPS, _remaining;
-    BOOL _formatChanged;
+    int _remaining;
     double _deadline, _started, _pausedAt;
 
     SCStream *_stream;
@@ -340,14 +339,10 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 }
 
 /* Both native hosts share control geometry and icon rendering. */
-- (int)barHeight {
-    return (int)(lround(30 * _scale) + 2 * lround(4 * _scale) + (_bar.missing_audio ? lround(22 * _scale) : 0));
-}
-
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
-    int w = snip_core_record_bar(&_bar, _scale, -1, -1, NULL);
-    int h = [self barHeight];
+    snip_size_t size = snip_core_record_size(&_bar, _scale);
+    int w = size.width, h = size.height;
     if (w <= 0 || h <= 0) return;
     uint32_t *pixels = malloc((size_t)w * h * 4);
     if (!pixels) return;
@@ -501,6 +496,12 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     }
 }
 
+- (void)setBorderVisible:(BOOL)visible {
+    if (_prefs.rec_border == visible || _bar.finishing) return;
+    _prefs.rec_border = visible;
+    if (_bar.live || _deadline || _starting) [self updateFrame];
+}
+
 - (void)skipCountdown:(id)sender {
     (void)sender;
     if (_deadline) [self performAction:SNIP_REC_START];
@@ -547,8 +548,8 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 
 
 - (void)positionBar {
-    CGFloat w = snip_core_record_bar(&_bar, _scale, -1, -1, NULL) / _scale;
-    CGFloat h = [self barHeight] / _scale;
+    snip_size_t size = snip_core_record_size(&_bar, _scale);
+    CGFloat w = size.width / _scale, h = size.height / _scale;
     NSRect work = _screen.visibleFrame;
     CGFloat x = NSMaxX(_region) - w;
     CGFloat gap = _bar.live ? 9 : 12;
@@ -577,16 +578,9 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     /* Another screenshot can change the foreground app and the save folder. */
     _folder = [NSString stringWithUTF8String:snip_core_output_dir(true)];
     _stem = macos_capture_stem();
+    snip_core_record_init(&_bar, gif);
     _bar.width = region.right - region.left;
     _bar.height = region.bottom - region.top;
-    _bar.format = gif || _prefs.rec_format == 1 ? 1 : 0;
-    _videoFPS = _prefs.fps;
-    _gifFPS = MIN(50, _prefs.fps);
-    _bar.fps = _bar.format == 1 ? _gifFPS : _videoFPS;
-    _bar.cursor = _prefs.rec_cursor;
-    _bar.countdown = _prefs.rec_countdown;
-    _bar.audio = _prefs.rec_audio & 3;
-    if (@available(macOS 15.0, *)) _bar.clicks = _prefs.rec_click_fx;
     _selection = NSMakeRect(NSMinX(screen.frame) + region.left / _scale,
                          NSMaxY(screen.frame) - region.bottom / _scale,
                          _bar.width / _scale, _bar.height / _scale);
@@ -693,6 +687,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
     [_panel orderOut:nil];
     NSFileManager *files = NSFileManager.defaultManager;
     NSError *error = nil;
+    NSString *title = nil, *detail = nil;
     BOOL keep = NO;
     if (ok && !_discard) {
         keep = YES;
@@ -701,17 +696,55 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             NSString *path = [_folder stringByAppendingPathComponent:[name stringByAppendingPathExtension:_file.pathExtension]];
             if ([files moveItemAtURL:_file toURL:[NSURL fileURLWithPath:path] error:&error]) {
                 keep = NO;
-                macos_saved("Recording saved", path);
+                error = nil;
+                if (_bar.missing_audio) {
+                    static const char *const audio[] = { "Off", "System", "Mic", "Both" };
+                    int source = _bar.audio_lost ? _bar.missing_audio : _bar.audio;
+                    NSString *format = macos_label(_bar.audio_lost ? "%@ (partial audio: %@)" : "%@ (audio: %@)");
+                    NSString *summary = [NSString stringWithFormat:format, macos_label("Recording saved"), macos_label(audio[source])];
+                    if (_quitting) {
+                        // A transient notice disappears as soon as we reply to AppKit.
+                        title = summary;
+                        detail = path;
+                    } else macos_notice([NSString stringWithFormat:@"%@   %@", summary, path]);
+                } else macos_saved("Recording saved", path);
                 break;
             }
             if (![error.domain isEqualToString:NSCocoaErrorDomain] || error.code != NSFileWriteFileExistsError) break;
         }
-    } else if (_file) [files removeItemAtURL:_file error:nil];
-    if ((!ok && !_discard) || keep) {
+        if (keep) {
+            // A missing destination and a missing source can produce the same move error.
+            NSError *sourceError = nil;
+            [files attributesOfItemAtPath:_file.path error:&sourceError];
+            if ([sourceError.domain isEqualToString:NSCocoaErrorDomain] &&
+                (sourceError.code == NSFileNoSuchFileError || sourceError.code == NSFileReadNoSuchFileError))
+                keep = NO;
+            title = macos_label(keep ? "Save failed. Temporary file retained" : "Recording failed");
+            detail = macos_label("Check screen recording access and available space.");
+        }
+    } else {
+        // Only discard on request or after confirming that no frames were written.
+        if (!_discard) {
+            title = macos_label("Recording failed");
+            detail = _writer.error.localizedDescription ?: macos_label("Check screen recording access and available space.");
+        }
+        if (_file) {
+            NSDictionary *attrs = _discard ? nil : [files attributesOfItemAtPath:_file.path error:&error];
+            BOOL remove = _discard || (attrs && !attrs.fileSize);
+            keep = !remove || ![files removeItemAtURL:_file error:&error];
+            if (keep && [error.domain isEqualToString:NSCocoaErrorDomain] &&
+                (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)) {
+                keep = NO;
+                error = nil;
+            }
+            if (keep && remove) title = macos_label("Could not delete temporary file");
+        }
+    }
+    if (title) {
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = macos_label("Recording failed");
-        alert.informativeText = keep ? [NSString stringWithFormat:@"%@\n%@", error.localizedDescription ?: macos_label("Recording failed"), _file.path] :
-            _writer.error.localizedDescription ?: macos_label("Check screen recording access and available space.");
+        alert.messageText = title;
+        NSString *reason = error.localizedDescription ?: detail;
+        alert.informativeText = keep ? [NSString stringWithFormat:@"%@\n%@", reason ?: title, _file.path] : reason;
         macos_run_dialog(alert);
     }
     [self cleanup];
@@ -1019,6 +1052,9 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 
 - (void)missingAudio:(int)source {
     if (!(_bar.audio & source)) return;
+    // The first interruption replaces startup failures. Only sources that
+    // actually recorded can be described as partially present in the file.
+    if (_bar.live && !_bar.audio_lost) _bar.missing_audio = 0;
     _bar.missing_audio |= source;
     _bar.audio &= ~source;
     if (_bar.live) {
@@ -1290,40 +1326,15 @@ static NSPanel *auxiliary_panel(NSInteger level) {
 }
 
 - (void)performAction:(int)action {
-    if (_bar.finishing || _starting || (_deadline && action != SNIP_REC_CANCEL && action != SNIP_REC_START)) return;
-    if (_bar.live && action < SNIP_REC_MUTE && action != SNIP_REC_CURSOR) return;
-    if (!_deadline || action != SNIP_REC_START) snip_core_record_event((uint32_t)action);
+    if (_starting || !snip_core_record_action(&_bar, action, _deadline != 0)) return;
     switch (action) {
         case SNIP_REC_FORMAT:
-            _bar.format ^= 1;
-            _formatChanged = YES;
-            _bar.hover = 0;
-            _bar.fps = _bar.format == 1 ? _gifFPS : _videoFPS;
             [self updateFrame];
             [self positionBar];
             break;
-        case SNIP_REC_FPS: {
-            int rates[] = {10, 15, 24, 25, 30, 50, 60};
-            int i = 0;
-            while (i < 7 && rates[i] <= _bar.fps) ++i;
-            _bar.fps = rates[i % (_bar.format ? 6 : 7)];
-            if (_bar.format == 1) _gifFPS = _bar.fps;
-            else _videoFPS = _bar.fps;
-            break;
-        }
-        case SNIP_REC_AUDIO:
-            if (_bar.format == 0) _bar.audio = (_bar.audio + 1) & 3;
-            break;
         case SNIP_REC_CURSOR:
-            _bar.cursor = !_bar.cursor;
             [self updateSource];
             break;
-        case SNIP_REC_CLICK:
-            if (@available(macOS 15.0, *)) {
-                if (_bar.cursor) _bar.clicks = !_bar.clicks;
-            }
-            break;
-        case SNIP_REC_TIMER: _bar.countdown = _bar.countdown ? 0 : (_prefs.rec_countdown ?: 3); break;
         case SNIP_REC_START:
             if (_bar.countdown && !_deadline) {
                 _remaining = _bar.countdown;
@@ -1340,7 +1351,7 @@ static NSPanel *auxiliary_panel(NSInteger level) {
                 _panel.alphaValue = 1;
                 _panel.ignoresMouseEvents = NO;
                 [self updateFrame];
-                snip_core_record_remember(&_bar, _formatChanged);
+                snip_core_record_remember(&_bar);
                 [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
                     completionHandler:^(SCShareableContent *content, NSError *error) {
                         (void)error;
@@ -1350,14 +1361,12 @@ static NSPanel *auxiliary_panel(NSInteger level) {
             break;
         case SNIP_REC_CANCEL: [self cleanup]; return;
         case SNIP_REC_MUTE:
-            _bar.muted = !_bar.muted;
             {
                 BOOL muted = _bar.muted;
                 dispatch_async(_queue, ^{ self->_muted = muted; });
             }
             break;
         case SNIP_REC_PAUSE: {
-            _bar.paused = !_bar.paused;
             [self updateFrame];
             BOOL pause = _bar.paused, moved = _moved;
             CMTime now = host_time();
@@ -1416,6 +1425,10 @@ BOOL macos_finish_recording(void) {
 
 int macos_record_state(void) {
     return [g_recording recordingState];
+}
+
+void macos_record_set_border(bool visible) {
+    [g_recording setBorderVisible:visible];
 }
 
 void macos_record_command(BOOL stop) {

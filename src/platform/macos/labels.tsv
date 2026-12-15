@@ -104,3 +104,11 @@ Confirm exit with a right click	右键退出截图时确认	按右鍵結束截�
 Discard changes and leave the editor?	退出编辑并放弃本次修改？	退出編輯並捨棄這次修改？	今回の変更を破棄して編集を終了しますか？	변경 사항을 버리고 편집을 종료할까요?	Abandonner les modifications et quitter la retouche ?	Änderungen verwerfen und den Editor schließen?	¿Descartar los cambios y salir del editor?
 Keep editing	继续编辑	繼續編輯	編集を続ける	편집 계속	Continuer la retouche	Weiter bearbeiten	Seguir editando
 Enter the full path of an existing folder.	请输入已有文件夹的完整路径。	請輸入現有資料夾的完整路徑。	既存フォルダーのフルパスを入力してください。	기존 폴더의 전체 경로를 입력하세요.	Saisissez le chemin complet d’un dossier existant.	Vollständigen Pfad eines vorhandenen Ordners eingeben.	Introduzca la ruta completa de una carpeta existente.
+Could not delete temporary file	无法删除临时文件	無法刪除暫存檔	一時ファイルを削除できませんでした	임시 파일을 삭제할 수 없습니다	Impossible de supprimer le fichier temporaire	Temporäre Datei konnte nicht gelöscht werden	No se pudo eliminar el archivo temporal
+Save failed. Temporary file retained	保存失败，已保留临时文件	儲存失敗，已保留暫存檔	保存失敗。一時ファイルを保持しました	저장 실패. 임시 파일을 보관했습니다	Échec de la sauvegarde. Fichier temporaire conservé	Speichern fehlgeschlagen. Temporäre Datei bleibt erhalten	Error al guardar. Se conservó el archivo temporal
+Off	无声	無聲	無音	끔	Muet	Aus	Sin audio
+System	系统音	系統音	システム	시스템	Système	System	Sistema
+Mic	麦克风	麥克風	マイク	마이크	Micro	Mikro	Micro
+Both	全部	全部	両方	모두	Les deux	Beide	Ambos
+%@ (partial audio: %@)	%@（部分录音：%@）	%@（部分錄音：%@）	%@（音声の一部のみ：%@）	%@ (일부만 녹음: %@)	%@ (audio partiel : %@)	%@ (Teilaufnahme: %@)	%@ (audio parcial: %@)
+%@ (audio: %@)	%@（音轨：%@）	%@（音軌：%@）	%@（音声：%@）	%@ (오디오: %@)	%@ (audio : %@)	%@ (Audio: %@)	%@ (audio: %@)

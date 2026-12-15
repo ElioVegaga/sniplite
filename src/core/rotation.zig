@@ -105,7 +105,10 @@ pub const Rotation = struct {
     }
 
     pub fn crop(self: Rotation, rect: Rect, area: Rect, input: []const u32, output: []u32) void {
-        const stride: usize = @intCast(area.width());
+        self.crop_rows(rect, area, input, @intCast(area.width()), output);
+    }
+
+    pub fn crop_rows(self: Rotation, rect: Rect, area: Rect, input: []const u32, stride: usize, output: []u32) void {
         const w: usize = @intCast(rect.width());
         if (w == 0) return;
         const V = @Vector(4, f32);

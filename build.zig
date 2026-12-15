@@ -211,6 +211,7 @@ fn windows_app(
             "src/platform/windows/win_present.c",
             "src/platform/windows/win_text.c",
             "src/platform/windows/win_io.c",
+            "src/platform/windows/win_preferences.c",
             "src/platform/windows/win_record.c",
             "src/platform/windows/win_record_ui.c",
             "src/platform/windows/win_wgc.c",

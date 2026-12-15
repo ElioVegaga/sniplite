@@ -22,6 +22,7 @@ typedef struct {
     HANDLE guard;
     wchar_t setup[MAX_PATH];
     LONG complete;
+    bool automatic;
 } update_job_t;
 
 static update_job_t job;
@@ -287,11 +288,13 @@ DWORD win_update_cli(bool install, char tag[24], bool *done) {
     return state;
 }
 
-void win_update_start(win_context_t *win, bool install) {
+void win_update_start(win_context_t *win, win_update_request_t request) {
+    bool install = request == WIN_UPDATE_INSTALL;
     if (!snip_update_begin(install, job.tag)) return;
     if (install && busy(win)) {
         snip_update_end(SNIP_UPDATE_BUSY, NULL);
     } else {
+        job.automatic = request == WIN_UPDATE_AUTO;
         job.owner = win->daemon_hwnd;
         HANDLE thread = CreateThread(NULL, 0, worker, &job, 0, NULL);
         if (thread) CloseHandle(thread);
@@ -308,7 +311,9 @@ void win_update_finish(win_context_t *win) {
         else PostQuitMessage(0);
     }
     cleanup();
-    snip_update_end(job.error, job.error || *job.tag ? NULL : job.location);
+    DWORD status = snip_update_end(job.error, job.error || *job.tag ? NULL : job.location);
+    if (job.automatic && status == SNIP_UPDATE_AVAILABLE && snip_update_auto())
+        win_tray_update(snip_update_available_tag());
     if (win->prefs_hwnd) InvalidateRect(win->prefs_hwnd, NULL, FALSE);
 }
 

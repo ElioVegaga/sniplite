@@ -10,6 +10,7 @@ const types = @import("types.zig");
 const pixel = @import("pixel.zig");
 const draw = @import("draw.zig");
 const icons = @import("icons.zig");
+const ui_style = @import("ui_style.zig");
 const annotation = @import("annotation.zig");
 const config = @import("config.zig");
 const Locale = @import("i18n.zig").Locale;
@@ -17,63 +18,12 @@ const Locale = @import("i18n.zig").Locale;
 const Rect = types.Rect;
 const ToolKind = annotation.ToolKind;
 
-// Exact color tables copied from original sniplite (kPalLight / kPalDark).
-pub const UiPalette = struct {
-    bg: u32,
-    edge: u32,
-    sep: u32,
-    sel_bg: u32,
-    hover_bg: u32,
-    down_bg: u32,
-    ink: u32,
-    accent_ink: u32,
-    disabled_ink: u32,
-    ok_green: u32,
-    swatch_edge: u32,
-    swatch_ring: u32,
-    tip_bg: u32,
-    tip_edge: u32,
-    tip_ink: u32,
-    frame_blue: u32,
-};
-
-pub const PAL_LIGHT = UiPalette{
-    .bg = 0xF7F7F7,
-    .edge = 0xBDBDBD,
-    .sep = 0xD0D0D0,
-    .sel_bg = 0xCCE4F7,
-    .hover_bg = 0xE5E5E5,
-    .down_bg = 0xD4D4D4,
-    .ink = 0x333333,
-    .accent_ink = 0x005FB8,
-    .disabled_ink = 0xB4B4B4,
-    .ok_green = 0x107C10,
-    .swatch_edge = 0x9E9E9E,
-    .swatch_ring = 0x005FB8,
-    .tip_bg = 0xFFFFFF,
-    .tip_edge = 0x8C8C8C,
-    .tip_ink = 0x1F1F1F,
-    .frame_blue = 0x1A8CFF,
-};
-
-pub const PAL_DARK = UiPalette{
-    .bg = 0x2B2B2B,
-    .edge = 0x4F4F4F,
-    .sep = 0x4A4A4A,
-    .sel_bg = 0x1F4E79,
-    .hover_bg = 0x3D3D3D,
-    .down_bg = 0x4A4A4A,
-    .ink = 0xE4E4E4,
-    .accent_ink = 0x8CC8FF,
-    .disabled_ink = 0x6A6A6A,
-    .ok_green = 0x6CCB5F,
-    .swatch_edge = 0x7A7A7A,
-    .swatch_ring = 0x8CC8FF,
-    .tip_bg = 0x2B2B2B,
-    .tip_edge = 0x5A5A5A,
-    .tip_ink = 0xF0F0F0,
-    .frame_blue = 0x60B0FF,
-};
+const UiPalette = ui_style.UiPalette;
+const px = ui_style.px;
+const float = ui_style.float;
+const box = ui_style.box;
+const surface = ui_style.surface;
+const icon = ui_style.icon;
 
 pub const ToolbarButtonId = enum(u8) {
     none = 0,
@@ -99,6 +49,35 @@ pub const ToolbarButtonId = enum(u8) {
     action_save,
     action_close,
     action_ok,
+};
+
+// Visibility changes the layout. Disabled commands keep their place but
+// cannot be invoked by pointer, keyboard or a local integration.
+pub const Actions = struct {
+    undo: bool,
+    redo: bool,
+    capture_region: bool,
+    platform: *const types.Platform,
+
+    pub fn visible(id: ToolbarButtonId, pin: bool, ocr: bool) bool {
+        return switch (id) {
+            .none => false,
+            .action_long, .action_rec => !pin,
+            .action_ocr, .action_ocr_copy => ocr,
+            else => true,
+        };
+    }
+
+    pub fn enabled(self: Actions, id: ToolbarButtonId) bool {
+        return switch (id) {
+            .none => false,
+            .action_undo => self.undo,
+            .action_redo => self.redo,
+            .action_rec => self.capture_region and self.platform.can_record(),
+            .action_long => self.capture_region and self.platform.long_capture_start != null,
+            else => true,
+        };
+    }
 };
 
 // Both rows use the same button metrics for painting and hit testing.
@@ -432,14 +411,20 @@ pub const Popup = struct {
         return self.rect.right - if (self.rows < self.count) @divTrunc(self.row, 2) else @as(i32, 0);
     }
 
+    fn list(self: *const Popup) ui_style.Rows {
+        var bounds = self.rect;
+        bounds.right = self.edge();
+        return .{ .bounds = bounds, .height = self.row };
+    }
+
     pub fn hit(self: *const Popup, x: i32, y: i32) ?u16 {
-        if (!self.rect.contains(x, y) or x >= self.edge()) return null;
-        return self.first + @as(u16, @intCast(@divTrunc(y - self.rect.top, self.row)));
+        const rows_view = self.list();
+        if (!rows_view.bounds.contains(x, y)) return null;
+        return self.first + @as(u16, @intCast(rows_view.index(y)));
     }
 
     pub fn item(self: *const Popup, index: u16) Rect {
-        const y = self.rect.top + self.row * (index - self.first);
-        return .{ .left = self.rect.left, .top = y, .right = self.edge(), .bottom = y + self.row };
+        return self.list().item(index - self.first);
     }
 
     pub fn reveal(self: *Popup, i: u16) void {
@@ -498,18 +483,6 @@ fn button_icon(btn: ToolbarButtonId) icons.IconKind {
         .action_ok => .ok,
         else => unreachable,
     };
-}
-
-noinline fn px(value: f32, scale: f32) i32 {
-    return @intFromFloat(@round(value * scale));
-}
-
-fn float(n: i32) f32 {
-    return @floatFromInt(n);
-}
-
-fn box(x: i32, y: i32, w: i32, h: i32) Rect {
-    return .{ .left = x, .top = y, .right = x + w, .bottom = y + h };
 }
 
 // Compute the property runs twice, once to measure and once to place. No separate
@@ -672,8 +645,7 @@ pub const ToolbarLayout = struct {
         };
         var n: usize = 0;
         for (order, 0..) |id, i| {
-            if (state.pin_edit and (id == .action_long or id == .action_rec)) continue;
-            if (!state.show_ocr and (id == .action_ocr or id == .action_ocr_copy)) continue;
+            if (!Actions.visible(id, state.pin_edit, state.show_ocr)) continue;
             if (i == 8 and split) {
                 row.x = x + b.pad;
                 row.y += bs;
@@ -699,7 +671,7 @@ pub const ToolbarLayout = struct {
     }
 
     // Shift+F10 exposes the 1.x shortcuts without adding a permanent button.
-    pub fn more(self: *const ToolbarLayout, bounds: Rect, sel: Rect, state: PropBarState, redo: bool, cfg: *const config.Config, host: *const types.Platform) Popup {
+    pub fn more(self: *const ToolbarLayout, bounds: Rect, sel: Rect, state: PropBarState, actions: Actions, cfg: *const config.Config, host: *const types.Platform) Popup {
         const ids = [_]ToolbarButtonId{
             .tool_ellipse, .tool_line,  .tool_marker,     .tool_number, .tool_spot,  .tool_lens,
             .action_redo,  .action_ocr, .action_ocr_copy, .action_long, .action_rec,
@@ -708,10 +680,7 @@ pub const ToolbarLayout = struct {
         var width = self.button * 6;
         const row = @divTrunc(self.button * 4, 5);
         for (ids) |id| {
-            if (id == .action_redo and !redo) continue;
-            if (id == .action_rec and !host.can_record()) continue;
-            if (!state.show_ocr and (id == .action_ocr or id == .action_ocr_copy)) continue;
-            if (state.pin_edit and (id == .action_long or id == .action_rec)) continue;
+            if (!Actions.visible(id, state.pin_edit, state.show_ocr) or !actions.enabled(id)) continue;
             menu.commands[menu.count] = id;
             menu.count += 1;
             width = @max(width, command_row(id, cfg, host, null, .{ .bottom = row }, 0));
@@ -825,18 +794,6 @@ pub const ToolbarLayout = struct {
     }
 };
 
-// Render both rows with the same filled backgrounds, strokes and selection insets.
-fn surface(pixels: []u32, r: Rect, pal: *const UiPalette) draw.Surface {
-    const surf = draw.Surface{ .pixels = pixels.ptr, .stride = r.width(), .origin_x = r.left, .origin_y = r.top, .clip = r };
-    draw.fill_rect(&surf, r, pal.bg);
-    draw.draw_frame(&surf, r, 1, pal.edge, 255);
-    return surf;
-}
-
-fn icon(s: *const draw.Surface, r: Rect, size: f32, id: icons.IconKind, ink: u32) void {
-    icons.draw_icon(s, id, (float(r.left + r.right) - size) * 0.5, (float(r.top + r.bottom) - size) * 0.5, size, ink, 255);
-}
-
 fn stroke_icon(s: *const draw.Surface, r: Rect, size: f32, choice: u8, ink: u32) void {
     const u = size / 20;
     const x = (float(r.left + r.right) - size) * 0.5;
@@ -847,18 +804,19 @@ fn stroke_icon(s: *const draw.Surface, r: Rect, size: f32, choice: u8, ink: u32)
     if (choice >= 3) draw.draw_convex_polygon(s, &.{ x + 17 * u, y + 3 * u, x + 9 * u, y + 5 * u, x + 15 * u, y + 11 * u }, ink, 255);
 }
 
-pub fn render_toolbar(pixels: []u32, b: *const ToolbarLayout, active: ToolKind, hovered: ToolbarButtonId, pressed: ToolbarButtonId, undo: bool, redo: bool, record: bool, pal: *const UiPalette) void {
+pub fn render_toolbar(pixels: []u32, b: *const ToolbarLayout, active: ToolKind, hovered: ToolbarButtonId, pressed: ToolbarButtonId, actions: Actions, pal: *const UiPalette) void {
     const s = surface(pixels, b.bar_rect, pal);
     const scale = float(b.button) / 30;
     for (b.sep_rects[0..b.sep_count]) |r| draw.fill_rect(&s, r, pal.sep);
+    const button = ui_style.Button{ .inset = px(2, scale) };
     for (b.buttons, b.button_rects) |id, r| {
         if (id == .none) break;
-        const disabled = (id == .action_undo and !undo) or (id == .action_redo and !redo) or (id == .action_rec and !record);
+        const disabled = !actions.enabled(id);
         const selected = button_to_tool(id) == active;
-        if (!disabled and (id == hovered or selected)) {
-            draw.fill_rect(&s, r.inflate(-px(2, scale)), if (id == pressed and id == hovered) pal.down_bg else if (selected) pal.sel_bg else pal.hover_bg);
+        if (!disabled) {
+            _ = button.paint(&s, r, pal.button_bg(.{ .hovered = id == hovered, .pressed = id == pressed, .selected = selected }));
         }
-        const ink = if (id == .action_ok) pal.ok_green else if (disabled) pal.disabled_ink else if (selected) pal.accent_ink else pal.ink;
+        const ink = if (id == .action_ok) pal.ok_green else pal.button_ink(disabled, selected);
         const size = float(px(18, scale));
         if ((id == .tool_arrow or id == .tool_line) and b.stroke % 3 != 0) {
             stroke_icon(&s, r, size, b.stroke, ink);
@@ -953,20 +911,21 @@ noinline fn family_label(s: *const draw.Surface, host: *const types.Platform, r:
 
 pub fn render_popup(pixels: []u32, menu: Popup, state: PropBarState, pal: *const UiPalette, platform: ?*const types.Platform, cfg: *const config.Config) void {
     const s = surface(pixels, menu.rect, pal);
+    const row = ui_style.Button{};
     for (menu.first..menu.first + menu.rows) |idx| {
         const i: u16 = @intCast(idx);
         const r = menu.item(i);
         const id = if (menu.commands[0] == .none) ToolbarButtonId.none else menu.commands[i];
         const selected = if (id == .none) i == menu.selected else id == tool_button(state.tool);
-        if (selected or menu.hover == i) draw.fill_rect(&s, r, if (selected) pal.sel_bg else pal.hover_bg);
+        _ = row.paint(&s, r, pal.button_bg(.{ .hovered = menu.hover == i, .selected = selected }));
         if (id != .none) {
-            const ink = if (selected) pal.accent_ink else pal.ink;
+            const ink = pal.button_ink(false, selected);
             icon(&s, box(r.left, r.top, menu.row, menu.row), float(menu.row) * 0.65, button_icon(id), ink);
             _ = command_row(id, cfg, platform orelse continue, &s, r, ink);
         } else if (menu.families.len != 0) {
             const pad = @divTrunc(menu.row, 3);
             const label = box(r.left + pad, r.top, r.width() - 2 * pad, r.height());
-            family_label(&s, platform orelse continue, label, float(menu.row) * 0.54, menu.families[i], if (selected) pal.accent_ink else pal.ink);
+            family_label(&s, platform orelse continue, label, float(menu.row) * 0.54, menu.families[i], pal.button_ink(false, selected));
         } else if (menu.opacity) {
             var buf: [8]u8 = undefined;
             const label = std.fmt.bufPrint(&buf, "{d}%", .{(i + 1) * 10}) catch continue;
@@ -1096,14 +1055,15 @@ pub fn render_propbar(pixels: []u32, b: *const ToolbarLayout, state: PropBarStat
     const scale = float(b.button) / 30;
     const size = float(px(18, scale));
     const inset = px(2, scale);
+    const button = ui_style.Button{ .inset = inset };
     for (b.sep_rects[0..b.sep_count]) |r| draw.fill_rect(&s, r, pal.sep);
     const color = if (state.has_picked) state.picked_color else palette[state.color_index];
-    const ink = if (state.tool == .mosaic or color == if (pal == &PAL_LIGHT) @as(u32, 0xffffff) else 0) pal.ink else color;
+    const ink = if (state.tool == .mosaic or color == pal.preview_fallback_rgb) pal.ink else color;
     const radii = [_]f32{ 2.2, 3.6, 5.4 };
     for (b.size_rects, 0..) |r, i| {
         if (r.is_empty()) break;
         const selected = i == state.size_index and state.custom_size == 0;
-        if (selected or r.equals(hover)) draw.fill_rect(&s, r.inflate(-inset), if (selected) pal.sel_bg else pal.hover_bg);
+        _ = button.paint(&s, r, pal.button_bg(.{ .hovered = r.equals(hover), .selected = selected }));
         draw.draw_disc(&s, float(r.left + r.right) * 0.5, float(r.top + r.bottom) * 0.5, radii[i] * scale, ink, 255);
     }
     if (!b.slider.is_empty()) {
@@ -1142,8 +1102,9 @@ pub fn render_propbar(pixels: []u32, b: *const ToolbarLayout, state: PropBarStat
             else => false,
         };
         const disabled = state.disabled(id);
-        if (selected or (!disabled and r.equals(hover))) draw.fill_rect(&s, r.inflate(-inset), if (selected) pal.sel_bg else pal.hover_bg);
-        const fg = if (disabled) pal.disabled_ink else if (selected) pal.accent_ink else pal.ink;
+        // A disabled property can still show its selected background.
+        _ = button.paint(&s, r, pal.button_bg(.{ .hovered = !disabled and r.equals(hover), .selected = selected }));
+        const fg = pal.button_ink(disabled, selected);
         const glyph: ?icons.IconKind = switch (id) {
             .bring_front => .front,
             .send_back => .back,
@@ -1168,8 +1129,8 @@ pub fn render_propbar(pixels: []u32, b: *const ToolbarLayout, state: PropBarStat
     }
     for (b.color_rects, 0..) |r, i| {
         if (r.is_empty()) break;
-        if (r.equals(hover)) draw.fill_rect(&s, r.inflate(-inset), pal.hover_bg);
-        if (i == state.color_index) draw.draw_frame(&s, r.inflate(-px(3, scale)), @max(1, inset), pal.swatch_ring, 255);
+        _ = button.paint(&s, r, pal.button_bg(.{ .hovered = r.equals(hover) }));
+        if (i == state.color_index) draw.draw_frame(&s, r.inflate(-px(3, scale)), @max(1, inset), pal.accent_ink, 255);
         const swatch = r.inflate(-px(7, scale));
         draw.fill_rect(&s, swatch, palette[i]);
         draw.draw_frame(&s, swatch, 1, pal.swatch_edge, 255);
@@ -1283,10 +1244,10 @@ pub fn render_magnifier(
     const cy_top = 1 + half_y * cell_h;
     const cy_bot = cy_top + cell_h;
 
-    draw.fill_rect_alpha(&surf, .{ .left = 0, .top = cy_top, .right = cx_left, .bottom = cy_bot }, 0x1A8CFF, 110);
-    draw.fill_rect_alpha(&surf, .{ .left = cx_right, .top = cy_top, .right = box_w, .bottom = cy_bot }, 0x1A8CFF, 110);
-    draw.fill_rect_alpha(&surf, .{ .left = cx_left, .top = 0, .right = cx_right, .bottom = cy_top }, 0x1A8CFF, 110);
-    draw.fill_rect_alpha(&surf, .{ .left = cx_left, .top = cy_bot, .right = cx_right, .bottom = grid_h }, 0x1A8CFF, 110);
+    draw.fill_rect_alpha(&surf, .{ .left = 0, .top = cy_top, .right = cx_left, .bottom = cy_bot }, ui_style.selection_rgb, 110);
+    draw.fill_rect_alpha(&surf, .{ .left = cx_right, .top = cy_top, .right = box_w, .bottom = cy_bot }, ui_style.selection_rgb, 110);
+    draw.fill_rect_alpha(&surf, .{ .left = cx_left, .top = 0, .right = cx_right, .bottom = cy_top }, ui_style.selection_rgb, 110);
+    draw.fill_rect_alpha(&surf, .{ .left = cx_left, .top = cy_bot, .right = cx_right, .bottom = grid_h }, ui_style.selection_rgb, 110);
     draw.draw_frame(&surf, .{ .left = cx_left, .top = cy_top, .right = cx_right, .bottom = cy_bot }, 1, 0xFFFFFF, 255);
 
     const footer_rect = Rect{ .left = 0, .top = grid_h + 1, .right = box_w, .bottom = box_h };
@@ -1436,10 +1397,11 @@ pub const LongBar = extern struct {
             b.height = side + pad * 2;
         }
         const status = box(pad, pad, left - pad, side);
-        const pal = if (dark) &PAL_DARK else &PAL_LIGHT;
+        const pal = UiPalette.from_theme(dark);
         const surf = if (pixels) |out| surface(out[0..@intCast(b.width * b.height)], box(0, 0, b.width, b.height), pal) else null;
         const automatic = b.automatic != 0 and !b.lost and !b.full;
         if (automatic and status.contains(x, y)) return @backingInt(Control.auto);
+        const face = ui_style.Button{ .inset = if (surf != null) px(2, scale) else 0 };
         var next = left;
         for (controls) |button| {
             const glyph = button[1];
@@ -1449,16 +1411,15 @@ pub const LongBar = extern struct {
             next += side;
             if (r.contains(x, y)) return id;
             if (surf) |s| {
-                if (id == b.hover or glyph == .ok) {
-                    const bg = if (id == b.down and b.hover == id) pal.down_bg else if (id == b.hover) pal.hover_bg else pal.sel_bg;
-                    draw.fill_rect(&s, r.inflate(-px(2, scale)), bg);
-                }
+                // Copy is highlighted by default, but hover replaces that highlight.
+                const hot = id == b.hover;
+                _ = face.paint(&s, r, pal.button_bg(.{ .hovered = hot, .pressed = id == b.down, .selected = glyph == .ok and !hot }));
                 icon(&s, r, 20 * scale, glyph, if (glyph == .ok) pal.ok_green else pal.ink);
             }
         }
         if (surf) |s| {
             if (automatic and b.hover == @backingInt(Control.auto)) {
-                draw.fill_rect(&s, status.inflate(-px(2, scale)), if (b.down == b.hover) pal.down_bg else pal.hover_bg);
+                _ = face.paint(&s, status, pal.button_bg(.{ .hovered = true, .pressed = b.down == b.hover }));
             }
             var buf: [48]u8 = undefined;
             const label = b.caption(width, height, lang, &buf);
@@ -1468,228 +1429,5 @@ pub const LongBar = extern struct {
             annotation.render_native_text(&caption_surface, platform, px(10, scale), @divTrunc(b.height - px(16, scale), 2), 12 * scale, false, label, if (b.lost) 0xda6044 else pal.ink, 255, false);
         }
         return 0;
-    }
-};
-
-// Null pixels measure the bar or hit-test one point. Only a paint call invokes
-// native text measurement, so pointer motion stays allocation-free.
-pub const RecordBar = extern struct {
-    width: i32,
-    height: i32,
-    format: i32,
-    fps: i32,
-    audio: i32,
-    seconds: i32,
-    countdown: i32,
-    hover: i32,
-    cursor: bool,
-    clicks: bool,
-    live: bool,
-    paused: bool,
-    muted: bool,
-    finishing: bool,
-    dim_dot: bool,
-    audio_lost: bool,
-    pressed: i32,
-    missing_audio: i32,
-    file_bytes: u64,
-
-    pub const Hint = struct {
-        text: ?[*:0]const u8 = null,
-        center: i32 = 0,
-        shortcut: bool = false,
-    };
-
-    const Control = enum(i32) { format = 1, fps, audio, cursor, click, timer, start, cancel, mute, pause, discard, stop };
-
-    fn audio_label(l: Locale, audio: i32) []const u8 {
-        return l.tr(switch (audio) {
-            0 => .rec_aud_off,
-            1 => .rec_aud_sys,
-            2 => .rec_aud_mic,
-            else => .rec_aud_both,
-        });
-    }
-
-    fn hint(b: *const RecordBar, id: Control, l: Locale, shortcut: bool) []const u8 {
-        const mac = @import("builtin").os.tag == .macos;
-        return switch (id) {
-            .format => if (mac) "MP4 / GIF" else "MP4 / WMV / GIF",
-            .fps => "FPS",
-            .audio => audio_label(l, b.audio),
-            .cursor => l.tr(.record_cursor),
-            .click => l.tr(.click_highlight),
-            .timer => l.tr(.countdown),
-            .start => l.tr(if (shortcut) .start_enter else .start),
-            .cancel => l.tr(if (shortcut) .cancel_esc_other else .ui_cancel),
-            .mute => if (b.muted) l.tr(.unmute) else l.tr(.mute),
-            .pause => if (!shortcut)
-                l.tr(if (b.paused) .resume_recording else .pause_recording)
-            else
-                l.tr(if (b.paused) .rec_resume else .rec_pause),
-            .discard => l.tr(.discard_recording),
-            .stop => l.tr(.stop_recording),
-        };
-    }
-
-    fn size_text(buf: []u8, bytes: u64) []const u8 {
-        if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "";
-        if (bytes < 1024 * 1024) return std.fmt.bufPrint(buf, "{d} KB", .{(bytes + 512) >> 10}) catch "";
-        const tenths = ((bytes >> 10) * 10 + 512) >> 10;
-        return std.fmt.bufPrint(buf, "{d}.{d} MB", .{ tenths / 10, tenths % 10 }) catch "";
-    }
-
-    // Left-align a run but keep its baseline centered vertically. Reuse the
-    // measured width to place the following run without a second measurement.
-    fn label(s: *const draw.Surface, platform: *const types.Platform, scale: f32, x: i32, cy: i32, width: i32, text: []const u8, ink: u32) i32 {
-        const measure = platform.text_measure orelse return x;
-        var font = types.Font{ .pixel_size = 12 * scale };
-        var size = measure(platform.context, &font, text.ptr, text.len);
-        if (width <= 0) return x;
-        if (size.width > width) {
-            font.pixel_size *= float(width) / float(size.width);
-            size = measure(platform.context, &font, text.ptr, text.len);
-        }
-        annotation.render_styled_text(s, platform, x, cy - @divTrunc(size.height, 2), &font, size, text, ink, 255, false, .{});
-        return x + size.width;
-    }
-
-    fn status(b: *const RecordBar, s: *const draw.Surface, platform: *const types.Platform, scale: f32, cy: i32, fmt: []const u8, l: Locale, pal: *const UiPalette, starting: bool) void {
-        var buf: [128]u8 = undefined;
-        if (!b.live) {
-            const dims = std.fmt.bufPrint(&buf, "{d}x{d}", .{ b.width, b.height }) catch "";
-            _ = label(s, platform, scale, px(10, scale), cy, px(76, scale), dims, pal.ink);
-            return;
-        }
-        const note: u32 = if (pal == &PAL_DARK) 0xb0b0b0 else 0x666666;
-        const dot: u32 = if (b.finishing or starting) note else if (b.paused) 0xf5a623 else if (b.dim_dot) 0x6e2628 else 0xff453a;
-        draw.draw_disc(s, 15 * scale, float(cy), 4 * scale, dot, 255);
-        const x = px(26, scale);
-        const end = px(198, scale);
-        if (b.finishing or starting) {
-            _ = label(s, platform, scale, x, cy, end - x, l.tr(if (starting) .rec_starting else .rec_saving), note);
-            return;
-        }
-        const sec: u32 = @intCast(@max(0, b.seconds));
-        const clock = if (sec < 3600)
-            std.fmt.bufPrint(&buf, "{d:0>2}:{d:0>2}", .{ sec / 60, sec % 60 }) catch ""
-        else
-            std.fmt.bufPrint(&buf, "{d}:{d:0>2}:{d:0>2}", .{ sec / 3600, sec / 60 % 60, sec % 60 }) catch "";
-        const sub = label(s, platform, scale, x, cy, end - x, clock, if (b.paused) dot else pal.ink) + px(7, scale);
-        var bytes: [32]u8 = undefined;
-        const suffix = if (b.paused) l.tr(.rec_paused) else std.fmt.bufPrint(&buf, "{s}  {s}", .{ fmt, size_text(&bytes, b.file_bytes) }) catch "";
-        _ = label(s, platform, scale, sub, cy, end - sub, suffix, if (b.paused) dot else note);
-    }
-
-    pub fn layout(b: *const RecordBar, scale: f32, x: i32, y: i32, pixels: ?[*]u32, platform: *const types.Platform, cfg: *const config.Config, click_effects: bool, tip: ?*Hint) i32 {
-        const fmt = if (b.format == 1) "GIF" else if (b.format == 2) "WMV" else "MP4";
-        const ready = [_]Control{ .format, .fps, .audio, .cursor, .click, .timer, .start, .cancel };
-        const live = [_]Control{ .cursor, .mute, .pause, .discard, .stop };
-        const controls: []const Control = if (b.live) &live else &ready;
-        const side = px(30, scale);
-        const pad = px(4, scale);
-        const h = side + 2 * pad;
-        const caption = if (b.live) px(188, scale) else px(76, scale);
-        var cells: [8]Rect = @splat(.{});
-        var sep: [3]i32 = @splat(0);
-        var n: usize = 0;
-        const l = Locale{ .language = cfg.active_language() };
-        var left = pad + px(6, scale) + caption;
-        for (controls, 0..) |id, i| {
-            if (id == .click and !click_effects) continue;
-            if ((id == .audio and b.format != 0) or (id == .mute and b.audio == 0)) continue;
-            if (i == 0 or id == .cursor or id == .start or id == .discard) {
-                sep[n] = left + px(4, scale);
-                n += 1;
-                left += px(9, scale);
-            }
-            const w = switch (id) {
-                .format => px(42, scale),
-                .fps => px(50, scale),
-                .audio => px(76, scale),
-                else => side,
-            };
-            cells[i] = box(left, pad, w, side);
-            if (pixels == null and cells[i].contains(x, y)) return @backingInt(id);
-            if (tip) |out| {
-                if (b.hover == @backingInt(id) and !b.finishing) {
-                    // Locale labels and fixed hints both use static, zero-terminated storage.
-                    out.* = .{ .text = @ptrCast(b.hint(id, l, out.shortcut).ptr), .center = left + @divTrunc(w, 2) };
-                    return 0;
-                }
-            }
-            left += w;
-        }
-        const width = left + pad;
-        const out = pixels orelse return if (x < 0 and y < 0) width else 0;
-        const pal = if (cfg.is_dark()) &PAL_DARK else &PAL_LIGHT;
-        const height = if (b.missing_audio != 0) h + px(22, scale) else h;
-        const s = surface(out[0..@intCast(width * height)], box(0, 0, width, height), pal);
-        for (sep[0..n]) |sx| draw.fill_rect(&s, box(sx, px(10, scale), 1, px(18, scale)), pal.sep);
-        // The live layout locks the recording parameters before the first frame.
-        const starting = b.live and !b.finishing and if (platform.record_state) |state| state() < 0 else false;
-        b.status(&s, platform, scale, @divTrunc(h, 2), fmt, l, pal, starting);
-        var buf: [256]u8 = undefined;
-        if (b.missing_audio != 0) {
-            const pattern = l.tr(if (b.audio_lost) .rec_aud_lost else .rec_aud_missing);
-            var parts = std.mem.splitSequence(u8, pattern, "%s");
-            const msg = std.fmt.bufPrint(&buf, "{s}{s}{s}{s}{s}", .{ parts.next().?, audio_label(l, b.missing_audio), parts.next() orelse "", audio_label(l, b.audio), parts.rest() }) catch "";
-            _ = label(&s, platform, scale, pad, h + px(10, scale), width - 2 * pad, msg, if (cfg.is_dark()) 0xffbb55 else 0x9d5400);
-        }
-        for (controls, 0..) |id, i| {
-            const r = cells[i];
-            if (r.is_empty()) continue;
-            const disabled = b.finishing or (id == .pause and starting) or (id == .click and !b.cursor);
-            const on = switch (id) {
-                .cursor => b.cursor,
-                .click => b.clicks,
-                .audio => b.audio != 0,
-                .mute => !b.muted,
-                .pause => b.paused,
-                .timer => b.countdown > 0,
-                else => false,
-            };
-            if (!disabled and (on or b.hover == @backingInt(id))) draw.fill_rect(&s, r.inflate(-px(2, scale)), if (on) pal.sel_bg else if (b.pressed == b.hover) pal.down_bg else pal.hover_bg);
-            const ink = if (disabled) pal.disabled_ink else if (id == .start) pal.ok_green else if (id == .stop) (if (cfg.is_dark()) @as(u32, 0xff6065) else @as(u32, 0xd93025)) else if (on) pal.accent_ink else pal.ink;
-            const glyph: ?icons.IconKind = switch (id) {
-                .cursor => .cursor,
-                .start => .play,
-                .cancel => .close,
-                .mute => if (b.audio == 1) (if (b.muted) .volume_off else .volume) else (if (b.muted) .mic_off else .mic),
-                .pause => if (b.paused) .play else .pause,
-                .discard => .trash,
-                .stop => .stop,
-                else => null,
-            };
-            if (glyph) |g| {
-                icon(&s, r, 18 * scale, g, ink);
-                continue;
-            }
-            const cx = @divTrunc(r.left + r.right, 2);
-            const cy = @divTrunc(h, 2);
-            if (id == .click) {
-                draw.draw_disc(&s, float(cx), float(cy), 3 * scale, ink, 255);
-                draw.draw_ellipse(&s, float(cx), float(cy), 7 * scale, 7 * scale, 1.5 * scale, ink, 255);
-                continue;
-            }
-            if (id == .audio) {
-                const g: icons.IconKind = switch (b.audio) {
-                    0 => .volume_off,
-                    2 => .mic,
-                    else => .volume,
-                };
-                icon(&s, box(r.left, r.top, px(25, scale), side), 15 * scale, g, ink);
-                _ = label(&s, platform, scale, r.left + px(23, scale), cy, px(50, scale), audio_label(l, b.audio), ink);
-                continue;
-            }
-            const txt: []const u8 = switch (id) {
-                .format => fmt,
-                .fps => std.fmt.bufPrint(&buf, "{d} fps", .{b.fps}) catch "",
-                .timer => std.fmt.bufPrint(&buf, "{d}s", .{b.countdown}) catch "",
-                else => unreachable,
-            };
-            annotation.render_native_text(&s, platform, cx, cy, 12 * scale, false, txt, ink, 255, true);
-        }
-        return width;
     }
 };

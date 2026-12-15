@@ -207,6 +207,9 @@ typedef struct {
     int (*record_state)(void);
     /* Absolute offset from the opening position, in display pixels. */
     bool (*pin_move_editor)(void *context, int32_t dx, int32_t dy);
+    /* Optional opaque BGRA copy from a frozen display. Write only the
+       requested rectangle to tightly packed rows, never sample live pixels. */
+    bool (*capture_read)(void *context, int32_t display, snip_rect_t rect, uint32_t *pixels);
 } snip_platform_t;
 
 #ifdef __cplusplus

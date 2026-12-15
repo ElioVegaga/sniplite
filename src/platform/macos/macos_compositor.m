@@ -171,6 +171,7 @@ static NSPoint leave_point;
 }
 @property (nonatomic, assign) int32_t displayIndex;
 @property (nonatomic, assign) float scaleFactor;
+@property (nonatomic, assign) macos_context_t *picker;
 @end
 
 @implementation SnipOverlayView
@@ -242,6 +243,27 @@ static NSPoint leave_point;
         .x = (int32_t)floor(p.x * _scaleFactor), .y = (int32_t)floor(p.y * _scaleFactor),
         .modifiers = translate_modifiers(event.modifierFlags)
     };
+    // AppKit keeps a drag in its original window. Convert points before
+    // applying the destination screen's scale, including on mouseUp.
+    if (_picker && button == SNIP_BUTTON_LEFT && !press && !NSPointInRect(p, self.bounds)) {
+        NSPoint at = [self.window convertPointToScreen:event.locationInWindow];
+        int32_t i = 0;
+        for (; i < _picker->display_count; ++i) {
+            macos_display_slot_t *slot = &_picker->slots[i];
+            NSRect f = slot->screen.frame;
+            int32_t x = (int32_t)floor((at.x - NSMinX(f)) * slot->scale_factor);
+            int32_t y = (int32_t)floor((NSMaxY(f) - at.y) * slot->scale_factor);
+            if (x < 0 || x >= slot->pixel_width || y < 0 || y >= slot->pixel_height) continue;
+            ev.display_index = i;
+            ev.x = x;
+            ev.y = y;
+            break;
+        }
+        if (i == _picker->display_count) {
+            if (kind == SNIP_POINTER_UP) snip_core_pointer_capture_lost();
+            return;
+        }
+    }
     /* Control-click opens the context menu on macOS. Command-click
      * selects across tools, including the second press of a double-click. */
     if (button == SNIP_BUTTON_LEFT && (ev.modifiers & SNIP_MOD_SUPER)) ev.modifiers |= SNIP_MOD_CTRL;
@@ -692,6 +714,7 @@ bool macos_overlay_open(macos_context_t *mac) {
     [CATransaction setDisableActions:YES];
 
     NSPoint mouse = [NSEvent mouseLocation];
+    int picker = snip_core_picker_mode();
     overlay_engaged = NO;
     NSPanel *focus = nil;
     NSNull *off = NSNull.null;
@@ -711,7 +734,7 @@ bool macos_overlay_open(macos_context_t *mac) {
         panel.level = NSStatusWindowLevel;
         panel.releasedWhenClosed = NO;
         panel.opaque = NO;
-        panel.backgroundColor = snip_core_picker_mode() == 2 ?
+        panel.backgroundColor = picker == 2 ?
             [NSColor colorWithWhite:0 alpha:0.005] : NSColor.clearColor;
         panel.hasShadow = NO;
         panel.acceptsMouseMovedEvents = YES;
@@ -721,6 +744,7 @@ bool macos_overlay_open(macos_context_t *mac) {
         SnipOverlayView *view = [[SnipOverlayView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
         view.displayIndex = i;
         view.scaleFactor = slot->scale_factor;
+        if (mac->display_count > 1 && (picker == 1 || picker == 2)) view.picker = mac;
 
         /* Create an explicit layer-hosting root CALayer so view.layer is guaranteed non-nil. */
         CALayer *root = [CALayer layer];

@@ -301,27 +301,35 @@ static int forward(void) {
     return result == PENDING ? FAILED_REQUEST : result;
 }
 
-/* Start a transient server with no tray, update timer or global shortcuts.
- * If the invoking shell exits before sending the command, retire it too. */
-bool win_cli_server(win_context_t *win, const char *arg) {
-    if (!_stricmp(arg, "--transient")) serving = win->transient = true;
-    else if (!_stricmp(arg, "--serve-gdi")) client.flags |= FORCE_GDI;
-    else if (!_stricmp(arg, "--serve-dxgi")) client.flags |= FORCE_DXGI;
-    else return false;
+static bool launch_mode(win_context_t *win, const wchar_t *arg, bool *once) {
+    if (eq(arg, L"--once")) *once = true;
+    else if (eq(arg, L"--transient")) serving = win->transient = true;
+    else if (eq(arg, L"--serve-gdi")) client.flags |= FORCE_GDI;
+    else if (eq(arg, L"--serve-dxgi")) client.flags |= FORCE_DXGI;
+    else return eq(arg, L"--login");
     return true;
 }
 
-int win_cli_run(void) {
+/* Parse launch modes and client requests alike. ShellExecute may quote a
+ * single switch or append whitespace. Only a launch continues into WinMain. */
+bool win_cli_dispatch(win_context_t *win, bool *once, int *status) {
     int n;
     wchar_t **av = CommandLineToArgvW(GetCommandLineW(), &n);
-    if (!av) return FAILED_REQUEST;
+    if (!av) {
+        *status = FAILED_REQUEST;
+        return false;
+    }
+    if (n == 2 && launch_mode(win, av[1], once)) {
+        LocalFree(av);
+        return true;
+    }
     for (int i=1; i<n; ++i)
         if (eq(av[i],L"--json")) client.flags |= JSON;
     int shim = n > 1 && eq(av[1], L"--cli");
     int rc = parse(n-shim, av+shim);
     LocalFree(av);
-    if (rc == OK) return rc;
-    return report(rc < 0 ? forward() : rc);
+    *status = rc == OK ? OK : report(rc < 0 ? forward() : rc);
+    return false;
 }
 
 static int status(win_context_t *win, const request_t *req, HWND caller) {

@@ -21,6 +21,7 @@ pub const i18n = @import("i18n.zig");
 pub const prefs_schema = @import("prefs_schema.zig");
 pub const prefs_glyphs = @import("prefs_glyphs.zig");
 pub const prefs_ui = @import("prefs_ui.zig");
+const record_ui = @import("record_ui.zig");
 const update = @import("update.zig");
 pub const ocr_table = @import("ocr_table.zig");
 pub const rotation = @import("rotation.zig");
@@ -204,7 +205,12 @@ fn load_settings(state: *CoreState, reload: bool) void {
         cfg.pictures = state.cfg.pictures;
     }
     load_config_file(&state.platform, &cfg);
-    if (reload) @memset(&state.session.temporary, @splat(0));
+    if (reload) {
+        // A different INI may contain an obsolete login setting. Only
+        // explicit changes in Preferences should modify the OS login item.
+        cfg.autostart = state.cfg.autostart;
+        @memset(&state.session.temporary, @splat(0));
+    }
     state.cfg = cfg;
     state.baseline = cfg;
     refresh_config_path(state);
@@ -462,6 +468,13 @@ pub export fn snip_update_auto() callconv(.c) bool {
     return if (core_state) |*s| s.cfg.auto_update else false;
 }
 
+// Borrow the validated tag until the next update request.
+pub export fn snip_update_available_tag() callconv(.c) ?[*:0]const u8 {
+    const state = &(core_state orelse return null);
+    const u = &state.prefs.update;
+    return if (u.status == .available and u.ready()) @ptrCast(&u.tag) else null;
+}
+
 pub export fn snip_update_asset(json: [*]const u8, len: usize, tag: [*:0]const u8, name: [*:0]const u8, sha: *[32]u8) callconv(.c) u32 {
     return update.asset(json[0..len], std.mem.span(tag), std.mem.span(name), sha);
 }
@@ -489,6 +502,11 @@ pub export fn snip_core_rotation(display: i32, points: *[4]types.Point) callconv
 
 pub export fn snip_core_rotation_band(points: *const [4]types.Point, band: types.Rect, dst: [*]u32, src: [*]const u32, stride: usize, dst_pitch: usize, scale: f32, color: u32) callconv(.c) void {
     rotation.shade(points, band, dst, src, stride, dst_pitch, @max(1.5, 1.5 * scale), color);
+}
+
+// Blend one clipped layer into the software backbuffer.
+pub export fn snip_core_blend_layer(dst: [*]u32, pitch: usize, src: ?[*]const u32, stride: usize, w: usize, h: usize, color: u32, opacity: u8) callconv(.c) void {
+    @import("composite.zig").layer(dst, pitch, src, stride, w, h, color, opacity);
 }
 
 // Darken one captured row via the active SIMD backend.
@@ -1340,42 +1358,45 @@ comptime {
 }
 
 // Share recording controls across native window hosts.
-pub export fn snip_core_record_bar(bar: *const toolbar.RecordBar, scale: f32, x: i32, y: i32, pixels: ?[*]u32) callconv(.c) i32 {
+// User bindings take precedence over the temporary recording shortcut.
+pub export fn snip_core_record_pause_available(bindings: *const [config.HOTKEY_COUNT]config.Hotkey) callconv(.c) bool {
+    if (snip_core_prefs_recording_key()) return false;
+    for (bindings) |key| {
+        if (key.key == 'P' and key.modifiers == (types.MOD_CTRL | types.MOD_SHIFT)) return false;
+    }
+    return true;
+}
+
+pub export fn snip_core_record_init(bar: *record_ui.Bar, as_gif: bool) callconv(.c) void {
+    const state = &(core_state orelse return);
+    record_ui.init(bar, &state.cfg, as_gif, state.prefs.click_effects_available);
+}
+
+pub export fn snip_core_record_size(bar: *const record_ui.Bar, scale: f32) callconv(.c) types.Size {
+    return .{ .width = snip_core_record_bar(bar, scale, -1, -1, null), .height = bar.total_height(scale) };
+}
+
+pub export fn snip_core_record_bar(bar: *const record_ui.Bar, scale: f32, x: i32, y: i32, pixels: ?[*]u32) callconv(.c) i32 {
     const state = &(core_state orelse return 0);
     return bar.layout(scale, x, y, pixels, &state.platform, &state.cfg, state.prefs.click_effects_available, null);
 }
 
-pub export fn snip_core_record_hint(bar: *const toolbar.RecordBar, scale: f32, shortcut: bool, center: *i32) callconv(.c) ?[*:0]const u8 {
+pub export fn snip_core_record_action(bar: *record_ui.Bar, control: i32, counting: bool) callconv(.c) bool {
+    const state = &(core_state orelse return false);
+    return record_ui.apply(bar, control, counting, state.prefs.click_effects_available, &state.session.stream);
+}
+
+pub export fn snip_core_record_hint(bar: *const record_ui.Bar, scale: f32, shortcut: bool, center: *i32) callconv(.c) ?[*:0]const u8 {
     const state = &(core_state orelse return null);
-    var hint = toolbar.RecordBar.Hint{ .shortcut = shortcut };
+    var hint = record_ui.Bar.Hint{ .shortcut = shortcut };
     _ = bar.layout(scale, -1, -1, null, &state.platform, &state.cfg, state.prefs.click_effects_available, &hint);
     center.* = hint.center;
     return hint.text;
 }
 
-// Only a deliberate format change replaces the preferred container. A dedicated
-// GIF capture must not silently downgrade the next 60 fps video.
-pub export fn snip_core_record_remember(bar: *const toolbar.RecordBar, format_changed: bool) callconv(.c) void {
+pub export fn snip_core_record_remember(bar: *const record_ui.Bar) callconv(.c) void {
     const state = &(core_state orelse return);
-    const cfg = &state.cfg;
-    const format: config.RecFormat = if (format_changed and bar.format >= 0 and bar.format <= 2) @fromBackingInt(bar.format) else cfg.rec_format;
-    const audio = if (bar.format == 0) bar.audio else cfg.rec_audio;
-    const clicks = if (state.prefs.click_effects_available) bar.clicks else cfg.rec_click_fx;
-    var index = cfg.rec_fps_index;
-    if (bar.format != 1 or bar.fps != @min(config.RECORD_FPS[cfg.rec_fps_index], 50)) {
-        for (config.RECORD_FPS, 0..) |fps, i| {
-            if (fps == bar.fps) index = i;
-        }
-    }
-    if (cfg.rec_format == format and cfg.rec_fps_index == index and cfg.rec_countdown == bar.countdown and
-        cfg.rec_cursor == bar.cursor and cfg.rec_click_fx == clicks and cfg.rec_audio == audio) return;
-    cfg.rec_format = format;
-    cfg.rec_fps_index = index;
-    cfg.rec_countdown = bar.countdown;
-    cfg.rec_cursor = bar.cursor;
-    cfg.rec_click_fx = clicks;
-    cfg.rec_audio = audio;
-    state.store();
+    if (record_ui.remember(&state.cfg, bar, state.prefs.click_effects_available)) state.store();
 }
 
 // A host drains metadata on its own schedule. Images require a separate,
@@ -1397,35 +1418,32 @@ pub export fn snip_core_poll(out: ?*events.Event) callconv(.c) bool {
 pub export fn snip_core_revision(session: u64) callconv(.c) u64 {
     const state = &(core_state orelse return 0);
     const s = &state.session;
-    return if (s.ready(session)) s.revision else 0;
+    return if (s.settled(session)) s.revision else 0;
 }
 
 pub export fn snip_core_snapshot(session: u64, expected: types.Rect, pixels: ?[*]u32, capacity: usize) callconv(.c) bool {
     const state = &(core_state orelse return false);
     const dst = pixels orelse return false;
     const s = &state.session;
-    if (!s.ready(session) or !expected.equals(s.selection)) return false;
+    if (!s.settled(session) or !expected.equals(s.selection)) return false;
     const needed = @as(usize, @intCast(expected.width())) * @as(usize, @intCast(expected.height()));
     if (needed == 0 or capacity < needed) return false;
     // A snapshot follows the requested display bounds, even on a zoomed pin.
-    const img = s.compose(false) orelse return false;
-    defer s.allocator.free(img.pixels);
-    if (img.pixels.len != needed) return false;
-    @memcpy(dst[0..needed], img.pixels);
-    return true;
+    return s.compose(false, dst[0..needed]) != null;
+}
+
+// An asynchronous command must still refer to the image the worker saw.
+pub export fn snip_core_invoke_at(session: u64, revision: u64, button: u32) callconv(.c) bool {
+    if (revision == 0 or snip_core_revision(session) != revision) return false;
+    return snip_core_invoke(session, button);
 }
 
 pub export fn snip_core_invoke(session: u64, button: u32) callconv(.c) bool {
     const state = &(core_state orelse return false);
-    if (!state.session.ready(session) or button == 0 or button > @backingInt(toolbar.ToolbarButtonId.action_ok)) return false;
+    if (!state.session.settled(session) or button == 0 or button > @backingInt(toolbar.ToolbarButtonId.action_ok)) return false;
     const id: toolbar.ToolbarButtonId = @fromBackingInt(@intCast(button));
-    if (toolbar.button_to_tool(id) == null and state.session.tb_layout.button_rect(id) == null) return false;
+    if (!state.session.accepts(id)) return false;
     state.session.trigger_toolbar_button(id);
     if (state.session.is_active()) state.session.flush_layers() else if (state.cfg.tool_settings_changed(&state.baseline.tools())) state.store();
     return true;
-}
-
-pub export fn snip_core_record_event(control: u32) callconv(.c) void {
-    const state = &(core_state orelse return);
-    state.session.stream.push(.{ .kind = .record, .detail = control });
 }

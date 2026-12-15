@@ -1,4 +1,6 @@
 Capture	截屏	截圖	キャプチャ	캡처	Capturer	Aufnehmen	Capturar
+Pin	贴图	貼圖	ピン留め	고정	Épingler	Anheften	Fijar
+Registration failed	注册失败	註冊失敗	登録失敗	등록 실패	Échec de l’enregistrement	Registrierung fehlgeschlagen	Error de registro
 Pin Clipboard	剪贴板贴图	剪貼簿貼圖	クリップボードをピン留め	클립보드 내용 고정	Épingler le presse-papiers	Zwischenablage anheften	Fijar el portapapeles
 Color Picker	取色器	取色器	スポイト	색상 추출	Pipette	Farbpipette	Cuentagotas
 Record GIF	录制 GIF	錄製 GIF	GIF 録画	GIF 녹화	Enregistrer en GIF	GIF aufnehmen	Grabar GIF
@@ -45,6 +47,7 @@ Could not change the configuration folder. The original file was kept.	无法切
 sniplite Preferences	sniplite 首选项	sniplite 偏好設定	sniplite 設定	sniplite 설정	Préférences de sniplite	sniplite-Einstellungen	Ajustes de sniplite
 Recording failed. Temporary file retained	录屏异常，已保留临时文件	錄影失敗，已保留暫存檔	録画失敗。一時ファイルを保持しました	녹화 실패. 임시 파일을 보관했습니다	Échec de l’enregistrement. Fichier temporaire conservé	Aufnahme fehlgeschlagen. Temporäre Datei bleibt erhalten	Error de grabación. Se conservó el archivo temporal
 Recording failed. Check the encoder or choose another format.	无法完成录屏，请检查编码器或更换格式。	無法完成錄影，請檢查編碼器或變更格式。	録画できません。エンコーダーを確認するか、別の形式を選択してください。	녹화에 실패했습니다. 인코더를 확인하거나 다른 형식을 선택하세요.	Échec de l’enregistrement. Vérifiez l’encodeur ou changez de format.	Aufnahme fehlgeschlagen. Prüfen Sie den Encoder oder wählen Sie ein anderes Format.	Error de grabación. Revisa el codificador o elige otro formato.
+Could not delete temporary file	无法删除临时文件	無法刪除暫存檔	一時ファイルを削除できませんでした	임시 파일을 삭제할 수 없습니다	Impossible de supprimer le fichier temporaire	Temporäre Datei konnte nicht gelöscht werden	No se pudo eliminar el archivo temporal
 Save failed. Temporary file retained	保存失败，已保留临时文件	儲存失敗，已保留暫存檔	保存失敗。一時ファイルを保持しました	저장 실패. 임시 파일을 보관했습니다	Échec de la sauvegarde. Fichier temporaire conservé	Speichern fehlgeschlagen. Temporäre Datei bleibt erhalten	Error al guardar. Se conservó el archivo temporal
 Cannot create recording file.	无法创建录屏文件。	無法建立錄影檔。	録画ファイルを作成できません。	녹화 파일을 만들 수 없습니다.	Impossible de créer le fichier d’enregistrement.	Aufnahmedatei konnte nicht erstellt werden.	No se pudo crear el archivo de grabación.
 No text was recognized.	未识别到文字。	未辨識到文字。	文字が認識されませんでした。	인식된 텍스트가 없습니다.	Aucun texte reconnu.	Kein Text erkannt.	No se reconoció texto.
@@ -72,3 +75,5 @@ Keep editing	继续编辑	繼續編輯	編集を続ける	편집 계속	Continue
 System default	系统默认	系統預設	システム既定	시스템 기본값	Valeur par défaut du système	Systemstandard	Predeterminado del sistema
 Enter the full path of an existing folder.	请输入已有文件夹的完整路径。	請輸入現有資料夾的完整路徑。	既存フォルダーのフルパスを入力してください。	기존 폴더의 전체 경로를 입력하세요.	Saisissez le chemin complet d’un dossier existant.	Vollständigen Pfad eines vorhandenen Ordners eingeben.	Introduzca la ruta completa de una carpeta existente.
 Markdown	Markdown	Markdown	Markdown	Markdown	Markdown	Markdown	Markdown
+sniplite update	sniplite 有新版本	sniplite 有新版本	sniplite の新バージョン	sniplite 새 버전	Mise à jour de sniplite	sniplite-Update	Actualización de sniplite
+%s is out. Click to update.	%s 已发布，点这里更新。	%s 已發布，點這裡更新。	%s が公開されました。クリックで更新できます。	%s 출시. 클릭하여 업데이트하세요.	%s est disponible. Cliquez pour mettre à jour.	%s ist da. Zum Aktualisieren klicken.	%s disponible. Haz clic para actualizar.

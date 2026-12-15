@@ -26,20 +26,7 @@ pub const NavGlyph = enum(u8) {
     help = 10,
 };
 
-// Blend color a toward color b by alpha in 0..255 (exact match to preferences_style.inc tone()).
-pub fn tone_rgb(a: u32, b: u32, alpha: u32) u32 {
-    const inv = 255 - alpha;
-    const ar = (a >> 16) & 0xFF;
-    const ag = (a >> 8) & 0xFF;
-    const ab = a & 0xFF;
-    const br = (b >> 16) & 0xFF;
-    const bg = (b >> 8) & 0xFF;
-    const bb = b & 0xFF;
-    const r = (ar * inv + br * alpha) / 255;
-    const g = (ag * inv + bg * alpha) / 255;
-    const bl = (ab * inv + bb * alpha) / 255;
-    return (r << 16) | (g << 8) | bl;
-}
+const tone_rgb = @import("ui_style.zig").tone_rgb;
 
 // Compute signed distance to an axis-aligned rounded rectangle (negative = inside).
 inline fn sdf_round_rect(px: f32, py: f32, box: Rect, rad: f32) f32 {

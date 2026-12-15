@@ -670,6 +670,29 @@ static bool open_picker(void) {
     return false;
 }
 
+/* The desktop alpha byte is undefined. Merge the alpha fill with the
+ * region copy so a small export never writes to the whole staging surface. */
+bool win_capture_read(void *ctx, int32_t display, snip_rect_t rect, uint32_t *pixels) {
+    win_context_t *win = ctx;
+    if (picker.dc || !pixels || display < 0 || display >= win->display_count) return false;
+    win_display_slot_t *slot = &win->slots[display];
+    if (rect.left < 0 || rect.top < 0 || rect.right <= rect.left || rect.bottom <= rect.top ||
+        rect.right > slot->pixel_width || rect.bottom > slot->pixel_height) return false;
+    int w = rect.right - rect.left, h = rect.bottom - rect.top;
+    if (!slot->screen_pixels && slot->scene && rect.left == slot->sample.left &&
+        rect.top == slot->sample.top && rect.right == slot->sample.right && rect.bottom == slot->sample.bottom) {
+        memcpy(pixels, slot->back_pixels, (size_t)w * h * 4);
+        return true;
+    }
+    if (!win_read_pixels(slot)) return false;
+    for (int i = 0; i < h; ++i) {
+        const uint32_t *src = slot->screen_pixels + (size_t)(rect.top + i) * slot->screen_stride + rect.left;
+        win_copy_opaque(pixels, src, (size_t)w);
+        pixels += w;
+    }
+    return true;
+}
+
 bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *pixels) {
     win_context_t *win = ctx;
     if (!pixels || display < 0 || display >= win->display_count) return false;
@@ -677,20 +700,7 @@ bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *p
     int w = rect.right - rect.left, h = rect.bottom - rect.top;
     if (w < 1 || h < 1 || w > 25 || h > 19 || rect.left < 0 || rect.top < 0 ||
         rect.right > slot->pixel_width || rect.bottom > slot->pixel_height) return false;
-    if (!picker.dc) {
-        if (!slot->screen_pixels && slot->scene && rect.left == slot->sample.left &&
-            rect.top == slot->sample.top && rect.right == slot->sample.right &&
-            rect.bottom == slot->sample.bottom) {
-            memcpy(pixels, slot->back_pixels, (size_t)w * h * 4);
-            return true;
-        }
-        if (!win_read_pixels(slot)) return false;
-        for (int i = 0; i < h; i++) {
-            const uint32_t *row = slot->screen_pixels + (size_t)(rect.top + i) * slot->screen_stride + rect.left;
-            for (int j = 0; j < w; j++) *pixels++ = row[j] | 0xff000000u;
-        }
-        return true;
-    }
+    if (!picker.dc) return win_capture_read(ctx, display, rect, pixels);
     int x = slot->monitor_rect.left + rect.left, y = slot->monitor_rect.top + rect.top;
     if (picker.monitor != slot->monitor) {
         shot_wgc_close(picker.hdr);

@@ -89,6 +89,11 @@ const wchar_t *win_text_face(const wchar_t *text, size_t count) {
     return ui_face(text_language(text, count));
 }
 
+HFONT win_content_font(const WCHAR *face, UINT dpi) {
+    return CreateFontW(-MulDiv(14, dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_SWISS, face);
+}
+
 typedef struct {
     void (*add)(void *, const char *);
     void *user;

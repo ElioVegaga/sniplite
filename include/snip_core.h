@@ -58,6 +58,8 @@ bool snip_core_invoke(uint64_t session, uint32_t button);
 /* Read before taking a snapshot and again when consuming a worker result.
  * Zero or a changed revision invalidates that result, even at the same bounds. */
 uint64_t snip_core_revision(uint64_t session);
+bool snip_core_invoke_at(uint64_t session, uint64_t revision, uint32_t button);
+/* Supply a separate writable buffer. No pointer is retained after return. */
 bool snip_core_snapshot(uint64_t session, snip_rect_t expected, uint32_t *pixels, size_t capacity_pixels);
 
 /* Dispatch a global hotkey or menu action into the core state machine. */
@@ -136,15 +138,19 @@ const char *snip_core_version(void);
 enum { SNIP_UPDATE_AVAILABLE = 2, SNIP_UPDATE_LATEST, SNIP_UPDATE_NETWORK = 5, SNIP_UPDATE_INVALID, SNIP_UPDATE_BUSY, SNIP_UPDATE_INSTALL_ERROR };
 uint32_t snip_update_check(const char *url, char tag[24]);
 bool snip_update_auto(void);
+const char *snip_update_available_tag(void);
 uint32_t snip_update_asset(const void *json, size_t len, const char *tag, const char *name, uint8_t sha[32]);
 bool snip_update_begin(bool install, char tag[24]);
 uint32_t snip_update_end(uint32_t result, const char *location);
 
-/* Darken a BGRA row with the selected SIMD kernel. */
+/* Current selection and its rotated software mask. */
 bool snip_core_rotation(int32_t display, snip_point_t points[4]);
 void snip_core_rotation_band(const snip_point_t points[4], snip_rect_t band, uint32_t *dst,
                              const uint32_t *src, size_t stride, size_t dst_pitch, float scale, uint32_t color);
 void snip_core_dim_row(uint32_t *dst, const uint32_t *src, size_t count);
+/* Pixel strides. A null source identifies a solid premultiplied BGRA layer. */
+void snip_core_blend_layer(uint32_t *dst, size_t pitch, const uint32_t *src, size_t stride,
+                          size_t w, size_t h, uint32_t color, uint8_t opacity);
 
 /* The same measured recording controls drive hit-testing and painting. */
 typedef struct {
@@ -153,14 +159,19 @@ typedef struct {
     bool dim_dot, audio_lost;
     int32_t pressed, missing_audio;
     uint64_t file_bytes;
+    int32_t other_fps, saved_countdown;
+    bool format_changed;
 } snip_record_bar_t;
 enum {
     SNIP_REC_FORMAT = 1, SNIP_REC_FPS, SNIP_REC_AUDIO, SNIP_REC_CURSOR,
     SNIP_REC_CLICK, SNIP_REC_TIMER, SNIP_REC_START, SNIP_REC_CANCEL,
     SNIP_REC_MUTE, SNIP_REC_PAUSE, SNIP_REC_DISCARD, SNIP_REC_STOP
 };
-void snip_core_record_event(uint32_t control);
-void snip_core_record_remember(const snip_record_bar_t *bar, bool format_changed);
+void snip_core_record_init(snip_record_bar_t *bar, bool as_gif);
+/* Apply shared control rules before executing native effects. */
+bool snip_core_record_action(snip_record_bar_t *bar, int32_t control, bool counting);
+void snip_core_record_remember(const snip_record_bar_t *bar);
+snip_size_t snip_core_record_size(const snip_record_bar_t *bar, float scale);
 const char *snip_core_record_hint(const snip_record_bar_t *bar, float scale, bool shortcut, int32_t *center);
 int32_t snip_core_record_bar(const snip_record_bar_t *bar, float scale,
                              int32_t x, int32_t y, uint32_t *pixels);
@@ -230,6 +241,7 @@ bool snip_core_file_stem(const uint16_t date[6], char *out, size_t capacity);
 void snip_core_bgra_to_bgr24(uint8_t *dst, const uint32_t *src, size_t count);
 bool snip_core_override_hotkeys(const char keys[SNIP_HOTKEY_COUNT][32]);
 snip_hotkey_t snip_core_hotkey(uint32_t slot);
+bool snip_core_record_pause_available(const snip_hotkey_t bindings[SNIP_HOTKEY_COUNT]);
 snip_hotkey_t snip_core_pin_shortcut(void);
 snip_hotkey_t snip_core_save_shortcut(void);
 void snip_core_on_hotkey(uint32_t slot);

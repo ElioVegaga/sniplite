@@ -14,13 +14,14 @@ HBITMAP win_bitmap(int width, int height, uint32_t **pixels) {
 
 /* Keep four adjacent pixels together so size-optimized builds still
  * vectorize the alpha fill. The row may end on a caller-owned boundary. */
-void win_opaque(uint32_t *p, size_t count) {
+void win_copy_opaque(uint32_t *dst, const uint32_t *src, size_t count) {
     size_t i = 0;
     for (; count - i >= 4; i += 4) {
-        p[i] |= 0xff000000u;
-        p[i + 1] |= 0xff000000u;
-        p[i + 2] |= 0xff000000u;
-        p[i + 3] |= 0xff000000u;
+        uint32_t a = src[i], b = src[i + 1], c = src[i + 2], d = src[i + 3];
+        dst[i] = a | 0xff000000u;
+        dst[i + 1] = b | 0xff000000u;
+        dst[i + 2] = c | 0xff000000u;
+        dst[i + 3] = d | 0xff000000u;
     }
-    for (; i < count; ++i) p[i] |= 0xff000000u;
+    for (; i < count; ++i) dst[i] = src[i] | 0xff000000u;
 }

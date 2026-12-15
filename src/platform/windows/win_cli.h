@@ -8,9 +8,8 @@
 #include "win_platform.h"
 
 #define TIMER_LAUNCH 1753
-bool win_cli_server(win_context_t *win, const char *arg);
+bool win_cli_dispatch(win_context_t *win, bool *once, int *status);
 HWND win_cli_find(bool wait);
-int win_cli_run(void);
 DWORD win_update_cli(bool install, char tag[24], bool *done);
 bool win_cli_finished(win_context_t *win);
 void win_cli_capture_mode(bool fast);

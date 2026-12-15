@@ -13,8 +13,6 @@
 #include <string.h>
 
 static macos_context_t g_mac_ctx;
-BOOL macos_finish_recording(void);
-void macos_record_command(BOOL stop);
 bool macos_pin_hotkey(snip_hotkey_t key);
 
 /* Quartz warps in desktop points without posting a mouse-moved event. */
@@ -312,11 +310,7 @@ static bool pause_down;
 static bool sync_pause(bool enable) {
     enable = enable && macos_record_state() > 0 && !g_hotkeys_disabled && !g_yielding &&
         !g_mac_ctx.capture_pending && !snip_core_is_capturing() && !macos_long_active() &&
-        !snip_core_prefs_recording_key();
-    for (int i = 0; enable && i < SNIP_HOTKEY_COUNT; ++i) {
-        if (g_bindings[i].key == 'P' && g_bindings[i].modifiers == (SNIP_MOD_CTRL | SNIP_MOD_SHIFT))
-            enable = false;
-    }
+        snip_core_record_pause_available(g_bindings);
     if (!enable && pause_key) {
         UnregisterEventHotKey(pause_key);
         pause_key = NULL;
@@ -446,6 +440,7 @@ void macos_apply_preferences(void) {
     if (cli_once) return;
     macos_update_schedule(&g_mac_ctx);
     snip_settings_t prefs = snip_core_settings();
+    macos_record_set_border(prefs.rec_border);
     NSStatusItem *item = (__bridge NSStatusItem *)g_mac_ctx.status_item;
     if (item.visible != prefs.show_tray) item.visible = prefs.show_tray;
     if (prefs.autostart != g_autostart) {
@@ -568,9 +563,8 @@ static NSString *menu_label(NSString *title, uint32_t slot) {
     snip_core_on_action(SNIP_ACTION_COLOR_PICK);
 }
 
-- (void)onPauseRecording:(id)sender {
-    (void)sender;
-    macos_record_command(NO);
+- (void)onPauseRecording:(NSMenuItem *)sender {
+    if (sender.tag == macos_record_state()) macos_record_command(NO);
 }
 
 - (void)onStopRecording:(id)sender {
@@ -683,7 +677,7 @@ static NSString *menu_label(NSString *title, uint32_t slot) {
     if (state > 0) {
         NSString *action = state == 2 ? macos_label("Resume Recording") :
                                         macos_label("Pause Recording");
-        [menu addItemWithTitle:action action:@selector(onPauseRecording:) keyEquivalent:@""];
+        [menu addItemWithTitle:action action:@selector(onPauseRecording:) keyEquivalent:@""].tag = state;
         [menu addItemWithTitle:macos_label("Stop Recording") action:@selector(onStopRecording:) keyEquivalent:@""];
     }
     if ([(__bridge NSArray *)g_mac_ctx.pin_windows count]) {

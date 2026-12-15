@@ -32,15 +32,18 @@ const wchar_t *win_label(win_label_t dst, unsigned label_id);
 BOOL win_append_menu(HMENU menu, UINT flags, UINT_PTR id, unsigned label_id);
 const wchar_t *win_ui_face(void);
 const wchar_t *win_text_face(const wchar_t *text, size_t count);
+HFONT win_content_font(const WCHAR *face, UINT dpi);
 void win_notice_clear(void);
 bool win_notice_pending(void);
 bool win_ocr_visible(void);
+void win_notice_at(POINT at, const WCHAR *text, UINT duration_ms);
 void win_notice(const WCHAR *text, UINT duration_ms);
 void win_ocr_notice(const WCHAR *text, UINT duration_ms);
 void win_notice_recorded(const WCHAR *title, const WCHAR *path, const RECT *work, bool audio_warning);
 void win_notice_anchor(void);
 bool win_capture_stem(wchar_t *out);
 int win_capture_folder(wchar_t *path, const char *folder);
+bool win_name_taken(const WCHAR *path, DWORD error);
 uint32_t win_system_language(void);
 
 #define BAND_HEIGHT 64
@@ -144,7 +147,10 @@ static inline bool win_borrowed_layer(const win_context_t *win, int32_t kind) {
 }
 
 HBITMAP win_bitmap(int width, int height, uint32_t **pixels);
-void win_opaque(uint32_t *p, size_t count);
+void win_copy_opaque(uint32_t *dst, const uint32_t *src, size_t count);
+static inline void win_opaque(uint32_t *p, size_t count) {
+    win_copy_opaque(p, p, count);
+}
 
 /* Monitor capture and DWM window snap functions (win_capture.c). */
 float win_monitor_scale(HMONITOR monitor);
@@ -153,6 +159,7 @@ void win_capture_set_fast(bool fast);
 void win_capture_changed(void);
 void win_capture_shutdown(void);
 bool win_capture_begin(void *ctx, snip_display_list_t *out_displays);
+bool win_capture_read(void *ctx, int32_t display, snip_rect_t rect, uint32_t *pixels);
 bool win_picker_sample(void *ctx, int32_t display, snip_rect_t rect, uint32_t *pixels);
 bool win_capture_map_cpu(void *ctx, int32_t display_index, snip_display_t *display);
 void win_capture_end(void *ctx);
@@ -211,7 +218,10 @@ void win_ime_set_caret(void *ctx, int32_t display_index, snip_rect_t caret_rect)
 void win_ime_end(win_display_slot_t *slot);
 void win_list_fonts(void (*add)(void *, const char *), void *user);
 
-/* Clipboard, BMP/file saving, Pin windows, and Win32 Prefs (win_io.c). */
+/* Preferences window (win_preferences.c). */
+void win_settings_show(void *ctx);
+
+/* Clipboard, file saving, Pin windows, OCR results and scrolling capture (win_io.c). */
 bool win_clipboard_write_image(void *ctx, const uint32_t *px, int32_t w, int32_t h, int32_t stride);
 bool win_clipboard_write_text(void *ctx, const char *text_utf8, size_t len);
 bool win_save_named(const WCHAR *path, const uint32_t *px, int w, int h, int stride,
@@ -240,7 +250,6 @@ void win_pin_toggle_all(void *ctx);
 void win_pin_close_all(win_context_t *win);
 bool win_pin_open(win_context_t *win, const wchar_t *path, SIZE *size);
 bool win_save_in(wchar_t path[MAX_PATH], const uint32_t *px, int w, int h, const uint8_t *png, size_t length);
-void win_settings_show(void *ctx);
 bool win_ocr_key(MSG *msg);
 void win_ocr_panel(void *ctx, int32_t display, snip_rect_t region, const char *text, size_t len);
 void win_ocr_show_result(void *ctx, const char *text_utf8, size_t text_len);
@@ -275,14 +284,19 @@ uint32_t win_modifiers(void);
 void win_long_cancel(void);
 int win_record_state(void);
 void win_record_shortcuts(bool enable);
-void win_update_start(win_context_t *win, bool install);
+void win_record_sync_pause(bool allowed);
+typedef enum { WIN_UPDATE_CHECK, WIN_UPDATE_AUTO, WIN_UPDATE_INSTALL } win_update_request_t;
+void win_update_start(win_context_t *win, win_update_request_t request);
+void win_tray_update(const char *tag);
 void win_update_finish(win_context_t *win);
 void win_update_resume(void);
 void win_record_command(bool stop);
+void win_record_set_border(bool visible);
 void win_record_shutdown(void);
 void win_record_start(void *ctx, int32_t display_index, snip_rect_t region, bool as_gif);
 const WCHAR *win_config_name(void);
 void win_apply_preferences(void);
+void win_refresh_appearance(void);
 void win_tray_restore(void);
 WCHAR *win_process_name(DWORD pid, WCHAR path[MAX_PATH]);
 bool win_use_config_directory(const WCHAR *dir);

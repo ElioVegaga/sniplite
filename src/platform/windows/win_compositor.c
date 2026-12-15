@@ -12,7 +12,6 @@
 #include <dwmapi.h>
 #include <imm.h>
 #include <limits.h>
-#include <emmintrin.h>
 #include <stdlib.h>
 #include <string.h>
 #include <uxtheme.h>
@@ -79,62 +78,6 @@ static snip_key_code_t translate_vk(WPARAM vk) {
         case '9': return SNIP_KEY_9;
         default: return SNIP_KEY_UNKNOWN;
     }
-}
-
-/* Exact rounded 8-bit product; the shared Zig rasterizer uses the same rule. */
-static inline uint32_t scale_byte(uint32_t v, uint32_t alpha) {
-    uint32_t t = v * alpha + 128u;
-    return (t + (t >> 8)) >> 8;
-}
-
-/* Premultiplied Porter-Duff Source-Over on a captured desktop or transparent editor. */
-static inline uint32_t blend_pixel(uint32_t dst, uint32_t src, uint32_t opacity) {
-    uint32_t a = src >> 24;
-    if (!a) return dst;
-    /* round(channel * 127 / 255) is channel >> 1 for every byte. */
-    if (src == 0x80000000u && opacity == 255) return 0x80000000u + ((dst >> 1) & 0x7f7f7f7fu);
-    if (opacity == 255 && a == 255) return src;
-
-    uint32_t b = src & 255u;
-    uint32_t g = (src >> 8) & 255u;
-    uint32_t r = (src >> 16) & 255u;
-    if (opacity != 255) {
-        a = scale_byte(a, opacity);
-        b = scale_byte(b, opacity);
-        g = scale_byte(g, opacity);
-        r = scale_byte(r, opacity);
-    }
-    uint32_t inv = 255u - a;
-    b += scale_byte(dst & 255u, inv);
-    g += scale_byte((dst >> 8) & 255u, inv);
-    r += scale_byte((dst >> 16) & 255u, inv);
-    a += scale_byte(dst >> 24, inv);
-    return (a << 24) | (min(r, 255u) << 16) | (min(g, 255u) << 8) | min(b, 255u);
-}
-
-/* Most of an annotation plane is transparent. Skip empty runs, copy
- * opaque cells, and reserve the general blend for edges and mixed runs. */
-static void blend_row(uint32_t *dst, const uint32_t *src, size_t n, uint32_t opacity) {
-    size_t x = 0;
-    if (opacity == 255) {
-        const __m128i zero = _mm_setzero_si128();
-        const __m128i alpha = _mm_set1_epi32(0xff000000u);
-        const __m128i mask = _mm_set1_epi32(0x80000000u);
-        for (; x + 4 <= n; x += 4) {
-            __m128i p = _mm_loadu_si128((const __m128i *)(src + x));
-            if (_mm_movemask_epi8(_mm_cmpeq_epi32(p, zero)) == 0xffff) continue;
-            if ((_mm_movemask_epi8(_mm_cmpeq_epi8(p, alpha)) & 0x8888) == 0x8888) {
-                _mm_storeu_si128((__m128i *)(dst + x), p);
-            } else if (_mm_movemask_epi8(_mm_cmpeq_epi32(p, mask)) == 0xffff) {
-                __m128i d = _mm_loadu_si128((const __m128i *)(dst + x));
-                d = _mm_and_si128(_mm_srli_epi16(d, 1), _mm_set1_epi8(127));
-                _mm_storeu_si128((__m128i *)(dst + x), _mm_or_si128(d, mask));
-            } else {
-                for (size_t i = x; i < x + 4; ++i) dst[i] = blend_pixel(dst[i], src[i], 255);
-            }
-        }
-    }
-    for (; x < n; ++x) dst[x] = blend_pixel(dst[x], src[x], opacity);
 }
 
 static inline snip_rect_t intersect_rect(snip_rect_t a, snip_rect_t b) {
@@ -259,24 +202,11 @@ static void composite_rect(win_display_slot_t *slot, snip_rect_t dirty, uint32_t
         }
         if (empty_rect(r)) continue;
 
-        size_t n = (size_t)(r.right - r.left);
-        for (int32_t y = r.top; y < r.bottom; y++) {
-            uint32_t *dst = output + (size_t)(y - dirty.top) * pitch + (size_t)(r.left - dirty.left);
-            if (layer->is_solid) {
-                uint32_t color = layer->solid_bgra;
-                if (color == 0x70000000u && layer->opacity == 255) {
-                    snip_core_dim_row(dst, dst, n);
-                } else if ((color >> 24) == 255 && layer->opacity == 255) {
-                    for (size_t x = 0; x < n; x++) dst[x] = color;
-                } else {
-                    for (size_t x = 0; x < n; x++) dst[x] = blend_pixel(dst[x], color, layer->opacity);
-                }
-            } else {
-                const uint32_t *src = layer->pixels + (size_t)(y - layer->frame.top) * (size_t)layer->width +
-                                      (size_t)(r.left - layer->frame.left);
-                blend_row(dst, src, n, layer->opacity);
-            }
-        }
+        uint32_t *dst = output + (size_t)(r.top - dirty.top) * pitch + (size_t)(r.left - dirty.left);
+        const uint32_t *src = layer->is_solid ? NULL :
+            layer->pixels + (size_t)(r.top - layer->frame.top) * layer->width + (r.left - layer->frame.left);
+        snip_core_blend_layer(dst, pitch, src, layer->width, r.right - r.left, r.bottom - r.top,
+                              layer->solid_bgra, layer->opacity);
     }
 }
 

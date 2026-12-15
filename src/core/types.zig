@@ -476,6 +476,8 @@ pub const Platform = extern struct {
     record_state: ?*const fn () callconv(.c) c_int = null,
     pin_move_editor: ?*const fn (ctx: ?*anyopaque, dx: i32, dy: i32) callconv(.c) bool = null,
 
+    capture_read: ?*const fn (ctx: ?*anyopaque, display: i32, rect: Rect, pixels: [*]u32) callconv(.c) bool = null,
+
     pub fn can_record(self: *const Platform) bool {
         if (self.record_start == null) return false;
         return if (self.record_state) |state| state() == 0 else true;

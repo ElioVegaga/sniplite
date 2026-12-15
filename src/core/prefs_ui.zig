@@ -14,6 +14,7 @@ const pixel = @import("pixel.zig");
 const config = @import("config.zig");
 const i18n = @import("i18n.zig");
 const glyphs = @import("prefs_glyphs.zig");
+const ui_style = @import("ui_style.zig");
 
 const Rect = types.Rect;
 const NavGlyph = glyphs.NavGlyph;
@@ -36,32 +37,6 @@ pub const HostAction = enum(u32) {
     remove_ocr = 15,
     apply_field = 16,
     reset_field = 17,
-};
-
-// Exact palette computed by pref_palette() in preferences_style.inc.
-pub const PrefPalette = struct {
-    paper: u32,
-    rail: u32,
-    ink: u32,
-    muted: u32,
-    field: u32,
-    selected: u32,
-    is_dark: bool,
-
-    pub fn from_theme(is_dark: bool) PrefPalette {
-        const paper: u32 = if (is_dark) 0x222323 else 0xFFFFFF;
-        const rail: u32 = if (is_dark) 0x1B1C1C else 0xF4F5F4;
-        const ink: u32 = if (is_dark) 0xEEEFEE else 0x202221;
-        return .{
-            .paper = paper,
-            .rail = rail,
-            .ink = ink,
-            .muted = glyphs.tone_rgb(paper, ink, 171),
-            .field = glyphs.tone_rgb(paper, ink, 16),
-            .selected = glyphs.tone_rgb(rail, ink, 25),
-            .is_dark = is_dark,
-        };
-    }
 };
 
 const WidgetKind = enum(u8) {
@@ -255,6 +230,10 @@ pub const PrefsUi = struct {
         return @intFromFloat(@round(v * scale));
     }
 
+    fn rail_width(width: i32, scale: f32) i32 {
+        return @min(dip(scale, 146), @max(dip(scale, 84), @divTrunc(width, 4)));
+    }
+
     // Dismiss temporary input modes when the host window loses focus.
     pub fn blur(self: *PrefsUi) void {
         self.open_combo_id = .none;
@@ -303,7 +282,7 @@ pub const PrefsUi = struct {
 
         const locale = i18n.Locale{ .language = cfg.active_language() };
         self.choice_count = 0;
-        const rail_w = @min(dip(scale, 146), @max(dip(scale, 84), @divTrunc(width, 4)));
+        const rail_w = rail_width(width, scale);
         const nav_pad_x = dip(scale, 6);
         const nav_h = @min(dip(scale, 39), @max(1, @divTrunc(height - dip(scale, 12), if (self.include_permissions_page) @as(i32, 10) else 9)));
 
@@ -793,9 +772,16 @@ pub const PrefsUi = struct {
         };
     }
 
+    const combo_row_dip = 30;
+
+    fn combo_rows(pop: Rect, scale: f32) ui_style.Rows {
+        return .{ .bounds = pop.inflate(-dip(scale, 3)), .height = dip(scale, combo_row_dip) };
+    }
+
     // Compute popup rectangle for an open combo dropdown.
     fn combo_popup_rect(self: *const PrefsUi, w: *const Widget) Rect {
-        const item_h = dip(self.last_scale, 30);
+        // Round the full vertical padding independently of the row inset.
+        const item_h = dip(self.last_scale, combo_row_dip);
         const total_h = item_h * @as(i32, @intCast(w.choices.len)) + dip(self.last_scale, 6);
         const top = if (w.rect.bottom + total_h <= self.last_height - 4)
             w.rect.bottom + dip(self.last_scale, 2)
@@ -899,8 +885,7 @@ pub const PrefsUi = struct {
                 }
                 const pop = self.combo_popup_rect(w);
                 if (pop.contains(x, y)) {
-                    const item_h = dip(self.last_scale, 30);
-                    const row = @divFloor(y - pop.top - dip(self.last_scale, 3), item_h);
+                    const row = combo_rows(pop, self.last_scale).index(y);
                     if (row < 0 or row >= @as(i32, @intCast(w.choices.len))) return .none;
                     if (kind == .move) {
                         self.hovered_combo_row = row;
@@ -1212,8 +1197,8 @@ pub const PrefsUi = struct {
         }
         if (std.meta.eql(clip, full)) self.layout(cfg, platform, width, height, scale);
 
-        const pal = PrefPalette.from_theme(cfg.is_dark());
-        const rail_w = @min(dip(scale, 146), @max(dip(scale, 84), @divTrunc(width, 4)));
+        const pal = ui_style.PrefPalette.from_theme(cfg.is_dark());
+        const rail_w = rail_width(width, scale);
         const surf = draw.Surface{ .pixels = out_bgra, .stride = width, .clip = clip };
 
         // 1. Fill left rail (#F4F5F4 / #1B1C1C) and right paper (#FFFFFF / #222323).
@@ -1246,7 +1231,11 @@ pub const PrefsUi = struct {
         };
 
         // 2. Render all laid-out widgets (rail + right paper pane).
-        if (!self.field_rect.is_empty()) draw.fill_rounded_rect(&pane_surf, self.field_rect, 5.0 * scale, pal.field, 255);
+        const button = ui_style.Button{ .inset = dip(scale, 1), .radius = 6.0 * scale };
+        const field = ui_style.Button{ .radius = 5.0 * scale };
+        if (!self.field_rect.is_empty()) {
+            _ = field.paint(&pane_surf, self.field_rect, pal.field);
+        }
         for (self.widgets[0..self.widget_count], 0..) |*w, idx| {
             if (w.rect.intersect(clip).is_empty()) continue;
             const target = if (w.in_rail) &surf else &pane_surf;
@@ -1255,21 +1244,8 @@ pub const PrefsUi = struct {
 
             switch (w.kind) {
                 .nav => {
-                    var bg = pal.rail;
-                    if (w.selected) {
-                        bg = pal.selected;
-                    } else if (is_hover) {
-                        bg = glyphs.tone_rgb(pal.rail, pal.ink, 14);
-                    }
-                    const face = Rect{
-                        .left = w.rect.left + dip(scale, 1),
-                        .top = w.rect.top + dip(scale, 1),
-                        .right = w.rect.right - dip(scale, 1),
-                        .bottom = w.rect.bottom - dip(scale, 1),
-                    };
-                    if (bg != pal.rail) {
-                        draw.fill_rounded_rect(target, face, 6.0 * scale, bg, 255);
-                    }
+                    const bg = if (w.selected) pal.selected else if (is_hover) pal.rail_hover else null;
+                    const face = button.paint(target, w.rect, bg);
                     if (has_ripple) {
                         self.paint_ripple(target, face, pal.ink, ripple_progress, scale);
                     }
@@ -1298,17 +1274,8 @@ pub const PrefsUi = struct {
                     draw_text_aligned(target, platform, &font_body, w.label, w.rect, pal.muted, false);
                 },
                 .checkbox, .radio => {
-                    const face = Rect{
-                        .left = w.rect.left + dip(scale, 1),
-                        .top = w.rect.top + dip(scale, 1),
-                        .right = w.rect.right - dip(scale, 1),
-                        .bottom = w.rect.bottom - dip(scale, 1),
-                    };
-                    var bg = pal.paper;
-                    if (is_hover) {
-                        bg = glyphs.tone_rgb(pal.paper, pal.ink, 14);
-                        draw.fill_rounded_rect(target, face, 6.0 * scale, bg, 255);
-                    }
+                    const face = button.paint(target, w.rect, if (is_hover) pal.paper_hover else null);
+                    const bg = if (is_hover) pal.paper_hover else pal.paper;
                     if (has_ripple) {
                         self.paint_ripple(target, face, pal.ink, ripple_progress, scale);
                     }
@@ -1324,18 +1291,11 @@ pub const PrefsUi = struct {
                     }, pal.ink, false);
                 },
                 .button => {
-                    const face = Rect{
-                        .left = w.rect.left + dip(scale, 1),
-                        .top = w.rect.top + dip(scale, 1),
-                        .right = w.rect.right - dip(scale, 1),
-                        .bottom = w.rect.bottom - dip(scale, 1),
-                    };
-                    const bg = if (is_hover and w.enabled) glyphs.tone_rgb(pal.field, pal.ink, 14) else pal.field;
-                    draw.fill_rounded_rect(target, face, 6.0 * scale, bg, 255);
+                    const face = button.paint(target, w.rect, pal.field_bg(is_hover and w.enabled));
                     if (has_ripple) {
                         self.paint_ripple(target, face, pal.ink, ripple_progress, scale);
                     }
-                    draw_text_aligned(target, platform, &font_body, w.label, face, if (w.enabled) pal.ink else glyphs.tone_rgb(pal.paper, pal.ink, 92), true);
+                    draw_text_aligned(target, platform, &font_body, w.label, face, if (w.enabled) pal.ink else pal.disabled_ink, true);
                 },
                 .combo => {
                     // Left label
@@ -1346,8 +1306,8 @@ pub const PrefsUi = struct {
                         .bottom = w.rect.bottom,
                     }, pal.ink, false);
                     // Right flat rounded dropdown face matching combo_face() in preferences_style.inc
-                    const bg = if (w.enabled and (is_hover or self.open_combo_id == w.id)) glyphs.tone_rgb(pal.field, pal.ink, 14) else pal.field;
-                    draw.fill_rounded_rect(target, w.rect, 5.0 * scale, bg, 255);
+                    const bg = pal.field_bg(w.enabled and (is_hover or self.open_combo_id == w.id));
+                    _ = field.paint(target, w.rect, bg);
                     if (has_ripple) {
                         self.paint_ripple(target, w.rect, pal.ink, ripple_progress, scale);
                     }
@@ -1371,8 +1331,8 @@ pub const PrefsUi = struct {
                         .right = w.rect.left - dip(scale, 8),
                         .bottom = w.rect.bottom,
                     }, pal.ink, false);
-                    const bg = if (w.selected) pal.selected else if (is_hover) glyphs.tone_rgb(pal.field, pal.ink, 14) else pal.field;
-                    draw.fill_rounded_rect(target, w.rect, 5.0 * scale, bg, 255);
+                    const bg = if (w.selected) pal.selected else pal.field_bg(is_hover);
+                    _ = field.paint(target, w.rect, bg);
                     if (has_ripple) {
                         self.paint_ripple(target, w.rect, pal.ink, ripple_progress, scale);
                     }
@@ -1393,7 +1353,7 @@ pub const PrefsUi = struct {
 
         // Draw subtle scrollbar indicator if content overflows vertically.
         if (self.max_scroll > 0) {
-            draw.fill_rounded_rect(&surf, self.scroll_thumb(), 3.0 * scale, glyphs.tone_rgb(pal.paper, pal.ink, if (self.dragging_scroll) 130 else 75), 255);
+            draw.fill_rounded_rect(&surf, self.scroll_thumb(), 3.0 * scale, if (self.dragging_scroll) pal.thumb_drag else pal.thumb, 255);
         }
 
         // 3. Draw active Combo popup menu on top of everything.
@@ -1403,15 +1363,10 @@ pub const PrefsUi = struct {
                 const pop = self.combo_popup_rect(w);
                 if (pop.intersect(clip).is_empty()) break;
                 draw.fill_rounded_rect(&surf, pop, 6.0 * scale, pal.paper, 255);
-                draw.draw_frame(&surf, pop, @max(dip(scale, 1), 1), glyphs.tone_rgb(pal.paper, pal.ink, 45), 255);
-                const item_h = dip(scale, 30);
+                draw.draw_frame(&surf, pop, @max(dip(scale, 1), 1), pal.popup_edge, 255);
+                const rows = combo_rows(pop, scale);
                 for (w.choices, 0..) |choice, ci| {
-                    const row_r = Rect{
-                        .left = pop.left + dip(scale, 3),
-                        .top = pop.top + dip(scale, 3) + @as(i32, @intCast(ci)) * item_h,
-                        .right = pop.right - dip(scale, 3),
-                        .bottom = pop.top + dip(scale, 3) + @as(i32, @intCast(ci + 1)) * item_h,
-                    };
+                    const row_r = rows.item(@intCast(ci));
                     if (if (self.hovered_combo_row >= 0) self.hovered_combo_row == ci else ci == w.choice_idx) {
                         draw.fill_rounded_rect(&surf, row_r, 4.0 * scale, pal.selected, 255);
                     }
@@ -1438,7 +1393,7 @@ pub const PrefsUi = struct {
                 const over_edit = !self.field_rect.is_empty() and below < self.field_rect.bottom and below + th > self.field_rect.top;
                 const ty = if (below + th < height and !over_edit) below else @max(0, hw.rect.top - th - dip(scale, 4));
                 const tip_r = Rect{ .left = tx, .top = ty, .right = tx + tw, .bottom = ty + th };
-                draw.fill_rounded_rect(&surf, tip_r, 5.0 * scale, if (pal.is_dark) 0x343535 else 0x242625, 245);
+                draw.fill_rounded_rect(&surf, tip_r, 5.0 * scale, pal.tip_bg, 245);
                 draw_text_aligned(&surf, platform, &font_body, hw.hint, .{
                     .left = tip_r.left + dip(scale, 10),
                     .top = tip_r.top,
